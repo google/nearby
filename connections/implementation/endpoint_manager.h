@@ -168,6 +168,23 @@ class EndpointManager {
                        DisconnectionReason reason)
       ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
+  // Unregisters every endpoint currently tracked by EndpointManager for
+  // `client` (synchronously joining each endpoint's `reader_thread_` and
+  // `keep_alive_thread_` workers) and blocks until all previously queued tasks
+  // on EndpointManager's serial executor and any trailing worker-exit
+  // `DiscardEndpoint` / `safe-to-disconnect` tasks have completed. Returns
+  // immediately if EndpointManager is already shutting down.
+  //
+  // Precondition: callers tearing down `client` must ensure no new calls to
+  // `RegisterEndpoint`, `UnregisterEndpoint`, or `DiscardEndpoint` for `client`
+  // are issued concurrently or after this call returns (or call again after
+  // stopping external producers such as `PayloadManager`).
+  //
+  // Must not be called from EndpointManager's serial_executor_ or from a
+  // FrameProcessor callback (to avoid self-deadlock).
+  void UnregisterEndpointsForClient(ClientProxy* absl_nonnull client)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
+
  protected:
   // For unit tests only to control executing tasks on the executor.
   EndpointManager(EndpointChannelManager* manager,
@@ -176,14 +193,17 @@ class EndpointManager {
  private:
   class EndpointState {
    public:
-    EndpointState(const std::string& endpoint_id,
+    EndpointState(const std::string& endpoint_id, int64_t client_id,
                   EndpointChannelManager* channel_manager)
-        : endpoint_id_{endpoint_id}, channel_manager_{channel_manager} {}
+        : endpoint_id_{endpoint_id},
+          client_id_{client_id},
+          channel_manager_{channel_manager} {}
 
     EndpointState(const EndpointState&) = delete;
     EndpointState& operator=(const EndpointState&) = delete;
     ~EndpointState() ABSL_LOCKS_EXCLUDED(keep_alive_waiter_mutex_);
 
+    int64_t client_id() const { return client_id_; }
     void StartEndpointReader(Runnable&& runnable);
     void StartEndpointKeepAliveManager(
         absl::AnyInvocable<void(EndpointState*)> runnable);
@@ -192,6 +212,7 @@ class EndpointManager {
 
    private:
     const std::string endpoint_id_;
+    const int64_t client_id_;
     EndpointChannelManager* channel_manager_;
     SingleThreadExecutor reader_thread_;
 

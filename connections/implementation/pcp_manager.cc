@@ -14,11 +14,13 @@
 
 #include "connections/implementation/pcp_manager.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "connections/advertising_options.h"
 #include "connections/connection_options.h"
@@ -89,13 +91,25 @@ Status PcpManager::StartAdvertising(
   client->SetWebRtcNonCellular(GetWebRtcNonCellular(
       advertising_options.CompatibleOptions().allowed.GetMediums(true)));
 
-  return current_->StartAdvertising(client, service_id, advertising_options,
-                                    info);
+  PcpHandler* handler = current_;
+  Status status =
+      handler->StartAdvertising(client, service_id, advertising_options, info);
+  if (status.Ok()) {
+    advertising_handler_by_client_.insert_or_assign(client->GetClientId(),
+                                                    handler);
+  }
+  return status;
 }
 
 void PcpManager::StopAdvertising(ClientProxy* client) {
-  if (current_) {
-    current_->StopAdvertising(client);
+  PcpHandler* handler = current_;
+  if (auto it = advertising_handler_by_client_.find(client->GetClientId());
+      it != advertising_handler_by_client_.end()) {
+    handler = it->second;
+    advertising_handler_by_client_.erase(it);
+  }
+  if (handler) {
+    handler->StopAdvertising(client);
   }
 }
 
@@ -111,14 +125,15 @@ Status PcpManager::StartDiscovery(ClientProxy* client,
   Status status = handler->StartDiscovery(client, service_id, discovery_options,
                                           std::move(listener));
   if (status.Ok()) {
-    discovering_handler_by_client_.insert_or_assign(client, handler);
+    discovering_handler_by_client_.insert_or_assign(client->GetClientId(),
+                                                    handler);
   }
   return status;
 }
 
 void PcpManager::StopDiscovery(ClientProxy* client) {
   PcpHandler* handler = current_;
-  if (auto it = discovering_handler_by_client_.find(client);
+  if (auto it = discovering_handler_by_client_.find(client->GetClientId());
       it != discovering_handler_by_client_.end()) {
     handler = it->second;
     discovering_handler_by_client_.erase(it);
@@ -137,13 +152,25 @@ PcpManager::StartListeningForIncomingConnections(
   if (!SetCurrentPcpHandler(options.strategy)) {
     return {{Status::kError}, {}};
   }
-  return {current_->StartListeningForIncomingConnections(
-      client, service_id, options, std::move(listener))};
+  PcpHandler* handler = current_;
+  auto result = handler->StartListeningForIncomingConnections(
+      client, service_id, options, std::move(listener));
+  if (result.first.Ok()) {
+    listening_handler_by_client_.insert_or_assign(client->GetClientId(),
+                                                  handler);
+  }
+  return result;
 }
 
 void PcpManager::StopListeningForIncomingConnections(ClientProxy* client) {
-  if (current_) {
-    current_->StopListeningForIncomingConnections(client);
+  PcpHandler* handler = current_;
+  if (auto it = listening_handler_by_client_.find(client->GetClientId());
+      it != listening_handler_by_client_.end()) {
+    handler = it->second;
+    listening_handler_by_client_.erase(it);
+  }
+  if (handler) {
+    handler->StopListeningForIncomingConnections(client);
   }
 }
 
@@ -203,24 +230,44 @@ Status PcpManager::RejectConnection(ClientProxy* client,
   return current_->RejectConnection(client, endpoint_id);
 }
 
+void PcpManager::CancelPendingConnections(ClientProxy* absl_nonnull client) {
+  const std::int64_t client_id = client->GetClientId();
+  advertising_handler_by_client_.erase(client_id);
+  discovering_handler_by_client_.erase(client_id);
+  listening_handler_by_client_.erase(client_id);
+  for (auto& item : handlers_) {
+    if (!item.second) continue;
+    item.second->CancelPendingConnections(client);
+  }
+}
+
 Status PcpManager::UpdateAdvertisingOptions(
     ClientProxy* client, absl::string_view service_id,
     const AdvertisingOptions& advertising_options) {
-  if (!current_) {
+  PcpHandler* handler = current_;
+  if (auto it = advertising_handler_by_client_.find(client->GetClientId());
+      it != advertising_handler_by_client_.end()) {
+    handler = it->second;
+  }
+  if (!handler) {
     return {Status::kOutOfOrderApiCall};
   }
-  return current_->UpdateAdvertisingOptions(client, service_id,
-                                            advertising_options);
+  return handler->UpdateAdvertisingOptions(client, service_id,
+                                           advertising_options);
 }
 
 Status PcpManager::UpdateDiscoveryOptions(
     ClientProxy* client, absl::string_view service_id,
     const DiscoveryOptions& discovery_options) {
-  if (!current_) {
+  PcpHandler* handler = current_;
+  if (auto it = discovering_handler_by_client_.find(client->GetClientId());
+      it != discovering_handler_by_client_.end()) {
+    handler = it->second;
+  }
+  if (!handler) {
     return {Status::kOutOfOrderApiCall};
   }
-  return current_->UpdateDiscoveryOptions(client, service_id,
-                                          discovery_options);
+  return handler->UpdateDiscoveryOptions(client, service_id, discovery_options);
 }
 
 bool PcpManager::SetCurrentPcpHandler(Strategy strategy) {

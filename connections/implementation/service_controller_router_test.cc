@@ -1382,10 +1382,7 @@ TEST_F(ServiceControllerRouterTest, StopAllEndpointsCalled) {
                                 "token");
   client_.OnConnectionAccepted(kRemoteEndpointId);
 
-  EXPECT_CALL(*mock_, DisconnectFromEndpoint).Times(1);
-  EXPECT_CALL(*mock_, StopAdvertising).Times(1);
-  EXPECT_CALL(*mock_, StopDiscovery).Times(1);
-  EXPECT_CALL(*mock_, ShutdownBwuManagerExecutors).Times(1);
+  EXPECT_CALL(*mock_, FinishClientSession(&client_)).Times(1);
 
   {
     absl::MutexLock lock(mutex_);
@@ -1411,6 +1408,140 @@ TEST_F(ServiceControllerRouterTest, StopAllEndpointsCalled) {
   EXPECT_FALSE(client_.IsConnectedToEndpoint(kRemoteEndpointId));
   EXPECT_TRUE(client_.GetConnectedEndpoints().empty());
   EXPECT_TRUE(client_.GetPendingConnectedEndpoints().empty());
+}
+
+TEST_F(ServiceControllerRouterTest,
+       StopAllEndpointsRunsAfterQueuedRequestConnection) {
+  absl::Notification request_started;
+  absl::Notification allow_request_finish;
+  absl::Notification request_cb_done;
+  absl::Notification stop_cb_done;
+  std::vector<std::string> call_order;
+  absl::Mutex order_mutex;
+  struct UnblockGuard {
+    absl::Notification* allow_finish;
+    absl::Notification* req_done;
+    absl::Notification* stop_done;
+    bool stop_queued = false;
+    ~UnblockGuard() {
+      if (!allow_finish->HasBeenNotified()) {
+        allow_finish->Notify();
+      }
+      req_done->WaitForNotificationWithTimeout(absl::Seconds(5));
+      if (stop_queued) {
+        stop_done->WaitForNotificationWithTimeout(absl::Seconds(5));
+      }
+    }
+  } guard{&allow_request_finish, &request_cb_done, &stop_cb_done};
+
+  EXPECT_CALL(*mock_, RequestConnection(&client_, kRemoteEndpointId, testing::_,
+                                        testing::_))
+      .WillOnce([&](ClientProxy*, const std::string&,
+                    const ConnectionRequestInfo&, const ConnectionOptions&) {
+        {
+          absl::MutexLock lock(order_mutex);
+          call_order.push_back("request_start");
+        }
+        request_started.Notify();
+        allow_request_finish.WaitForNotification();
+        {
+          absl::MutexLock lock(order_mutex);
+          call_order.push_back("request_end");
+        }
+        return Status{Status::kSuccess};
+      });
+  EXPECT_CALL(*mock_, FinishClientSession(&client_))
+      .WillOnce([&](ClientProxy*) {
+        absl::MutexLock lock(order_mutex);
+        call_order.push_back("finish_session");
+      });
+
+  router_.RequestConnection(&client_, kRemoteEndpointId, kConnectionRequestInfo,
+                            kConnectionOptions,
+                            [&](Status) { request_cb_done.Notify(); });
+  ASSERT_TRUE(request_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Queue StopAllEndpoints while RequestConnection is still executing on the
+  // serializer thread; FinishClientSession must not start until
+  // RequestConnection returns.
+  guard.stop_queued = true;
+  router_.StopAllEndpoints(&client_, [&](Status) { stop_cb_done.Notify(); });
+  EXPECT_FALSE(stop_cb_done.HasBeenNotified());
+
+  allow_request_finish.Notify();
+  ASSERT_TRUE(request_cb_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  ASSERT_TRUE(stop_cb_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  absl::MutexLock lock(order_mutex);
+  EXPECT_THAT(call_order,
+              testing::ElementsAre("request_start", "request_end",
+                                   "finish_session"));
+}
+
+TEST_F(ServiceControllerRouterTest,
+       DestructorDrainsQueuedStopAllEndpointsBeforeStoppingController) {
+  absl::Notification request_started;
+  absl::Notification allow_request_finish;
+  absl::Notification stop_cb_done;
+  ClientProxy client;
+  std::vector<std::string> call_order;
+  absl::Mutex order_mutex;
+
+  auto router = std::make_unique<ServiceControllerRouter>();
+  auto mock = std::make_unique<MockServiceController>();
+  MockServiceController* mock_ptr = mock.get();
+  router->SetServiceControllerForTesting(std::move(mock));
+
+  struct UnblockGuard {
+    absl::Notification* allow_finish;
+    ~UnblockGuard() {
+      if (!allow_finish->HasBeenNotified()) {
+        allow_finish->Notify();
+      }
+    }
+  } unblock_guard{&allow_request_finish};
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_ptr, RequestConnection(&client, kRemoteEndpointId,
+                                             testing::_, testing::_))
+        .WillOnce([&](ClientProxy*, const std::string&,
+                      const ConnectionRequestInfo&, const ConnectionOptions&) {
+          {
+            absl::MutexLock lock(order_mutex);
+            call_order.push_back("request");
+          }
+          request_started.Notify();
+          allow_request_finish.WaitForNotification();
+          return Status{Status::kSuccess};
+        });
+    EXPECT_CALL(*mock_ptr, FinishClientSession(&client))
+        .WillOnce([&](ClientProxy*) {
+          absl::MutexLock lock(order_mutex);
+          call_order.push_back("finish_session");
+        });
+    EXPECT_CALL(*mock_ptr, Stop()).WillOnce([&]() {
+      absl::MutexLock lock(order_mutex);
+      call_order.push_back("stop");
+    });
+  }
+
+  router->RequestConnection(&client, kRemoteEndpointId, kConnectionRequestInfo,
+                            kConnectionOptions, [](Status) {});
+  ASSERT_TRUE(request_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Queue StopAllEndpoints behind the blocked RequestConnection, then release
+  // RequestConnection and destroy the router immediately without waiting on
+  // stop_cb_done. ~ServiceControllerRouter() must drain FinishClientSession()
+  // on serializer_ before calling service_controller_->Stop().
+  router->StopAllEndpoints(&client, [&](Status) { stop_cb_done.Notify(); });
+  allow_request_finish.Notify();
+  router.reset();
+
+  EXPECT_TRUE(stop_cb_done.HasBeenNotified());
+  absl::MutexLock lock(order_mutex);
+  EXPECT_THAT(call_order,
+              testing::ElementsAre("request", "finish_session", "stop"));
 }
 
 TEST_F(ServiceControllerRouterTest, SetCustomSavePathCalled) {

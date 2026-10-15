@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/pcp.h"
 #include "connections/listeners.h"
@@ -127,6 +128,14 @@ class PcpHandler {
   // will terminate. Update state in ClientProxy.
   virtual Status RejectConnection(ClientProxy* client,
                                   const std::string& endpoint_id) = 0;
+
+  // Synchronously cancels and closes any pre-connection-initiated pending
+  // handshakes, cancels delayed-close alarms (and unregisters those endpoints
+  // on `EndpointManager`), and cancels endpoint-lost alarms associated with
+  // `client`. Does not unregister remaining endpoints or flush queued
+  // `EndpointManager` tasks; callers destroying `client` should call
+  // `EndpointManager::UnregisterEndpointsForClient(client)` afterward.
+  virtual void CancelPendingConnections(ClientProxy* absl_nonnull client) = 0;
 
   virtual Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,

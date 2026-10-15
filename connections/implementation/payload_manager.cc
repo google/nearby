@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
@@ -125,6 +126,17 @@ Status PayloadManager::CancelPayload(ClientProxy* client,
   return {Status::kPayloadUnknown};
 }
 
+void PayloadManager::CancelPayloadsForClient(ClientProxy* absl_nonnull client) {
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client->GetClientId());
+  absl::Notification status_updates_drained;
+  if (payload_status_update_executor_.Execute(
+          "flush-payload-status-updates",
+          [&status_updates_drained]() { status_updates_drained.Notify(); })) {
+    status_updates_drained.WaitForNotification();
+  }
+}
+
 // @EndpointManagerDataPool
 void PayloadManager::OnIncomingFrame(
     OfflineFrame& offline_frame, const std::string& from_endpoint_id,
@@ -172,44 +184,45 @@ void PayloadManager::OnEndpointDisconnect(
     barrier->Notify();
     return;
   }
-  RunOnStatusUpdateThread(
-      "payload-manager-on-disconnect",
-      [this, client, endpoint_id, barrier = std::move(barrier),
-       reason]() {
-        // Iterate through all our payloads and look for payloads associated
-        // with this endpoint.
-        PayloadStatus payload_status;
-        OperationResultCode operation_result_code;
-        switch (reason) {
-          case location::nearby::proto::connections::DisconnectionReason::
-              LOCAL_DISCONNECTION:
-            payload_status = PayloadStatus::LOCAL_CLIENT_DISCONNECTION;
-            operation_result_code =
-                OperationResultCode::CLIENT_CANCELLATION_LOCAL_DISCONNECT;
-            break;
-          case location::nearby::proto::connections::DisconnectionReason::
-              REMOTE_DISCONNECTION:
-            payload_status = PayloadStatus::REMOTE_CLIENT_DISCONNECTION;
-            operation_result_code =
-                OperationResultCode::CLIENT_CANCELLATION_REMOTE_DISCONNECT;
-            break;
-          case location::nearby::proto::connections::DisconnectionReason::
-              IO_ERROR:
-          default:
-            payload_status = PayloadStatus::ENDPOINT_IO_ERROR;
-            operation_result_code =
-                AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
-                    client->GetConnectedMedium(endpoint_id));
-            break;
-        }
+  if (!payload_status_update_executor_.Execute(
+          "payload-manager-on-disconnect",
+          [this, client, endpoint_id, barrier, reason]() {
+            // Iterate through all our payloads and look for payloads associated
+            // with this endpoint.
+            PayloadStatus payload_status;
+            OperationResultCode operation_result_code;
+            switch (reason) {
+              case location::nearby::proto::connections::DisconnectionReason::
+                  LOCAL_DISCONNECTION:
+                payload_status = PayloadStatus::LOCAL_CLIENT_DISCONNECTION;
+                operation_result_code =
+                    OperationResultCode::CLIENT_CANCELLATION_LOCAL_DISCONNECT;
+                break;
+              case location::nearby::proto::connections::DisconnectionReason::
+                  REMOTE_DISCONNECTION:
+                payload_status = PayloadStatus::REMOTE_CLIENT_DISCONNECTION;
+                operation_result_code =
+                    OperationResultCode::CLIENT_CANCELLATION_REMOTE_DISCONNECT;
+                break;
+              case location::nearby::proto::connections::DisconnectionReason::
+                  IO_ERROR:
+              default:
+                payload_status = PayloadStatus::ENDPOINT_IO_ERROR;
+                operation_result_code =
+                    AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
+                        client->GetConnectedMedium(endpoint_id));
+                break;
+            }
 
-        incoming_payload_manager_.OnEndpointDisconnect(
-            client, endpoint_id, payload_status, operation_result_code);
-        outgoing_payload_manager_.OnEndpointDisconnect(
-            client, endpoint_id, payload_status, operation_result_code);
+            incoming_payload_manager_.OnEndpointDisconnect(
+                client, endpoint_id, payload_status, operation_result_code);
+            outgoing_payload_manager_.OnEndpointDisconnect(
+                client, endpoint_id, payload_status, operation_result_code);
 
-        barrier->Notify();
-      });
+            barrier->Notify();
+          })) {
+    barrier->Notify();
+  }
 }
 
 // @EndpointManagerDataPool
