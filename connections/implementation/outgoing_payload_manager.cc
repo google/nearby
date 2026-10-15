@@ -27,6 +27,7 @@
 
 #include "absl/algorithm/container.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/str_cat.h"
@@ -237,7 +238,8 @@ std::string OutgoingPayloadManager::ToString(EndpointInfo::Status status) {
 
 // Creates and starts tracking an OutgoingPendingPayload for this Payload.
 Payload::Id OutgoingPayloadManager::CreateOutgoingPayload(
-    Payload payload, const std::vector<std::string>& endpoint_ids) {
+    int64_t client_id, Payload payload,
+    const std::vector<std::string>& endpoint_ids) {
   ErrorOr<std::unique_ptr<OutgoingInternalPayload>> result =
       CreateOutgoingInternalPayload(std::move(payload));
   if (result.has_error()) {
@@ -252,12 +254,76 @@ Payload::Id OutgoingPayloadManager::CreateOutgoingPayload(
   absl::MutexLock lock(mutex_);
   outgoing_pending_payloads_.StartTrackingPayload(
       payload_id, std::make_unique<OutgoingPendingPayload>(
-                      std::move(internal_payload), endpoint_ids, [this]() {
+                      client_id, std::move(internal_payload), endpoint_ids,
+                      [this]() {
                         RunOnStatusUpdateThread("~OutgoingPendingPayload",
                                                 [this]() { NotifyShutdown(); });
                       }));
 
   return payload_id;
+}
+
+void OutgoingPayloadManager::EraseSendTaskLocked(
+    const std::shared_ptr<SendTask>& task) {
+  auto it = active_send_tasks_.find(task->client_id);
+  if (it == active_send_tasks_.end()) {
+    return;
+  }
+  auto& tasks = it->second;
+  tasks.erase(std::remove(tasks.begin(), tasks.end(), task), tasks.end());
+  if (tasks.empty()) {
+    active_send_tasks_.erase(it);
+  }
+}
+
+void OutgoingPayloadManager::CancelPayloadsForClientAndWait(int64_t client_id) {
+  std::vector<Payload::Id> unstarted_payload_ids;
+  {
+    absl::MutexLock lock(mutex_);
+    outgoing_pending_payloads_.ForEachPayload(
+        [client_id](OutgoingPendingPayload* pending) {
+          if (pending->GetClientId() == client_id) {
+            pending->MarkLocallyCanceledAndClose();
+          }
+        });
+    if (auto it = active_send_tasks_.find(client_id);
+        it != active_send_tasks_.end()) {
+      auto& tasks = it->second;
+      for (auto task_it = tasks.begin(); task_it != tasks.end();) {
+        const std::shared_ptr<SendTask>& task = *task_it;
+        task->canceled = true;
+        if (!task->started) {
+          unstarted_payload_ids.push_back(task->payload_id);
+          task_it = tasks.erase(task_it);
+        } else {
+          ++task_it;
+        }
+      }
+      if (tasks.empty()) {
+        active_send_tasks_.erase(it);
+      }
+    }
+  }
+  for (Payload::Id payload_id : unstarted_payload_ids) {
+    outgoing_pending_payloads_.StopTrackingPayloadIfClientMatches(payload_id,
+                                                                  client_id);
+  }
+
+  absl::MutexLock lock(mutex_);
+  auto no_started_tasks = [this, client_id]()
+                              ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    auto it = active_send_tasks_.find(client_id);
+    if (it == active_send_tasks_.end()) {
+      return true;
+    }
+    for (const std::shared_ptr<SendTask>& task : it->second) {
+      if (task->started) {
+        return false;
+      }
+    }
+    return true;
+  };
+  mutex_.Await(absl::Condition(&no_started_tasks));
 }
 
 void OutgoingPayloadManager::CancelAllPayloadsAndWait() {
@@ -348,66 +414,102 @@ void OutgoingPayloadManager::SendPayload(
           ? payload.GetOffset()
           : 0;
 
+  const int64_t client_id = client->GetClientId();
   Payload::Id payload_id =
-      CreateOutgoingPayload(std::move(payload), endpoint_ids);
-  executor->Execute("send-payload", [this, client, endpoint_ids, payload_id,
-                                     payload_type, resume_offset,
-                                     payload_total_size]() {
-    if (shutdown_->load()) return;
-    std::shared_ptr<OutgoingPendingPayload> pending_payload =
-        GetOutgoingPayload(payload_id);
-    if (!pending_payload) {
-      RecordInvalidPayloadAnalytics(
-          client, endpoint_ids, payload_id, payload_type, resume_offset,
-          payload_total_size,
-          OperationResultCode::
-              NEARBY_GENERIC_OUTGOING_PAYLOAD_CREATION_FAILURE);
-      VLOG(1) << "PayloadManager failed to create InternalPayload for outgoing "
+      CreateOutgoingPayload(client_id, std::move(payload), endpoint_ids);
+  auto task = std::make_shared<SendTask>(
+      SendTask{.client_id = client_id, .payload_id = payload_id});
+  {
+    absl::MutexLock lock(mutex_);
+    active_send_tasks_[client_id].push_back(task);
+  }
+  bool scheduled = executor->Execute(
+      "send-payload",
+      [this, client, task, endpoint_ids, payload_id, payload_type,
+       resume_offset, payload_total_size]() {
+        bool should_abort = false;
+        {
+          absl::MutexLock lock(mutex_);
+          if (task->canceled || shutdown_->load(std::memory_order_acquire)) {
+            EraseSendTaskLocked(task);
+            should_abort = true;
+          } else {
+            task->started = true;
+          }
+        }
+        if (should_abort) {
+          outgoing_pending_payloads_.StopTrackingPayloadIfClientMatches(
+              payload_id, task->client_id);
+          return;
+        }
+        absl::Cleanup erase_task = [this, task]() {
+          absl::MutexLock lock(mutex_);
+          EraseSendTaskLocked(task);
+        };
+        std::shared_ptr<OutgoingPendingPayload> pending_payload =
+            GetOutgoingPayload(payload_id);
+        if (!pending_payload) {
+          RecordInvalidPayloadAnalytics(
+              client, endpoint_ids, payload_id, payload_type, resume_offset,
+              payload_total_size,
+              OperationResultCode::
+                  NEARBY_GENERIC_OUTGOING_PAYLOAD_CREATION_FAILURE);
+          VLOG(1)
+              << "PayloadManager failed to create InternalPayload for outgoing "
                  "payload_id="
               << payload_id << ", payload_type=" << payload_type
               << ", aborting sendPayload().";
-      return;
-    }
-    OutgoingInternalPayload* outgoing_payload =
-        pending_payload->GetOutgoingInternalPayload();
-    if (!outgoing_payload) return;
-
-    // Payloads of the same type are sent sequentially on this executor, so a
-    // payload may have been waiting in the queue for a while. Mark the
-    // transfer start now so the logged duration/throughput only covers the
-    // actual transfer, not the queueing delay. Bytes before `resume_offset`
-    // are not sent and are therefore excluded from the throughput.
-    pending_payload->SetTransferStart(SystemClock::ElapsedRealtime(),
-                                      resume_offset);
-
-    RecordPayloadStartedAnalytics(client, endpoint_ids, payload_id,
-                                  payload_type, resume_offset,
-                                  outgoing_payload->GetTotalSize());
-
-    PayloadTransferFrame::PayloadHeader payload_header{
-        CreatePayloadHeader(*outgoing_payload, resume_offset)};
-
-    bool should_continue = true;
-    int64_t next_chunk_offset = 0;
-    int index = 0;
-
-    while (should_continue && !shutdown_->load()) {
-      int bytes_sent = SendPayloadLoop(client, *pending_payload, payload_header,
-                                       next_chunk_offset, resume_offset, index);
-      should_continue = (bytes_sent >= 0);
-      if (should_continue) {
-        if (next_chunk_offset == 0 && resume_offset > 0) {
-          next_chunk_offset = resume_offset;
+          return;
         }
-        next_chunk_offset += bytes_sent;
-      }
-      index++;
-    }
+        OutgoingInternalPayload* outgoing_payload =
+            pending_payload->GetOutgoingInternalPayload();
+        if (!outgoing_payload) return;
 
-    RunOnStatusUpdateThread("destroy-payload", [this, payload_id]() {
-      outgoing_pending_payloads_.StopTrackingPayload(payload_id);
-    });
-  });
+        // Payloads of the same type are sent sequentially on this executor, so
+        // a payload may have been waiting in the queue for a while. Mark the
+        // transfer start now so the logged duration/throughput only covers the
+        // actual transfer, not the queueing delay. Bytes before `resume_offset`
+        // are not sent and are therefore excluded from the throughput.
+        pending_payload->SetTransferStart(SystemClock::ElapsedRealtime(),
+                                          resume_offset);
+
+        RecordPayloadStartedAnalytics(client, endpoint_ids, payload_id,
+                                      payload_type, resume_offset,
+                                      outgoing_payload->GetTotalSize());
+
+        PayloadTransferFrame::PayloadHeader payload_header{
+            CreatePayloadHeader(*outgoing_payload, resume_offset)};
+
+        bool should_continue = true;
+        int64_t next_chunk_offset = 0;
+        int index = 0;
+
+        while (should_continue && !shutdown_->load(std::memory_order_acquire)) {
+          int bytes_sent =
+              SendPayloadLoop(client, *pending_payload, payload_header,
+                              next_chunk_offset, resume_offset, index);
+          should_continue = (bytes_sent >= 0);
+          if (should_continue) {
+            if (next_chunk_offset == 0 && resume_offset > 0) {
+              next_chunk_offset = resume_offset;
+            }
+            next_chunk_offset += bytes_sent;
+          }
+          index++;
+        }
+
+        RunOnStatusUpdateThread("destroy-payload", [this, payload_id]() {
+          outgoing_pending_payloads_.StopTrackingPayload(payload_id);
+        });
+      });
+  if (!scheduled) {
+    {
+      absl::MutexLock lock(mutex_);
+      EraseSendTaskLocked(task);
+    }
+    outgoing_pending_payloads_.StopTrackingPayloadIfClientMatches(payload_id,
+                                                                  client_id);
+  }
   VLOG(1) << "PayloadManager: xfer scheduled: self=" << this
           << "; payload_id=" << payload_id << ", payload_type=" << payload_type;
 }
@@ -834,10 +936,12 @@ void OutgoingPayloadManager::EndpointInfo::SetStatusFromControlMessage(
 ////////////////////////// OutgoingPendingPayload //////////////////////////////
 
 OutgoingPayloadManager::OutgoingPendingPayload::OutgoingPendingPayload(
+    int64_t client_id,
     std::unique_ptr<OutgoingInternalPayload> outgoing_payload,
     const std::vector<std::string>& endpoint_ids,
     absl::AnyInvocable<void() &&> destroy_callback)
-    : outgoing_payload_(std::move(outgoing_payload)),
+    : client_id_(client_id),
+      outgoing_payload_(std::move(outgoing_payload)),
       destroy_callback_(std::move(destroy_callback)) {
   // Initially we mark all endpoints as available.
   // Later on some may become canceled, some may experience data transfer
@@ -943,6 +1047,25 @@ void OutgoingPayloadManager::OutgoingPendingPayloads::StopTrackingPayload(
   absl::MutexLock lock(mutex_);
   VLOG(1) << "StopTrackingPayload " << payload_id;
   Remove(pending_payloads_.find(payload_id));
+}
+
+void OutgoingPayloadManager::OutgoingPendingPayloads::
+    StopTrackingPayloadIfClientMatches(Payload::Id payload_id,
+                                       int64_t client_id) {
+  std::shared_ptr<OutgoingPendingPayload> removed_payload;
+  {
+    absl::MutexLock lock(mutex_);
+    auto it = pending_payloads_.find(payload_id);
+    if (it == pending_payloads_.end() ||
+        it->second->GetClientId() != client_id) {
+      return;
+    }
+    VLOG(1) << "StopTrackingPayloadIfClientMatches " << payload_id
+            << " for client " << client_id;
+    it->second->Close();
+    removed_payload = std::move(it->second);
+    pending_payloads_.erase(it);
+  }
 }
 
 void OutgoingPayloadManager::OutgoingPendingPayloads::Remove(

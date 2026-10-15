@@ -28,6 +28,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/connection_options.h"
 #include "connections/implementation/client_proxy.h"
@@ -431,6 +432,153 @@ TEST_F(OutgoingPayloadManagerTest,
 
   EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(payload_id));
   tx->Close();
+}
+
+TEST_F(OutgoingPayloadManagerTest,
+       CancelPayloadsForClientAndWaitUnblocksStreamAndIsolatesOtherClients) {
+  auto [input, tx] = CreatePipe();
+  ASSERT_TRUE(tx->Write("hello").Ok());
+  Payload payload(std::move(input));
+  const Payload::Id payload_id = payload.GetId();
+
+  auto ephemeral_client = std::make_unique<ClientProxy>();
+  auto stream_started = std::make_shared<absl::Notification>();
+  auto status_updates_drained = std::make_shared<absl::Notification>();
+  struct CleanupGuard {
+    OutgoingPayloadManager* mgr;
+    SingleThreadExecutor* status_executor;
+    std::unique_ptr<ClientProxy>* client;
+    OutputStream* tx_stream;
+    ~CleanupGuard() {
+      if (*client != nullptr) {
+        mgr->CancelPayloadsForClientAndWait((*client)->GetClientId());
+        auto drained = std::make_shared<absl::Notification>();
+        if (status_executor->Execute("cleanup-drain",
+                                     [drained]() { drained->Notify(); })) {
+          drained->WaitForNotificationWithTimeout(kDefaultTimeout);
+        }
+        client->reset();
+      }
+      tx_stream->Close();
+    }
+  } cleanup{&outgoing_payload_manager_, &status_update_executor_,
+            &ephemeral_client, tx.get()};
+
+  ConnectionResponseInfo info{
+      .remote_endpoint_info = ByteArray{"remote"},
+      .authentication_token = "auth",
+      .raw_authentication_token = ByteArray{"auth"},
+      .is_incoming_connection = false,
+  };
+  ephemeral_client->OnConnectionInitiated(
+      std::string(kEndpointA), info, ConnectionOptions{}, ConnectionListener{},
+      "token");
+  ephemeral_client->LocalEndpointAcceptedConnection(
+      std::string(kEndpointA),
+      PayloadListener{
+          .payload_progress_cb =
+              [payload_id, stream_started](absl::string_view,
+                                           const PayloadProgressInfo& update) {
+                if (update.payload_id == payload_id &&
+                    update.status == PayloadProgressInfo::Status::kInProgress &&
+                    !stream_started->HasBeenNotified()) {
+                  stream_started->Notify();
+                }
+              },
+      });
+  ephemeral_client->RemoteEndpointAcceptedConnection(std::string(kEndpointA));
+  ephemeral_client->OnConnectionAccepted(std::string(kEndpointA));
+
+  outgoing_payload_manager_.SendPayload(
+      ephemeral_client.get(), {std::string(kEndpointA)}, std::move(payload));
+  // Wait until the first chunk is sent and the worker is actively blocked
+  // reading the open stream before exercising CancelPayloadsForClientAndWait.
+  ASSERT_TRUE(stream_started->WaitForNotificationWithTimeout(kDefaultTimeout));
+
+  // Cancelling a different client with no active send tasks must return
+  // immediately without cancelling `ephemeral_client`'s blocked stream.
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client_.GetClientId());
+  EXPECT_TRUE(tx->Write("still-open").Ok());
+
+  // Cancelling `ephemeral_client` must unblock the stream send loop and wait
+  // for its executor task to finish before destroying the client.
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      ephemeral_client->GetClientId());
+  status_update_executor_.Execute("drain-status-updates",
+                                  [status_updates_drained]() {
+                                    status_updates_drained->Notify();
+                                  });
+  ASSERT_TRUE(status_updates_drained->WaitForNotificationWithTimeout(
+      kDefaultTimeout));
+  ephemeral_client.reset();
+  tx->Close();
+}
+
+TEST_F(OutgoingPayloadManagerTest,
+       CancelPayloadsForClientAndWaitDoesNotBlockBehindAnotherClientsStream) {
+  // client_a blocks stream_payload_executor_ with an open stream.
+  auto [input_a, tx_a] = CreatePipe();
+  ASSERT_TRUE(tx_a->Write("chunk_a").Ok());
+  Payload payload_a(std::move(input_a));
+  Payload::Id payload_a_id = payload_a.GetId();
+  outgoing_payload_manager_.SendPayload(&client_, {std::string(kEndpointA)},
+                                        std::move(payload_a));
+  ASSERT_TRUE(WaitForProgress([payload_a_id](const PayloadProgressInfo& info) {
+    return info.payload_id == payload_a_id &&
+           info.status == PayloadProgressInfo::Status::kInProgress;
+  }));
+
+  // client_b queues a kStream payload behind client_a's blocked stream.
+  auto client_b = std::make_unique<ClientProxy>();
+  ConnectionResponseInfo info{
+      .remote_endpoint_info = ByteArray{"remote"},
+      .authentication_token = "auth",
+      .raw_authentication_token = ByteArray{"auth"},
+      .is_incoming_connection = false,
+  };
+  client_b->OnConnectionInitiated(std::string(kEndpointA), info,
+                                  ConnectionOptions{}, ConnectionListener{},
+                                  "token-b");
+  client_b->LocalEndpointAcceptedConnection(std::string(kEndpointA),
+                                            PayloadListener{});
+  client_b->RemoteEndpointAcceptedConnection(std::string(kEndpointA));
+  client_b->OnConnectionAccepted(std::string(kEndpointA));
+
+  auto [input_b, tx_b] = CreatePipe();
+  Payload payload_b(std::move(input_b));
+  Payload::Id payload_b_id = payload_b.GetId();
+  outgoing_payload_manager_.SendPayload(
+      client_b.get(), {std::string(kEndpointA)}, std::move(payload_b));
+
+  // Cancelling client_b must return promptly without waiting for client_a's
+  // blocked stream, close client_b's stream handle immediately, and allow
+  // destroying client_b before client_a's stream finishes without UAF.
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client_b->GetClientId());
+  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(payload_b_id));
+  client_b.reset();
+
+  // Now finish client_a's stream so stream_payload_executor_ dequeues and
+  // skips client_b's canceled task without dereferencing destroyed client_b.
+  tx_a->Close();
+  ASSERT_TRUE(WaitForProgress([payload_a_id](const PayloadProgressInfo& info) {
+    return info.payload_id == payload_a_id &&
+           info.status == PayloadProgressInfo::Status::kSuccess;
+  }));
+  // Drain stream_payload_executor_ by sending and completing a follow-up stream
+  // on client_a so client_b's skipped lambda has definitely run under ASan.
+  auto [input_c, tx_c] = CreatePipe();
+  tx_c->Close();
+  Payload payload_c(std::move(input_c));
+  Payload::Id payload_c_id = payload_c.GetId();
+  outgoing_payload_manager_.SendPayload(&client_, {std::string(kEndpointA)},
+                                        std::move(payload_c));
+  ASSERT_TRUE(WaitForProgress([payload_c_id](const PayloadProgressInfo& info) {
+    return info.payload_id == payload_c_id &&
+           info.status == PayloadProgressInfo::Status::kSuccess;
+  }));
+  tx_b->Close();
 }
 
 }  // namespace

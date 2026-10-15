@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
@@ -48,6 +49,13 @@ class PayloadManager : public EndpointManager::FrameProcessor {
                    const std::vector<std::string>& endpoint_ids,
                    Payload payload);
   Status CancelPayload(ClientProxy* client, Payload::Id payload_id);
+  // Cancels all outgoing payloads for `client`, waits for any queued or
+  // in-flight `SendPayload` tasks for `client` to finish, and drains queued
+  // status update callbacks on `payload_status_update_executor_`. Callers
+  // tearing down `client` should call this after
+  // `EndpointManager::UnregisterEndpointsForClient(client)` so no reader thread
+  // can enqueue additional incoming payload updates.
+  void CancelPayloadsForClient(ClientProxy* absl_nonnull client);
 
   // @EndpointManagerReaderThread
   void OnIncomingFrame(

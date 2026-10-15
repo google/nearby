@@ -146,6 +146,95 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       absl::string_view local_endpoint_info,
       const DiscoveryOptions& discovery_options)
       RUN_ON_PCP_HANDLER_THREAD() override;
+  void OnClientCancelled(std::int64_t client_id)
+      RUN_ON_PCP_HANDLER_THREAD() override;
+
+  // Exposed as protected for testing late medium callbacks after teardown.
+  void BluetoothDeviceDiscoveredHandler(ClientProxy* client,
+                                        std::int64_t client_id,
+                                        const std::string& service_id,
+                                        BluetoothDevice device);
+  void BluetoothNameChangedHandler(ClientProxy* client, std::int64_t client_id,
+                                   const std::string& service_id,
+                                   BluetoothDevice device);
+  void BluetoothDeviceLostHandler(ClientProxy* client, std::int64_t client_id,
+                                  const std::string& service_id,
+                                  BluetoothDevice& device);
+  void BluetoothConnectionAcceptedHandler(
+      ClientProxy* client, std::int64_t client_id,
+      NearbyDevice::Type device_type, const std::string& service_id,
+      std::unique_ptr<EndpointChannel> channel);
+
+  void BlePeripheralDiscoveredHandler(ClientProxy* client,
+                                      std::int64_t client_id,
+                                      BlePeripheral peripheral,
+                                      const std::string& service_id,
+                                      const ByteArray& advertisement_bytes,
+                                      bool fast_advertisement);
+  void BlePeripheralLostHandler(ClientProxy* client, std::int64_t client_id,
+                                BlePeripheral peripheral,
+                                const std::string& service_id,
+                                const ByteArray& advertisement_bytes,
+                                bool fast_advertisement);
+  void BleInstantLostHandler(ClientProxy* client, std::int64_t client_id,
+                             BlePeripheral peripheral,
+                             const std::string& service_id,
+                             const ByteArray& advertisement_bytes,
+                             bool fast_advertisement);
+  void BleConnectionAcceptedHandler(ClientProxy* client, std::int64_t client_id,
+                                    NearbyDevice::Type device_type,
+                                    BleSocket socket,
+                                    const std::string& service_id);
+  void BleL2capConnectionAcceptedHandler(ClientProxy* client,
+                                         std::int64_t client_id,
+                                         NearbyDevice::Type device_type,
+                                         BleL2capSocket socket,
+                                         const std::string& service_id);
+  // The refactor version of BleConnectionAcceptedHandler() and
+  // BleL2capConnectionAcceptedHandler above.
+  void BleConnectionAcceptedHandler2(ClientProxy* client,
+                                     std::int64_t client_id,
+                                     NearbyDevice::Type device_type,
+                                     std::unique_ptr<mediums::BleSocket> socket,
+                                     const std::string& service_id);
+
+  void AwdlServiceDiscoveredHandler(ClientProxy* client, std::int64_t client_id,
+                                    NsdServiceInfo service_info,
+                                    const std::string& service_id);
+  void AwdlServiceLostHandler(ClientProxy* client, std::int64_t client_id,
+                              NsdServiceInfo service_info,
+                              const std::string& service_id);
+  void AwdlConnectionAcceptedHandler(ClientProxy* client,
+                                     std::int64_t client_id,
+                                     NearbyDevice::Type device_type,
+                                     const std::string& service_id,
+                                     std::unique_ptr<EndpointChannel> channel);
+
+  void WifiAwareServiceDiscoveredHandler(ClientProxy* client,
+                                         std::int64_t client_id,
+                                         WifiAwareServiceInfo service_info,
+                                         absl::string_view service_id);
+  void WifiAwareServiceLostHandler(ClientProxy* client, std::int64_t client_id,
+                                   WifiAwareServiceInfo service_info,
+                                   absl::string_view service_id);
+  void WifiAwareConnectionAcceptedHandler(
+      ClientProxy* client, std::int64_t client_id,
+      NearbyDevice::Type device_type, absl::string_view service_id,
+      std::unique_ptr<EndpointChannel> channel);
+
+  void WifiLanServiceDiscoveredHandler(ClientProxy* client,
+                                       std::int64_t client_id,
+                                       NsdServiceInfo service_info,
+                                       const std::string& service_id);
+  void WifiLanServiceLostHandler(ClientProxy* client, std::int64_t client_id,
+                                 NsdServiceInfo service_info,
+                                 const std::string& service_id);
+  void WifiLanConnectionAcceptedHandler(ClientProxy* client,
+                                        std::int64_t client_id,
+                                        const std::string& local_endpoint_id,
+                                        NearbyDevice::Type device_type,
+                                        const std::string& service_id,
+                                        WifiLanSocket socket);
 
  private:
   // Holds the state required to re-create a BleEndpoint we see on a
@@ -211,18 +300,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                 BluetoothEndpointRetirementScope scope,
                                 absl::string_view reason)
       RUN_ON_PCP_HANDLER_THREAD();
-  void BluetoothDeviceDiscoveredHandler(ClientProxy* client,
-                                        const std::string& service_id,
-                                        BluetoothDevice device);
-  void BluetoothNameChangedHandler(ClientProxy* client,
-                                   const std::string& service_id,
-                                   BluetoothDevice device);
-  void BluetoothDeviceLostHandler(ClientProxy* client,
-                                  const std::string& service_id,
-                                  BluetoothDevice& device);
-  void BluetoothConnectionAcceptedHandler(
-      ClientProxy* client, NearbyDevice::Type device_type,
-      const std::string& service_id, std::unique_ptr<EndpointChannel> channel);
   ErrorOr<location::nearby::proto::connections::Medium>
   StartBluetoothAdvertising(ClientProxy* client, const std::string& service_id,
                             const ByteArray& service_id_hash,
@@ -237,41 +314,14 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       std::vector<Medium>& mediums_started_successfully,
       std::vector<nearby::analytics::OperationResultWithMedium>&
           operation_result_with_mediums,
-      int update_index);
+      int update_index) RUN_ON_PCP_HANDLER_THREAD();
   BasePcpHandler::ConnectImplResult BluetoothConnectImpl(
       ClientProxy* client, BluetoothEndpoint* endpoint);
 
   // Ble
   bool IsRecognizedBleEndpoint(absl::string_view service_id,
                                const BleAdvertisement& advertisement) const;
-  void BlePeripheralDiscoveredHandler(ClientProxy* client,
-                                      BlePeripheral peripheral,
-                                      const std::string& service_id,
-                                      const ByteArray& advertisement_bytes,
-                                      bool fast_advertisement);
-  void BlePeripheralLostHandler(ClientProxy* client, BlePeripheral peripheral,
-                                const std::string& service_id,
-                                const ByteArray& advertisement_bytes,
-                                bool fast_advertisement);
-  void BleInstantLostHandler(ClientProxy* client, BlePeripheral peripheral,
-                             const std::string& service_id,
-                             const ByteArray& advertisement_bytes,
-                             bool fast_advertisement);
   void BleLegacyDeviceDiscoveredHandler();
-  void BleConnectionAcceptedHandler(ClientProxy* client,
-                                    NearbyDevice::Type device_type,
-                                    BleSocket socket,
-                                    const std::string& service_id);
-  void BleL2capConnectionAcceptedHandler(ClientProxy* client,
-                                         NearbyDevice::Type device_type,
-                                         BleL2capSocket socket,
-                                         const std::string& service_id);
-  // The refactor version of BleConnectionAcceptedHandler() and
-  // BleL2capConnectionAcceptedHandler above.
-  void BleConnectionAcceptedHandler2(ClientProxy* client,
-                                     NearbyDevice::Type device_type,
-                                     std::unique_ptr<mediums::BleSocket> socket,
-                                     const std::string& service_id);
   ErrorOr<location::nearby::proto::connections::Medium> StartBleAdvertising(
       ClientProxy* client, const std::string& service_id,
       const std::string& local_endpoint_id,
@@ -283,15 +333,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   BasePcpHandler::ConnectImplResult BleConnectImpl(ClientProxy* client,
                                                    BleEndpoint* endpoint);
   // Awdl
-  void AwdlServiceDiscoveredHandler(ClientProxy* client,
-                                    NsdServiceInfo service_info,
-                                    const std::string& service_id);
-  void AwdlServiceLostHandler(ClientProxy* client, NsdServiceInfo service_info,
-                              const std::string& service_id);
-  void AwdlConnectionAcceptedHandler(ClientProxy* client,
-                                     NearbyDevice::Type device_type,
-                                     const std::string& service_id,
-                                     std::unique_ptr<EndpointChannel> channel);
   BasePcpHandler::ConnectImplResult AwdlConnectImpl(ClientProxy* client,
                                                     AwdlEndpoint* endpoint);
   ErrorOr<location::nearby::proto::connections::Medium> StartAwdlAdvertising(
@@ -302,15 +343,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       ClientProxy* client, const std::string& service_id);
 
   // WifiAware
-  void WifiAwareServiceDiscoveredHandler(ClientProxy* client,
-                                         WifiAwareServiceInfo service_info,
-                                         absl::string_view service_id);
-  void WifiAwareServiceLostHandler(ClientProxy* client,
-                                   WifiAwareServiceInfo service_info,
-                                   absl::string_view service_id);
-  void WifiAwareConnectionAcceptedHandler(
-      ClientProxy* client, NearbyDevice::Type device_type,
-      absl::string_view service_id, std::unique_ptr<EndpointChannel> channel);
   ErrorOr<location::nearby::proto::connections::Medium>
   StartWifiAwareAdvertising(ClientProxy* client, absl::string_view service_id,
                             absl::string_view local_endpoint_id,
@@ -325,17 +357,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   bool IsRecognizedWifiServiceEndpoint(
       const std::string& service_id,
       const WifiLanServiceInfo& wifi_lan_service_info) const;
-  void WifiLanServiceDiscoveredHandler(ClientProxy* client,
-                                       NsdServiceInfo service_info,
-                                       const std::string& service_id);
-  void WifiLanServiceLostHandler(ClientProxy* client,
-                                 NsdServiceInfo service_info,
-                                 const std::string& service_id);
-  void WifiLanConnectionAcceptedHandler(ClientProxy* client,
-                                        const std::string& local_endpoint_id,
-                                        NearbyDevice::Type device_type,
-                                        const std::string& service_id,
-                                        WifiLanSocket socket);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanAdvertising(
       ClientProxy* client, const std::string& service_id,
       const std::string& local_endpoint_id,
@@ -373,12 +394,18 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   absl::flat_hash_map<ByteArray, BleEndpointFeatureState>
       found_endpoints_in_ble_discover_cb_;
 
+  struct DiscoveringClient {
+    std::int64_t client_id = 0;
+    ClientProxy* client = nullptr;
+  };
+
   // Maps service id to its client.
-  absl::flat_hash_map<std::string, ClientProxy*>
-      paused_bluetooth_clients_discoveries_;
+  absl::flat_hash_map<std::string, DiscoveringClient>
+      paused_bluetooth_clients_discoveries_
+          ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // Maps an active discovering service_id to its owning ClientProxy.
-  absl::flat_hash_map<std::string, ClientProxy*>
+  absl::flat_hash_map<std::string, DiscoveringClient>
       discovering_clients_by_service_id_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 };
 

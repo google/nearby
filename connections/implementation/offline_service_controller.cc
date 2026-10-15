@@ -227,6 +227,43 @@ void OfflineServiceController::SetCustomSavePath(ClientProxy* client,
   payload_manager_.SetCustomSavePath(client, path);
 }
 
+void OfflineServiceController::FinishClientSession(ClientProxy* client) {
+  if (stop_ || client == nullptr) return;
+  LOG(INFO) << "Client " << client->GetClientId()
+            << " finishing client session.";
+  // Stop any advertising, discovery, and incoming listening that may be
+  // underway due to this client, then cancel any pending handshakes and
+  // delayed-close alarms before disconnecting.
+  StopAdvertising(client);
+  StopDiscovery(client);
+  if (client->IsListeningForIncomingConnections()) {
+    StopListeningForIncomingConnections(client);
+  }
+  pcp_manager_.CancelPendingConnections(client);
+
+  // Unregister every endpoint owned by `client` in EndpointManager (closing
+  // channels, notifying FrameProcessors, and synchronously joining each
+  // endpoint's reader and keep-alive threads) and drain queued/trailing
+  // EndpointManager tasks.
+  endpoint_manager_.UnregisterEndpointsForClient(client);
+
+  // Cancel and drain any queued/in-flight outgoing payload transfers and status
+  // update callbacks for `client` now that all reader threads for `client`
+  // have exited.
+  payload_manager_.CancelPayloadsForClient(client);
+
+  // Drain any trailing `DiscardEndpoint` tasks that an exiting outgoing
+  // payload worker may have enqueued before finishing above, then drain
+  // PcpManager in case any OnEndpointDisconnect barrier timed out.
+  endpoint_manager_.UnregisterEndpointsForClient(client);
+  pcp_manager_.CancelPendingConnections(client);
+
+  // Cancel any remaining in-progress upgrades and retry timers and drain
+  // queued BwuManager tasks for `client`, keeping BwuManager's executors alive
+  // for other active clients and subsequent sessions.
+  bwu_manager_.CancelUpgradesForClient(client);
+}
+
 void OfflineServiceController::ShutdownBwuManagerExecutors() {
   LOG(INFO) << "Shutting down BwuManager executors.";
   bwu_manager_.ShutdownExecutors();

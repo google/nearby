@@ -479,12 +479,14 @@ EndpointManager::~EndpointManager() {
     is_shutdown_ = true;
   }
   absl::Notification notification;
-  RunOnEndpointManagerThread("bring-down-endpoints", [this, &notification]() {
-    LOG(INFO) << "Bringing down endpoints";
-    endpoints_.clear();
-    notification.Notify();
-  });
-  notification.WaitForNotification();
+  if (serial_executor_->Execute("bring-down-endpoints",
+                                [this, &notification]() {
+                                  LOG(INFO) << "Bringing down endpoints";
+                                  endpoints_.clear();
+                                  notification.Notify();
+                                })) {
+    notification.WaitForNotification();
+  }
 
   LOG(INFO) << "Bringing down control thread";
   serial_executor_->Shutdown();
@@ -613,7 +615,8 @@ void EndpointManager::RegisterEndpoint(
         EndpointState& endpoint_state =
             *endpoints_
                  .emplace(endpoint_id, std::make_unique<EndpointState>(
-                                           endpoint_id, channel_manager_))
+                                           endpoint_id, client->GetClientId(),
+                                           channel_manager_))
                  .first->second;
 
         LOG(INFO) << "Starting workers: endpoint " << endpoint_id;
@@ -768,6 +771,60 @@ void EndpointManager::DiscardEndpoint(ClientProxy* client,
   });
 }
 
+void EndpointManager::UnregisterEndpointsForClient(
+    ClientProxy* absl_nonnull client) {
+  const int64_t client_id = client->GetClientId();
+
+  // Pass 1: Run after any previously queued RegisterEndpoint /
+  // UnregisterEndpoint / DiscardEndpoint / safe-to-disconnect tasks, and
+  // remove every EndpointState still owned by `client`. Each RemoveEndpoint
+  // call closes the channel, notifies FrameProcessors, and synchronously
+  // destroys EndpointState (joining both `reader_thread_` and
+  // `keep_alive_thread_` that captured `client`). Do not short-circuit on
+  // `is_shutdown_` before enqueueing: if `~EndpointManager()` is mid-shutdown,
+  // queueing on FIFO `serial_executor_` waits until "bring-down-endpoints" has
+  // finished joining all workers (or returns immediately if `serial_executor_`
+  // has already shut down).
+  absl::Notification remove_done;
+  if (!serial_executor_->Execute(
+          "unregister-client-endpoints",
+          [this, client, client_id, &remove_done]() {
+            bool is_shutdown = false;
+            {
+              absl::MutexLock lock(mutex_);
+              is_shutdown = is_shutdown_;
+            }
+            if (!is_shutdown) {
+              std::vector<std::string> endpoints_to_remove;
+              for (const auto& [endpoint_id, state] : endpoints_) {
+                if (state->client_id() == client_id) {
+                  endpoints_to_remove.push_back(endpoint_id);
+                }
+              }
+              for (const std::string& endpoint_id : endpoints_to_remove) {
+                RemoveEndpoint(
+                    client, endpoint_id,
+                    /*notify=*/client->IsConnectedToEndpoint(endpoint_id),
+                    DisconnectionReason::LOCAL_DISCONNECTION);
+              }
+            }
+            remove_done.Notify();
+          })) {
+    return;
+  }
+  remove_done.WaitForNotification();
+
+  // Pass 2: Drain any trailing worker-exit `DiscardEndpoint(..., IO_ERROR)` or
+  // `safe-to-disconnect` tasks that `reader_thread_` or `keep_alive_thread_`
+  // enqueued right before Pass 1 (or an earlier RemoveEndpoint) joined them.
+  absl::Notification drain_done;
+  if (!serial_executor_->Execute("flush-endpoint-manager",
+                                 [&drain_done]() { drain_done.Notify(); })) {
+    return;
+  }
+  drain_done.WaitForNotification();
+}
+
 std::vector<std::string> EndpointManager::SendControlMessage(
     const PayloadTransferFrame::PayloadHeader& header,
     const PayloadTransferFrame::ControlMessage& control,
@@ -785,6 +842,14 @@ std::vector<std::string> EndpointManager::SendControlMessage(
 void EndpointManager::RemoveEndpoint(ClientProxy* client,
                                      const std::string& endpoint_id,
                                      bool notify, DisconnectionReason reason) {
+  auto it = endpoints_.find(endpoint_id);
+  if (it == endpoints_.end() ||
+      it->second->client_id() != client->GetClientId()) {
+    LOG(INFO) << "RemoveEndpoint skipped for endpoint: " << endpoint_id
+              << " (not owned by client " << client->GetClientId() << ")";
+    return;
+  }
+
   LOG(INFO) << "RemoveEndpoint for endpoint: " << endpoint_id
             << ", reason: " << reason;
 

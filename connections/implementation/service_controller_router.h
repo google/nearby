@@ -179,7 +179,6 @@ class ServiceControllerRouter {
  private:
   absl::AnyInvocable<bool()> if_hp_realtek_device_ = []() { return false; };
   void RouteToServiceController(const std::string& name, Runnable runnable);
-  void FinishClientSession(ClientProxy* client);
 
   std::unique_ptr<ServiceController> service_controller_;
   SingleThreadExecutor serializer_;
