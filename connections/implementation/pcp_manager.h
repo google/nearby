@@ -94,6 +94,8 @@ class PcpManager {
                           PayloadListener payload_listener);
   Status RejectConnection(ClientProxy* client, const std::string& endpoint_id);
 
+  void CancelPendingConnections(ClientProxy* client);
+
   Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,
       const AdvertisingOptions& advertising_options);

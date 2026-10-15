@@ -105,6 +105,9 @@ class MockServiceController : public ServiceController {
               (ClientProxy * client, const std::string& endpoint_id),
               (override));
 
+  MOCK_METHOD(void, CancelPendingConnections, (ClientProxy * client),
+              (override));
+
   MOCK_METHOD(Status, UpdateAdvertisingOptions,
               (ClientProxy * client, absl::string_view service_id,
                const AdvertisingOptions& advertising_options),
@@ -114,6 +117,8 @@ class MockServiceController : public ServiceController {
               (ClientProxy * client, absl::string_view service_id,
                const DiscoveryOptions& advertising_options),
               (override));
+
+  MOCK_METHOD(void, FlushEndpointManager, (), (override));
 
   MOCK_METHOD(void, ShutdownBwuManagerExecutors, (), (override));
 

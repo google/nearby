@@ -59,6 +59,10 @@ class ServiceController {
   // controller are affected.
   virtual void Stop() = 0;
 
+  // Blocks until all previously queued tasks on EndpointManager's serial
+  // executor (such as asynchronous DiscardEndpoint tasks) have completed.
+  virtual void FlushEndpointManager() = 0;
+
   // Shuts down executors in the BwuManager. After that no tasks should be
   // running on or posted to BwuManager.
   virtual void ShutdownBwuManagerExecutors() = 0;
@@ -115,6 +119,8 @@ class ServiceController {
 
   virtual void DisconnectFromEndpoint(ClientProxy* client,
                                       const std::string& endpoint_id) = 0;
+
+  virtual void CancelPendingConnections(ClientProxy* client) = 0;
 
   virtual Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,

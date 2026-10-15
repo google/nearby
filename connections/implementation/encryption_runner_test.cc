@@ -14,6 +14,7 @@
 
 #include "connections/implementation/encryption_runner.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -49,6 +50,10 @@ class FakeEndpointChannel : public EndpointChannel {
       : in_(in), out_(out) {}
   ExceptionOr<ByteArray> Read() override {
     read_timestamp_ = SystemClock::ElapsedRealtime();
+    if (absl::Notification* on_read =
+            on_read_.exchange(nullptr, std::memory_order_acq_rel)) {
+      on_read->Notify();
+    }
     return in_ ? in_->Read(kChunkSize) : ExceptionOr<ByteArray>{Exception::kIo};
   }
 
@@ -108,9 +113,14 @@ class FakeEndpointChannel : public EndpointChannel {
   }
   std::string GetLocalEndpointId() const override { return local_endpoint_id_; }
 
+  void SetOnReadNotification(absl::Notification* on_read) {
+    on_read_.store(on_read, std::memory_order_release);
+  }
+
  private:
   InputStream* in_ = nullptr;
   OutputStream* out_ = nullptr;
+  std::atomic<absl::Notification*> on_read_{nullptr};
   absl::Time read_timestamp_ = absl::InfinitePast();
   absl::Time write_timestamp_ = absl::InfinitePast();
   mutable uint32_t next_keep_alive_seq_no_ = 0;
@@ -425,6 +435,234 @@ TEST(EncryptionRunnerTest, ClientSendsGarbageMessage3) {
   auto alert = from_server_to_client.first->Read(kChunkSize);
   EXPECT_TRUE(alert.ok());
   EXPECT_TRUE(alert.result().Empty());
+}
+
+TEST(EncryptionRunnerTest, ServerTimeoutAfterClientProxyDestroyedDoesNotUaf) {
+  auto from_server_to_client = CreatePipe();
+  auto from_client_to_server = CreatePipe();
+  auto server_channel = std::make_shared<FakeEndpointChannel>(
+      /*in=*/from_client_to_server.first.get(),
+      /*out=*/from_server_to_client.second.get());
+  absl::Notification on_read;
+  server_channel->SetOnReadNotification(&on_read);
+  Response response;
+  EncryptionRunner crypto(absl::Milliseconds(100));
+  auto client = std::make_unique<ClientProxy>();
+
+  crypto.StartServer(
+      client.get(), "endpoint_id", server_channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.server_status = Response::Status::kDone;
+                response.server_done.Notify();
+              },
+          .on_failure_cb =
+              [&response, server_channel](const std::string& endpoint_id) {
+                server_channel->Close();
+                response.server_status = Response::Status::kFailed;
+                response.server_done.Notify();
+              },
+      });
+
+  ASSERT_TRUE(on_read.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  client.reset();
+
+  ASSERT_TRUE(
+      response.server_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(response.server_status, Response::Status::kFailed);
+}
+
+TEST(EncryptionRunnerTest, ClientTimeoutAfterClientProxyDestroyedDoesNotUaf) {
+  auto from_server_to_client = CreatePipe();
+  auto from_client_to_server = CreatePipe();
+  auto client_channel = std::make_shared<FakeEndpointChannel>(
+      /*in=*/from_server_to_client.first.get(),
+      /*out=*/from_client_to_server.second.get());
+  absl::Notification on_read;
+  client_channel->SetOnReadNotification(&on_read);
+  Response response;
+  EncryptionRunner crypto(absl::Milliseconds(100));
+  auto client = std::make_unique<ClientProxy>();
+
+  crypto.StartClient(
+      client.get(), "endpoint_id", client_channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.client_status = Response::Status::kDone;
+                response.client_done.Notify();
+              },
+          .on_failure_cb =
+              [&response, client_channel](const std::string& endpoint_id) {
+                client_channel->Close();
+                response.client_status = Response::Status::kFailed;
+                response.client_done.Notify();
+              },
+      });
+
+  ASSERT_TRUE(on_read.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  client.reset();
+
+  ASSERT_TRUE(
+      response.client_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(response.client_status, Response::Status::kFailed);
+}
+
+TEST(EncryptionRunnerTest,
+     ServerPeerGarbageAfterClientProxyDestroyedDoesNotUaf) {
+  auto from_server_to_client = CreatePipe();
+  auto from_client_to_server = CreatePipe();
+  auto server_channel = std::make_shared<FakeEndpointChannel>(
+      /*in=*/from_client_to_server.first.get(),
+      /*out=*/from_server_to_client.second.get());
+  absl::Notification on_read;
+  server_channel->SetOnReadNotification(&on_read);
+  Response response;
+  EncryptionRunner crypto;
+  auto client = std::make_unique<ClientProxy>();
+
+  crypto.StartServer(
+      client.get(), "endpoint_id", server_channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.server_status = Response::Status::kDone;
+                response.server_done.Notify();
+              },
+          .on_failure_cb =
+              [&response, server_channel](const std::string& endpoint_id) {
+                server_channel->Close();
+                response.server_status = Response::Status::kFailed;
+                response.server_done.Notify();
+              },
+      });
+
+  ASSERT_TRUE(on_read.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  client.reset();
+  // Close the peer's read end so sending the UKEY2 alert fails and hits the
+  // error-logging path in HandleAlertException().
+  from_server_to_client.first->Close();
+  EXPECT_TRUE(
+      from_client_to_server.second->Write("not-a-valid-ukey2-msg").Ok());
+
+  ASSERT_TRUE(
+      response.server_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(response.server_status, Response::Status::kFailed);
+}
+
+TEST(EncryptionRunnerTest,
+     ClientPeerGarbageAfterClientProxyDestroyedDoesNotUaf) {
+  auto from_server_to_client = CreatePipe();
+  auto from_client_to_server = CreatePipe();
+  auto client_channel = std::make_shared<FakeEndpointChannel>(
+      /*in=*/from_server_to_client.first.get(),
+      /*out=*/from_client_to_server.second.get());
+  absl::Notification on_read;
+  client_channel->SetOnReadNotification(&on_read);
+  Response response;
+  EncryptionRunner crypto;
+  auto client = std::make_unique<ClientProxy>();
+
+  crypto.StartClient(
+      client.get(), "endpoint_id", client_channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.client_status = Response::Status::kDone;
+                response.client_done.Notify();
+              },
+          .on_failure_cb =
+              [&response, client_channel](const std::string& endpoint_id) {
+                client_channel->Close();
+                response.client_status = Response::Status::kFailed;
+                response.client_done.Notify();
+              },
+      });
+
+  // Wait for ClientRunnable to write Message 1 and park in Read() for Msg 2.
+  ASSERT_TRUE(on_read.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  client.reset();
+  // Close the peer's read end so sending the UKEY2 alert fails and hits the
+  // error-logging path in HandleAlertException().
+  from_client_to_server.first->Close();
+  EXPECT_TRUE(
+      from_server_to_client.second->Write("not-a-valid-ukey2-msg").Ok());
+
+  ASSERT_TRUE(
+      response.client_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(response.client_status, Response::Status::kFailed);
+}
+
+TEST(EncryptionRunnerTest, NullClientProxyHandledSafely) {
+  auto server_to_client = CreatePipe();
+  auto client_to_server = CreatePipe();
+  auto server_channel = std::make_shared<FakeEndpointChannel>(
+      /*in=*/client_to_server.first.get(),
+      /*out=*/server_to_client.second.get());
+  auto client_in_pipe = CreatePipe();
+  auto client_out_pipe = CreatePipe();
+  auto client_channel = std::make_shared<FakeEndpointChannel>(
+      /*in=*/client_in_pipe.first.get(),
+      /*out=*/client_out_pipe.second.get());
+  Response response;
+  EncryptionRunner crypto(absl::Milliseconds(100));
+
+  crypto.StartServer(
+      /*client=*/nullptr, "endpoint_id", server_channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.server_status = Response::Status::kDone;
+                response.server_done.Notify();
+              },
+          .on_failure_cb =
+              [&response, server_channel](const std::string& endpoint_id) {
+                server_channel->Close();
+                response.server_status = Response::Status::kFailed;
+                response.server_done.Notify();
+              },
+      });
+  crypto.StartClient(
+      /*client=*/nullptr, "endpoint_id", client_channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.client_status = Response::Status::kDone;
+                response.client_done.Notify();
+              },
+          .on_failure_cb =
+              [&response, client_channel](const std::string& endpoint_id) {
+                client_channel->Close();
+                response.client_status = Response::Status::kFailed;
+                response.client_done.Notify();
+              },
+      });
+
+  ASSERT_TRUE(
+      response.server_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  ASSERT_TRUE(
+      response.client_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(response.server_status, Response::Status::kFailed);
+  EXPECT_EQ(response.client_status, Response::Status::kFailed);
 }
 
 }  // namespace

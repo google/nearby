@@ -20,6 +20,7 @@
 
 #include "securegcm/ukey2_handshake.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/time/time.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "internal/platform/atomic_boolean.h"
@@ -32,12 +33,16 @@ namespace connections {
 
 // Encrypts a connection over UKEY2.
 //
-// NOTE: Stalled EndpointChannels will be disconnected after kTimeout.
+// NOTE: Stalled EndpointChannels will be disconnected after kDefaultTimeout.
 // This is to prevent unverified endpoints from maintaining an
 // indefinite connection to us.
 class EncryptionRunner {
  public:
+  static constexpr absl::Duration kDefaultTimeout = absl::Seconds(15);
+
   EncryptionRunner() = default;
+  // Overrides kDefaultTimeout (primarily for deterministic tests).
+  explicit EncryptionRunner(absl::Duration timeout) : timeout_(timeout) {}
   ~EncryptionRunner();
 
   struct ResultListener {
@@ -74,6 +79,7 @@ class EncryptionRunner {
   void Shutdown();
 
  private:
+  absl::Duration timeout_{kDefaultTimeout};
   AtomicBoolean is_stopped_{false};
   ScheduledExecutor alarm_executor_;
   SingleThreadExecutor server_executor_;
