@@ -2176,16 +2176,18 @@ void NearbySharingServiceImpl::InvalidateAdvertisingState() {
                  reinterpret_cast<const char*>(endpoint_info->data()),
                  endpoint_info->size()));
 
+  const int64_t session_id = advertising_session_id_;
   nearby_connections_manager_->StartAdvertising(
       *endpoint_info,
       /*listener=*/this, power_level, data_usage,
       visibility == DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-      force_new_endpoint_id_, [this, visibility, data_usage](Status status) {
+      force_new_endpoint_id_,
+      [this, session_id, visibility, data_usage](Status status) {
         // TODO(b/594337141): Dispatch onto service_thread_ so ThreadChecker
         // can be enabled on OnStartAdvertisingResult and SetInHighVisibility.
         // Log analytics event of advertising start.
         analytics_recorder_.NewAdvertiseDevicePresenceStart(
-            advertising_session_id_, visibility,
+            session_id, visibility,
             status == Status::kSuccess ? SessionStatus::SUCCEEDED_SESSION_STATUS
                                        : SessionStatus::FAILED_SESSION_STATUS,
             data_usage);
@@ -2216,13 +2218,15 @@ void NearbySharingServiceImpl::StopAdvertising() {
     return;
   }
 
-  nearby_connections_manager_->StopAdvertising([this](Status status) {
-    // TODO(b/594337141): Dispatch onto service_thread_ so ThreadChecker can be
-    // enabled on OnStopAdvertisingResult and SetInHighVisibility.
-    // Log analytics event of advertising end.
-    analytics_recorder_.NewAdvertiseDevicePresenceEnd(advertising_session_id_);
-    OnStopAdvertisingResult(status);
-  });
+  const int64_t session_id = advertising_session_id_;
+  nearby_connections_manager_->StopAdvertising(
+      [this, session_id](Status status) {
+        // TODO(b/594337141): Dispatch onto service_thread_ so ThreadChecker can
+        // be enabled on OnStopAdvertisingResult and SetInHighVisibility.
+        // Log analytics event of advertising end.
+        analytics_recorder_.NewAdvertiseDevicePresenceEnd(session_id);
+        OnStopAdvertisingResult(status);
+      });
 
   VLOG(1) << __func__ << ": Stop advertising requested";
 
