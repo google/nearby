@@ -441,6 +441,7 @@ void NearbySharingServiceImpl::Cleanup() {
 
   foreground_send_surface_map_.clear();
   background_send_surface_map_.clear();
+  share_foreground_send_surface_start_timestamp_ = absl::InfinitePast();
 
   last_incoming_metadata_.reset();
   last_outgoing_metadata_.reset();
@@ -1168,6 +1169,7 @@ NearbySharingServiceImpl::InternalUnregisterSendSurface(
     }
   }
   if (foreground_send_surface_map_.empty()) {
+    share_foreground_send_surface_start_timestamp_ = absl::InfinitePast();
     if (background_send_surface_map_.empty()) {
       LOG(INFO) << __func__ << ": Last send surface has been unregistered";
       // Clear outgoing_share_targets, outgoing_share_sessions and
@@ -2246,7 +2248,10 @@ void NearbySharingServiceImpl::StartScanning() {
   }
 
   scanning_start_timestamp_ = context_->GetClock()->Now();
-  share_foreground_send_surface_start_timestamp_ = absl::InfinitePast();
+  if (!foreground_send_surface_map_.empty() &&
+      share_foreground_send_surface_start_timestamp_ == absl::InfinitePast()) {
+    share_foreground_send_surface_start_timestamp_ = scanning_start_timestamp_;
+  }
   is_scanning_ = true;
   InvalidateAdvertisingState();
 
@@ -2295,6 +2300,7 @@ NearbySharingService::StatusCodes NearbySharingServiceImpl::StopScanning() {
 
   nearby_connections_manager_->StopDiscovery();
   is_scanning_ = false;
+  share_foreground_send_surface_start_timestamp_ = absl::InfinitePast();
 
   certificate_download_during_discovery_timer_.reset();
   discovered_advertisements_to_retry_map_.clear();

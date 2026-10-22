@@ -663,6 +663,7 @@ cc_test(
         "//internal/platform/implementation:types",
         "//internal/test",
         "//location/nearby/analytics/cpp/logging:mock_event_logger",
+        "//location/nearby/analytics/cpp/proto:sharing_log_cc_proto",
         "//location/nearby/sharing/lib/account:account_manager",
         "//location/nearby/sharing/lib/account:fake_account_manager",
         "//location/nearby/sharing/lib/account:mock_account_manager",
