@@ -847,5 +847,54 @@ TEST_F(OutgoingTargetsManagerTest, GetBindingIds_WithCertificate) {
   EXPECT_THAT(binding_ids, ElementsAre(cert.binding_id()));
 }
 
+TEST_F(OutgoingTargetsManagerTest, GetActiveTransferSessionCount) {
+  EXPECT_EQ(outgoing_targets_manager_.GetActiveTransferSessionCount(), 0);
+
+  constexpr int kShareTargetId1 = 1234;
+  constexpr int kShareTargetId2 = 5678;
+  ShareTarget target1;
+  target1.id = kShareTargetId1;
+  ShareTarget target2;
+  target2.id = kShareTargetId2;
+
+  outgoing_targets_manager_.OnShareTargetDiscovered(
+      target1, "endpoint_id_1", /*certificate=*/std::nullopt);
+  outgoing_targets_manager_.OnShareTargetDiscovered(
+      target2, "endpoint_id_2", /*certificate=*/std::nullopt);
+
+  // Discovered sessions are initially inactive.
+  EXPECT_EQ(outgoing_targets_manager_.GetActiveTransferSessionCount(), 0);
+
+  // Active pairing sessions (not transfer sessions) are excluded.
+  OutgoingShareSession* session1 =
+      outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId1);
+  ASSERT_NE(session1, nullptr);
+  NearbyConnectionImpl connection1(device_info_);
+  RunOnServiceThread([&]() {
+    session1->OnConnectResult(&connection1, Status::kSuccess);
+  });
+  ASSERT_TRUE(session1->IsActive());
+  ASSERT_FALSE(session1->is_transfer_session());
+  EXPECT_EQ(outgoing_targets_manager_.GetActiveTransferSessionCount(), 0);
+
+  // Active transfer sessions are counted.
+  OutgoingShareSession* session2 =
+      outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2);
+  ASSERT_NE(session2, nullptr);
+  NearbyConnectionImpl connection2(device_info_);
+  RunOnServiceThread([&]() {
+    ASSERT_TRUE(session2->InitiateSendAttachments(
+        AttachmentContainer::Builder()
+            .AddTextAttachment(TextAttachment(
+                nearby::sharing::service::proto::TextMetadata::ADDRESS,
+                "A bit of text body", "Some text title", "text/plain"))
+            .Build()));
+    session2->OnConnectResult(&connection2, Status::kSuccess);
+  });
+  ASSERT_TRUE(session2->IsActive());
+  ASSERT_TRUE(session2->is_transfer_session());
+  EXPECT_EQ(outgoing_targets_manager_.GetActiveTransferSessionCount(), 1);
+}
+
 }  // namespace
 }  // namespace nearby::sharing
