@@ -451,6 +451,15 @@ class BasePcpHandler : public PcpHandler,
     return endpoint_lost_by_medium_alarms_.size();
   }
 
+  // Returns the 8-character connection token that both sides of a connection
+  // log to analytics, derived from the raw UKEY2 authentication token.
+  //
+  // When `kHashRawConnectionTokenBytes` is enabled, hashes `token_bytes`
+  // directly. Otherwise, hashes the UTF-8 bytes of Java's
+  // Arrays.toString(byte[]) to match Android's legacy
+  // PcpManager#getHashedConnectionToken().
+  static std::string GetHashedConnectionToken(const ByteArray& token_bytes);
+
   Mediums* mediums_;
   EndpointManager* endpoint_manager_;
   EndpointChannelManager* channel_manager_;

@@ -131,6 +131,10 @@ constexpr auto kFixWifiLanServiceInfoSerialization =
 // treat zero-byte complete reads as clean EOF.
 constexpr auto kGuardNwFrameworkSocketReadCondition =
     flags::Flag<bool>(kConfigPackage, "45868922", false);
+// When true, hashes raw connection token bytes directly instead of formatting
+// them like Java Arrays.toString(byte[]) (b/574970776).
+constexpr auto kHashRawConnectionTokenBytes =
+    flags::Flag<bool>(kConfigPackage, "45891424", false);
 // Default max transmit packet size for medium.
 constexpr auto kMediumDefaultMaxTransmitPacketSize =
     flags::Flag<int64_t>(kConfigPackage, "45669529", 65536);
