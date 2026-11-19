@@ -220,7 +220,8 @@ class BwuManager : public EndpointManager::FrameProcessor {
   ProcessBwuPathAvailableEventInternal(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
-          UpgradePathInfo& upgrade_path_info);
+          UpgradePathInfo& upgrade_path_info,
+      bool is_encryption_required);
   void ProcessLastWriteToPriorChannelEvent(ClientProxy* client,
                                            const std::string& endpoint_id);
   void ProcessSafeToClosePriorChannelEvent(ClientProxy* client,
@@ -313,6 +314,11 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // initiateBwuForEndpoint() has been called but which have not
   // yet completed the upgrade via onIncomingConnection().
   absl::flat_hash_map<std::string, ClientProxy*> in_progress_upgrades_;
+  // Tracks endpoints currently in RunUpgradeProtocol() (from replacing the
+  // channel with the paused upgraded channel until SAFE_TO_CLOSE_PRIOR_CHANNEL
+  // or failure/disconnect) so duplicate OnIncomingConnection() calls cannot
+  // re-enter RunUpgradeProtocol() and write on the paused channel.
+  absl::flat_hash_set<std::string> endpoints_in_upgrade_protocol_;
   // Maps endpointId -> timestamp of when the SAFE_TO_CLOSE message was written.
   absl::flat_hash_map<std::string, absl::Time> safe_to_close_write_timestamps_;
   absl::flat_hash_map<
@@ -323,6 +329,10 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // retry happen, then we can not find the last delay used in the alarm. Thus
   // using a different map to keep track of the delays per endpoint.
   absl::flat_hash_map<std::string, absl::Duration> retry_delays_;
+  // Tracks whether the local initiator's UPGRADE_PATH_AVAILABLE frame for each
+  // in-progress upgrade offered supports_disabling_encryption.
+  absl::flat_hash_map<std::string, bool>
+      in_progress_upgrade_supports_disabling_encryption_;
 
   // Whether the dynamic role switch feature is enabled.
   bool is_dynamic_role_switch_enabled_ = NearbyFlags::GetInstance().GetBoolFlag(

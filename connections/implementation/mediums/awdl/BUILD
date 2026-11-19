@@ -46,10 +46,9 @@ cc_library(
 )
 
 cc_library(
-    name = "awdl_stub",
-    srcs = ["awdl_stub.cc"],
+    name = "awdl_stub_hdr",
     hdrs = ["awdl_stub.h"],
-    visibility = ["//visibility:private"],
+    visibility = ["//connections/implementation:__pkg__"],
     deps = [
         ":awdl_interface",
         "//connections/implementation:bwu_handler",
@@ -59,6 +58,17 @@ cc_library(
         "//internal/platform/implementation:comm",
         "//proto:connections_enums_cc_proto",
     ],
+)
+
+cc_library(
+    name = "awdl_stub",
+    srcs = ["awdl_stub.cc"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":awdl_interface",
+        ":awdl_stub_hdr",
+    ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -89,6 +99,7 @@ cc_library(
         "//internal/platform:logging",
         "//internal/platform:types",
         "//internal/platform/implementation:comm",
+        "//internal/platform/implementation:types",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -99,6 +110,7 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -140,10 +152,12 @@ cc_test(
         "@platforms//os:windows": [":awdl_stub"],
         "//conditions:default": [":awdl_internal"],
     }) + [
+        "//connections:core_types",
         "//connections/implementation:bwu_handler",
         "//connections/implementation:client_proxy",
         "//connections/implementation:service_id_constants",
         "//connections/implementation/mediums",
+        "//connections/implementation/mediums:utils",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform:comm",
@@ -153,6 +167,7 @@ cc_test(
         "//internal/platform/implementation:platform",
         "//internal/platform/implementation:platform_impl",
         "@com_github_protobuf_matchers//protobuf-matchers",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",

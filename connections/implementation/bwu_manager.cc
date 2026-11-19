@@ -38,9 +38,9 @@
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/service_id_constants.h"
 #include "connections/medium_selector.h"
-#include "connections/strategy.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/cancelable_alarm.h"
+#include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/implementation/system_clock.h"
@@ -217,12 +217,14 @@ void BwuManager::Shutdown() {
   medium_ = Medium::UNKNOWN_MEDIUM;
   endpoint_id_to_bwu_medium_.clear();
   endpoint_role_switch_states_.clear();
+  endpoints_in_upgrade_protocol_.clear();
   for (auto& medium_handler_pair : handlers_) {
     if (medium_handler_pair.second != nullptr) {
       medium_handler_pair.second->RevertInitiatorState();
     }
   }
   handlers_.clear();
+  in_progress_upgrade_supports_disabling_encryption_.clear();
 
   LOG(INFO) << "BwuManager has shut down.";
 }
@@ -486,7 +488,18 @@ void BwuManager::InitializeLocalUpgradeForEndpoint(
             << endpoint_id << " to medium "
             << location::nearby::proto::connections::Medium_Name(
                    proposed_medium);
+  bool local_supports_disabling_encryption = false;
+  ExceptionOr<OfflineFrame> upgrade_path_frame = parser::FromBytes(bytes);
+  if (upgrade_path_frame.ok()) {
+    local_supports_disabling_encryption = upgrade_path_frame.result()
+                                              .v1()
+                                              .bandwidth_upgrade_negotiation()
+                                              .upgrade_path_info()
+                                              .supports_disabling_encryption();
+  }
   in_progress_upgrades_.emplace(endpoint_id, client);
+  in_progress_upgrade_supports_disabling_encryption_.insert_or_assign(
+      endpoint_id, local_supports_disabling_encryption);
 }
 
 bool BwuManager::IsRoleSwitched(const std::string& endpoint_id) const {
@@ -555,10 +568,12 @@ void BwuManager::OnEndpointDisconnect(
           }
         }
         in_progress_upgrades_.erase(endpoint_id);
+        endpoints_in_upgrade_protocol_.erase(endpoint_id);
         endpoint_role_switch_states_.erase(endpoint_id);
         retry_delays_.erase(endpoint_id);
         CancelRetryUpgradeAlarm(endpoint_id);
         successfully_upgraded_endpoints_.erase(endpoint_id);
+        in_progress_upgrade_supports_disabling_encryption_.erase(endpoint_id);
 
         // Note(nohle): I'm skeptical of the "<= 1", which seems like it should
         // be
@@ -798,6 +813,14 @@ void BwuManager::OnIncomingConnection(
         const auto item = in_progress_upgrades_.find(endpoint_id);
         if (item == in_progress_upgrades_.end()) return;
         mapped_client = item->second;
+        if (endpoints_in_upgrade_protocol_.contains(endpoint_id)) {
+          LOG(WARNING) << "BwuManager ignoring duplicate incoming connection "
+                          "for endpoint "
+                       << endpoint_id
+                       << " because RunUpgradeProtocol() is already active.";
+          channel->Close();
+          return;
+        }
         CancelRetryUpgradeAlarm(endpoint_id);
         if (mapped_client == nullptr) {
           // This was never a fully EstablishedConnection, no need to provide a
@@ -832,17 +855,31 @@ void BwuManager::OnIncomingConnection(
         if (NearbyFlags::GetInstance().GetBoolFlag(
                 config_package_nearby::nearby_connections_feature::
                     kEnforceBwuIncomingEncryptionPolicy)) {
-          // Enforce encryption if either the local advertising or discovery
-          // strategy requires it (such as kP2pCluster or kP2pStar).
-          const Strategy advertising_strategy =
-              mapped_client->GetAdvertisingOptions().strategy;
-          const Strategy discovery_strategy =
-              mapped_client->GetDiscoveryOptions().strategy;
-          bool local_requires_encryption =
-              advertising_strategy.RequiresEncryption() ||
-              discovery_strategy.RequiresEncryption();
-          enable_encryption = local_requires_encryption ||
-                              !introduction.supports_disabling_encryption();
+          auto local_policy_it =
+              in_progress_upgrade_supports_disabling_encryption_.find(
+                  endpoint_id);
+          bool local_supports_disabling =
+              local_policy_it !=
+                  in_progress_upgrade_supports_disabling_encryption_.end() &&
+              local_policy_it->second;
+          // Enforce encryption if the endpoint's connection strategy requires
+          // it (or fails closed when unregistered), or if the local initiator
+          // did not offer supports_disabling_encryption in
+          // UPGRADE_PATH_AVAILABLE.
+          enable_encryption =
+              mapped_client->IsEncryptionRequired(endpoint_id) ||
+              !local_supports_disabling ||
+              !introduction.supports_disabling_encryption();
+          if (introduction.supports_disabling_encryption() &&
+              enable_encryption) {
+            LOG(WARNING)
+                << "BwuManager overriding peer supports_disabling_encryption "
+                   "for endpoint "
+                << endpoint_id << " (client_requires_encryption="
+                << mapped_client->IsEncryptionRequired(endpoint_id)
+                << ", local_supports_disabling=" << local_supports_disabling
+                << ").";
+          }
         }
         RunUpgradeProtocol(mapped_client, endpoint_id,
                            std::move(connection->channel), enable_encryption);
@@ -889,6 +926,7 @@ void BwuManager::RunUpgradeProtocol(
         OperationResultCode::NEARBY_GENERIC_OLD_ENDPOINT_CHANNEL_NULL);
     return;
   }
+  endpoints_in_upgrade_protocol_.insert(endpoint_id);
   channel_manager_->ReplaceChannelForEndpoint(
       client, endpoint_id, std::move(new_channel), enable_encryption);
 
@@ -1033,10 +1071,11 @@ void BwuManager::ProcessBwuPathAvailableEvent(
       location::nearby::proto::connections::OUTGOING,
       client->GetConnectionToken(endpoint_id), is_role_switched);
 
+  const bool is_encryption_required = client->IsEncryptionRequired(endpoint_id);
   absl::Time connection_attempt_start_time = SystemClock::ElapsedRealtime();
   ErrorOr<std::unique_ptr<EndpointChannel>> result =
-      ProcessBwuPathAvailableEventInternal(client, endpoint_id,
-                                           upgrade_path_info);
+      ProcessBwuPathAvailableEventInternal(
+          client, endpoint_id, upgrade_path_info, is_encryption_required);
   std::unique_ptr<EndpointChannel> channel =
       result.has_value() ? std::move(result.value()) : nullptr;
   ConnectionAttemptResult connection_attempt_result;
@@ -1089,10 +1128,7 @@ void BwuManager::ProcessBwuPathAvailableEvent(
   }
 
   in_progress_upgrades_.emplace(endpoint_id, client);
-  bool local_requires_encryption =
-      client->GetAdvertisingOptions().strategy.RequiresEncryption() ||
-      client->GetDiscoveryOptions().strategy.RequiresEncryption();
-  bool enable_encryption = local_requires_encryption ||
+  bool enable_encryption = is_encryption_required ||
                            !upgrade_path_info.supports_disabling_encryption();
   RunUpgradeProtocol(client, endpoint_id, std::move(channel),
                      enable_encryption);
@@ -1101,8 +1137,8 @@ void BwuManager::ProcessBwuPathAvailableEvent(
 ErrorOr<std::unique_ptr<EndpointChannel>>
 BwuManager::ProcessBwuPathAvailableEventInternal(
     ClientProxy* client, const std::string& endpoint_id,
-    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo&
-        upgrade_path_info) {
+    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo& upgrade_path_info,
+    bool is_encryption_required) {
   Medium medium =
       parser::UpgradePathInfoMediumToMedium(upgrade_path_info.medium());
   if (medium != GetBwuMediumForEndpoint(endpoint_id)) {
@@ -1200,9 +1236,7 @@ BwuManager::ProcessBwuPathAvailableEventInternal(
             << (previous_channel != nullptr ? "endpoint channel"
                                             : "client proxy");
 
-  bool local_supports_disabling =
-      !client->GetAdvertisingOptions().strategy.RequiresEncryption() &&
-      !client->GetDiscoveryOptions().strategy.RequiresEncryption();
+  bool local_supports_disabling = !is_encryption_required;
   if (!new_channel
            ->Write(parser::ForBwuIntroduction(
                client->GetLocalEndpointId(), last_local_endpoint_id,
@@ -1301,10 +1335,12 @@ void BwuManager::RunUpgradeFailedProtocol(
   }
 
   // And lastly, clean up our medium since we failed to utilize it anyways.
+  in_progress_upgrade_supports_disabling_encryption_.erase(endpoint_id);
   if (GetBwuMediumForEndpoint(endpoint_id) != Medium::UNKNOWN_MEDIUM) {
     RevertBwuMediumForEndpoint(channel->GetServiceId(), endpoint_id);
   }
   in_progress_upgrades_.erase(endpoint_id);
+  endpoints_in_upgrade_protocol_.erase(endpoint_id);
   LOG(INFO) << "BwuManager has informed endpoint " << endpoint_id
             << " that the bandwidth upgrade failed.";
 }
@@ -1550,6 +1586,7 @@ void BwuManager::ProcessSafeToClosePriorChannelEvent(
   }
 
   channel->Resume();
+  in_progress_upgrade_supports_disabling_encryption_.erase(endpoint_id);
 
   // Report the success to the client
   Medium medium = channel->GetMedium();
@@ -1562,6 +1599,7 @@ void BwuManager::ProcessSafeToClosePriorChannelEvent(
   }
   client->OnBandwidthChanged(endpoint_id, medium);
   in_progress_upgrades_.erase(endpoint_id);
+  endpoints_in_upgrade_protocol_.erase(endpoint_id);
   endpoint_role_switch_states_.erase(endpoint_id);
 }
 
@@ -1575,9 +1613,11 @@ void BwuManager::ProcessUpgradeFailureEvent(
             << location::nearby::proto::connections::Medium_Name(
                    parser::UpgradePathInfoMediumToMedium(
                        upgrade_info.medium()));
+  in_progress_upgrade_supports_disabling_encryption_.erase(endpoint_id);
   // The remote device failed to upgrade to the new medium we set up for them.
   // That's alright! We'll just try the next available medium (if there is one).
   in_progress_upgrades_.erase(endpoint_id);
+  endpoints_in_upgrade_protocol_.erase(endpoint_id);
 
   // The first thing we have to do is to replace our currentBwuMedium with the
   // next best upgrade medium we share with the remote device. The catch is that

@@ -152,6 +152,11 @@ P2pClusterPcpHandler::~P2pClusterPcpHandler() {
 // Example: WiFi_LAN, WEB_RTC, BT, BLE
 std::vector<Medium> P2pClusterPcpHandler::GetConnectionMediumsByPriority() {
   std::vector<Medium> mediums;
+  if (NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
+      awdl_medium_.IsAvailable()) {
+    mediums.push_back(AWDL);
+  }
   if (wifi_lan_medium_.IsAvailable()) {
     mediums.push_back(WIFI_LAN);
   }
