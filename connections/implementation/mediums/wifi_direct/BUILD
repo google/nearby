@@ -130,6 +130,7 @@ cc_test(
         "@platforms//os:ios": [":wifi_direct_stub"],
         "//conditions:default": [":wifi_direct_internal"],
     }) + [
+        "//connections:core_types",
         "//connections/implementation:bwu_handler",
         "//connections/implementation:client_proxy",
         "//connections/implementation:endpoint_channel",

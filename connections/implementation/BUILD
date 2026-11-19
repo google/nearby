@@ -485,6 +485,7 @@ cc_test(
     timeout = "moderate",
     srcs = [
         "base_pcp_handler_test.cc",
+        "p2p_awdl_support_test_helper.h",
         "p2p_cluster_pcp_handler_test.cc",
         "p2p_point_to_point_pcp_handler_test.cc",
         "p2p_star_pcp_handler_test.cc",
@@ -505,6 +506,8 @@ cc_test(
         "//connections/implementation/mediums",
         "//connections/implementation/mediums:bluetooth_radio",
         "//connections/implementation/mediums:utils",
+        "//connections/implementation/mediums/awdl",
+        "//connections/implementation/mediums/awdl:awdl_stub_hdr",
         "//connections/implementation/proto:offline_wire_formats_cc_proto",
         "//connections/v3:v3_types",
         "//internal/flags:nearby_flags",
