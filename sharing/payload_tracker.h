@@ -22,8 +22,6 @@
 #include <optional>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/time/time.h"
-#include "internal/platform/clock.h"
 #include "sharing/attachment_container.h"
 #include "sharing/nearby_connections_manager.h"
 #include "sharing/nearby_connections_types.h"
@@ -40,8 +38,7 @@ class PayloadTracker : public NearbyConnectionsManager::PayloadStatusListener {
       WorkerQueue<std::unique_ptr<PayloadTransferUpdate>>;
 
   PayloadTracker(
-      Clock* clock, int64_t share_target_id,
-      const AttachmentContainer& container,
+      int64_t share_target_id, const AttachmentContainer& container,
       const absl::flat_hash_map<int64_t, int64_t>& attachment_payload_map,
       std::unique_ptr<PayloadUpdateQueue> payload_queue);
   ~PayloadTracker() override;
@@ -73,7 +70,6 @@ class PayloadTracker : public NearbyConnectionsManager::PayloadStatusListener {
   uint64_t GetTotalTransferred(const State& state) const;
   double CalculateProgressPercent(const State& state) const;
 
-  Clock* const clock_;
   const int64_t share_target_id_;
   std::unique_ptr<PayloadUpdateQueue> payload_update_queue_;
 
@@ -84,14 +80,6 @@ class PayloadTracker : public NearbyConnectionsManager::PayloadStatusListener {
   uint64_t confirmed_transfer_size_;
 
   int last_update_progress_ = 0;  // progress percentage
-  absl::Time last_transfer_speed_update_timestamp_;
-  absl::Time last_eta_update_timestamp_;
-  uint64_t last_transferred_size_ = 0;
-
-  double current_speed_ = 0.0;
-  double rolling_window_speed_bucket_ = 0.0;
-  double estimated_time_remaining_ = 0.0;
-  bool first_window_ = true;
 
   // Tracks transferred attachments count.
   int transferred_attachments_count_ = 0;

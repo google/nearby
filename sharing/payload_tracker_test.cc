@@ -58,7 +58,7 @@ class PayloadTrackerTest : public ::testing::Test {
     auto payload_updates_queue =
         std::make_unique<PayloadTracker::PayloadUpdateQueue>(&task_runner_);
     payload_tracker_ = std::make_unique<PayloadTracker>(
-        &fake_clock_, kShareTargetId, *container_, attachment_payload_map_,
+        kShareTargetId, *container_, attachment_payload_map_,
         std::move(payload_updates_queue));
   }
 
@@ -107,6 +107,19 @@ TEST_F(PayloadTrackerTest, StatusUpdateWithTimeUpdate) {
   metadata = PayloadUpdate(3072);
   EXPECT_TRUE(metadata.has_value());
   EXPECT_EQ(metadata->progress(), 3.0);
+}
+
+TEST_F(PayloadTrackerTest, SpeedAndEtaDefaultToZero) {
+  std::optional<TransferMetadata> metadata = PayloadUpdate(1024);
+  ASSERT_TRUE(metadata.has_value());
+  EXPECT_EQ(metadata->transfer_speed(), 0);
+  EXPECT_EQ(metadata->estimated_time_remaining(), 0);
+
+  FastForward(absl::Seconds(4));
+  metadata = PayloadUpdate(21504);
+  ASSERT_TRUE(metadata.has_value());
+  EXPECT_EQ(metadata->transfer_speed(), 0);
+  EXPECT_EQ(metadata->estimated_time_remaining(), 0);
 }
 
 }  // namespace
