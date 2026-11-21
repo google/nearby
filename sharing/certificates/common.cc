@@ -107,10 +107,6 @@ std::unique_ptr<crypto::Encryptor> CreateNearbyShareCtrEncryptor(
   return encryptor;
 }
 
-absl::Time FromJavaTime(int64_t ms_since_epoch) {
-  return absl::UnixEpoch() + absl::Milliseconds(ms_since_epoch);
-}
-
 int64_t ToJavaTime(absl::Time time) {
   // Preserve 0 so the invalid result doesn't depend on the platform.
   if (time == absl::InfiniteFuture()) {

@@ -62,8 +62,7 @@ std::vector<uint8_t> GenerateRandomBytes(size_t num_bytes);
 std::unique_ptr<crypto::Encryptor> CreateNearbyShareCtrEncryptor(
     const crypto::SymmetricKey* secret_key, absl::Span<const uint8_t> salt);
 
-// Generates Time from JAVA Time
-absl::Time FromJavaTime(int64_t ms_since_epoch);
+// Converts absl::Time to Java time (ms since epoch).
 int64_t ToJavaTime(absl::Time time);
 
 template <typename T>
