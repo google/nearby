@@ -122,6 +122,9 @@ class FakeNearbyConnectionsManager : public NearbyConnectionsManager {
           callback) {
     send_payload_callback_ = std::move(callback);
   }
+  void set_on_shutdown_callback(std::function<void()> callback) {
+    on_shutdown_callback_ = std::move(callback);
+  }
   const std::optional<std::vector<uint8_t>>& advertising_endpoint_info() {
     return advertising_endpoint_info_;
   }
@@ -177,6 +180,7 @@ class FakeNearbyConnectionsManager : public NearbyConnectionsManager {
   std::function<void(std::unique_ptr<Payload>,
                      std::weak_ptr<PayloadStatusListener>)>
       send_payload_callback_;
+  std::function<void()> on_shutdown_callback_;
   std::optional<std::vector<uint8_t>> advertising_endpoint_info_;
   std::set<std::string> disconnected_endpoints_;
   std::set<int64_t> canceled_payload_ids_;

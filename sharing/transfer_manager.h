@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_NEARBY_SHARING_TRANSFER_MANAGER_H_
 #define THIRD_PARTY_NEARBY_SHARING_TRANSFER_MANAGER_H_
 
+#include <cstdint>
 #include <memory>
 #include <queue>
 #include <string>
@@ -35,6 +36,10 @@ namespace sharing {
 // TransferManager is used to delay the payload transfer until the medium
 // quality is in high quality. If the quality doesn't change in a duration, it
 // will give up to wait for the medium change.
+//
+// `TransferManager` must be destroyed either on `runner` or after
+// `runner->Shutdown()` has completed so no timeout callback is in-flight
+// during `~TransferManager()`.
 class TransferManager {
  public:
   // Used to wait for the medium upgrade.
@@ -60,13 +65,14 @@ class TransferManager {
   SingleThreadExecutor& runner_;
   const std::string endpoint_id_;
   absl::AnyInvocable<void(absl::string_view endpoint_id,
-                            std::unique_ptr<Payload> payload)>
+                          std::unique_ptr<Payload> payload)>
       deferred_send_function_;
   absl::Mutex mutex_;
   bool is_waiting_for_high_quality_medium_ ABSL_GUARDED_BY(mutex_) = true;
   std::queue<std::unique_ptr<Payload>> pending_payloads_
       ABSL_GUARDED_BY(mutex_);
   std::unique_ptr<ThreadTimer> timeout_timer_ ABSL_GUARDED_BY(mutex_) = nullptr;
+  uint64_t timeout_timer_generation_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 }  // namespace sharing

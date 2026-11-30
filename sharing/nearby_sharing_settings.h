@@ -44,6 +44,11 @@
 namespace nearby {
 namespace sharing {
 
+// Maintains Nearby Share settings and notifies observers of changes.
+//
+// `task_runner` must be shut down (`task_runner->Shutdown()`) before
+// `NearbyShareSettings` is destroyed (unless destroyed on `task_runner`) so no
+// visibility expiration callback is in-flight during `~NearbyShareSettings()`.
 class NearbyShareSettings
     : nearby::sharing::NearbyShareLocalDeviceDataManager::Observer {
  public:
@@ -190,6 +195,8 @@ class NearbyShareSettings
   // visibility, the fallback visibility will not be cleared. However, when the
   // temporary timer expires, the fallback visibility will be restored and
   // cleared.
+  // Must be called on `task_runner` (except during construction) so visibility
+  // updates and expiration timer callbacks are serialized.
   void SetVisibility(proto::DeviceVisibility visibility,
                      absl::Duration expiration = absl::ZeroDuration())
       ABSL_LOCKS_EXCLUDED(mutex_);
@@ -221,8 +228,7 @@ class NearbyShareSettings
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Restore/Save fallback visibility
-  void RestoreFallbackVisibility()
-      ABSL_NO_THREAD_SAFETY_ANALYSIS;  // called from c'tor only
+  void RestoreFallbackVisibility() ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Make sure thread safe to access Nearby settings
   mutable absl::Mutex mutex_;

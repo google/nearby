@@ -15,39 +15,60 @@
 #ifndef THIRD_PARTY_NEARBY_SHARING_THREAD_TIMER_H_
 #define THIRD_PARTY_NEARBY_SHARING_THREAD_TIMER_H_
 
-#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "internal/platform/single_thread_executor.h"
 
 namespace nearby::sharing {
 
-// A one shot timer that runs a task on the |task_runner| thread on expiration.
+// A one-shot timer that runs a task on the `task_runner` thread on expiration.
 //
 // The timer is started when the object is created. The timer can be cancelled
-// by calling |Cancel()|.  If |Cancel()| is called from the |task_runner|
-// thread before expiration, the task will not be run.  If |Cancel()| is called
-// from a different thread, an inflight task may continue until completion.
+// by calling `Cancel()` or destroying the `ThreadTimer`. If `Cancel()` or
+// `~ThreadTimer()` is called from the `task_runner` thread before expiration,
+// `task` will not be run. If `Cancel()` or `~ThreadTimer()` is called from a
+// different thread while `task_runner` is still active, neither call blocks
+// waiting for an already in-flight `task` on `task_runner`; owners capturing
+// `this` must therefore destroy themselves on `task_runner`, shut down
+// `task_runner` first (`SingleThreadExecutor::Shutdown()` blocks until
+// in-flight tasks complete), or guard `this` with a weak pointer.
 //
 // This class is thread-safe.
 class ThreadTimer {
  public:
   explicit ThreadTimer(SingleThreadExecutor& task_runner, std::string name,
                        absl::Duration delay, absl::AnyInvocable<void()> task);
+  ThreadTimer(const ThreadTimer&) = delete;
+  ThreadTimer& operator=(const ThreadTimer&) = delete;
   ~ThreadTimer();
 
+  // Cancels the timer if it has not yet fired, releasing the scheduled `task`.
   void Cancel();
-  bool IsRunning();
+
+  // Returns true if the timer is still pending (neither expired nor cancelled).
+  bool IsRunning() const;
 
  private:
+  enum class Status : uint8_t {
+    kPending,
+    kFired,
+    kCancelled,
+  };
+
+  struct State {
+    absl::Mutex mutex;
+    Status status ABSL_GUARDED_BY(mutex) = Status::kCancelled;
+    absl::AnyInvocable<void()> task ABSL_GUARDED_BY(mutex);
+  };
+
   const std::string name_;
-  // The timer state is dependent on the order of expiration and cancellation.
-  // The |run_cnt_| is used to track what order these tasks occured.
-  // The task that runs last will be responsible for deleting the |run_cnt_|.
-  std::atomic<int8_t>* run_cnt_ = nullptr;
+  const std::shared_ptr<State> state_;
 };
 
 }  // namespace nearby::sharing

@@ -105,6 +105,7 @@ NearbyShareSettings::NearbyShareSettings(
 NearbyShareSettings::~NearbyShareSettings() {
   absl::MutexLock lock(mutex_);
   is_desctructing_ = nullptr;
+  visibility_expiration_timer_.reset();
   preference_manager_.RemoveObserver(kPreferencesObserverName);
   local_device_data_manager_->RemoveObserver(this);
 }
@@ -147,12 +148,15 @@ void NearbyShareSettings::StartVisibilityTimer(
   LOG(INFO) << __func__
             << ": start visibility timer. expiration=" << expiration;
   visibility_expiration_timer_ = std::make_unique<ThreadTimer>(
-      task_runner_, "nearby_share_settings_visibility_timer",
-      expiration, [this]() {
+      task_runner_, "nearby_share_settings_visibility_timer", expiration,
+      [this]() {
         LOG(INFO) << __func__ << ": visibility timer expired.";
         proto::DeviceVisibility visibility;
         {
           absl::MutexLock lock(mutex_);
+          if (visibility_expiration_timer_ == nullptr) {
+            return;
+          }
           visibility = fallback_visibility_;
           visibility_expiration_timer_.reset();
         }
@@ -166,7 +170,10 @@ void NearbyShareSettings::RestoreFallbackVisibility() {
   int64_t fallback_visibility = preference_manager_.GetInteger(
       PrefNames::kFallbackVisibility,
       static_cast<int>(prefs::kDefaultFallbackVisibility));
-  fallback_visibility_ = static_cast<DeviceVisibility>(fallback_visibility);
+  {
+    absl::MutexLock lock(mutex_);
+    fallback_visibility_ = static_cast<DeviceVisibility>(fallback_visibility);
+  }
 
   int64_t now_seconds = absl::ToUnixSeconds(clock_.Now());
   int64_t remaining_seconds = expiration_seconds - now_seconds;
@@ -176,6 +183,7 @@ void NearbyShareSettings::RestoreFallbackVisibility() {
             << ", max=" << kMaxVisibilityExpirationSeconds;
   if (remaining_seconds > 0 &&
       remaining_seconds <= kMaxVisibilityExpirationSeconds) {  // Not expired
+    absl::MutexLock lock(mutex_);
     StartVisibilityTimer(absl::Seconds(remaining_seconds));
   } else if (expiration_seconds != 0) {  // Expired.
     LOG(INFO) << __func__

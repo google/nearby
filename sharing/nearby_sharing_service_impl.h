@@ -105,7 +105,7 @@ class NearbySharingServiceImpl
 
  public:
   NearbySharingServiceImpl(
-      std::unique_ptr<nearby::SingleThreadExecutor> service_thread,
+      absl_nonnull std::unique_ptr<nearby::SingleThreadExecutor> service_thread,
       Context* context,
       nearby::sharing::api::SharingPlatform& sharing_platform,
       nearby::sharing::api::IdentityRpcClient* absl_nonnull
@@ -355,6 +355,7 @@ class NearbySharingServiceImpl
 
   void OnConnectionDisconnected(int64_t share_target_id);
 
+  void DoShutdown();
   void Cleanup();
 
   std::optional<ShareTarget> CreateShareTarget(
@@ -435,7 +436,7 @@ class NearbySharingServiceImpl
   void LogShareTargetDiscovered(const ShareTarget& share_target);
 
   // Used to run nearby sharing service APIs.
-  std::unique_ptr<SingleThreadExecutor> service_thread_;
+  const absl_nonnull std::unique_ptr<SingleThreadExecutor> service_thread_;
   Context* const context_;
   nearby::api::DeviceInfo& device_info_;
   nearby::sharing::api::PreferenceManager& preference_manager_;

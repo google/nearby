@@ -14,6 +14,7 @@
 
 #include "sharing/transfer_manager.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -54,6 +55,7 @@ TransferManager::TransferManager(
 
 TransferManager::~TransferManager() {
   absl::MutexLock lock(mutex_);
+  ++timeout_timer_generation_;
   timeout_timer_.reset();
 }
 
@@ -104,11 +106,16 @@ bool TransferManager::StartTransfer() {
     return false;
   }
 
+  const uint64_t generation = ++timeout_timer_generation_;
   timeout_timer_ = std::make_unique<ThreadTimer>(
       runner_, "transfer_manager_timeout_timer", kMediumUpgradeTimeout,
-      [this]() {
+      [this, generation]() {
         absl::MutexLock lock(mutex_);
-
+        if (timeout_timer_ == nullptr ||
+            generation != timeout_timer_generation_ ||
+            !is_waiting_for_high_quality_medium_) {
+          return;
+        }
         LOG(INFO) << "Timed out for endpoint " << endpoint_id_ << " after "
                   << kMediumUpgradeTimeout;
         StopWaitingForHighQualityMedium();
@@ -129,12 +136,14 @@ bool TransferManager::CancelTransfer() {
     return false;
   }
 
+  ++timeout_timer_generation_;
   timeout_timer_.reset();
   LOG(INFO) << __func__ << "Transfer is canceled";
   return true;
 }
 
 void TransferManager::StopWaitingForHighQualityMedium() {
+  ++timeout_timer_generation_;
   timeout_timer_.reset();
   is_waiting_for_high_quality_medium_ = false;
 

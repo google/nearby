@@ -132,7 +132,10 @@ class NearbyShareSettingsTest : public ::testing::Test {
 
   ~NearbyShareSettingsTest() override = default;
 
-  void TearDown() override { Flush(); }
+  void TearDown() override {
+    Flush();
+    fake_task_runner_.Shutdown();
+  }
 
   NearbyShareSettings* settings() { return nearby_share_settings_.get(); }
 
@@ -143,6 +146,14 @@ class NearbyShareSettingsTest : public ::testing::Test {
 
   void SetCustomSavePath(absl::string_view path) {
     preference_manager_.SetString(PrefNames::kCustomSavePath, path);
+  }
+
+  void SetVisibility(DeviceVisibility visibility,
+                     absl::Duration expiration = absl::ZeroDuration()) {
+    fake_task_runner_.Execute([this, visibility, expiration]() {
+      nearby_share_settings_->SetVisibility(visibility, expiration);
+    });
+    EXPECT_TRUE(fake_task_runner_.SyncWithTimeout(absl::Seconds(5)));
   }
 
   // Waits for running tasks to complete.
@@ -236,7 +247,7 @@ TEST_F(NearbyShareSettingsTest, GetAndSetDataUsage) {
 TEST_F(NearbyShareSettingsTest, GetAndSetVisibility) {
   EXPECT_EQ(observer_.visibility(),
             DeviceVisibility::DEVICE_VISIBILITY_UNSPECIFIED);
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
   EXPECT_EQ(settings()->GetVisibility(),
             DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
   Flush();
@@ -250,11 +261,10 @@ TEST_F(NearbyShareSettingsTest, GetAndSetVisibility) {
 TEST_F(NearbyShareSettingsTest,
        SetTemporaryVisibilityExpiresAndRestoresOriginal) {
   // Set our initial visibility to self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   // Set everyone mode temporarily.
-  settings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-      absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
   // Fast forward to the expiration time.
   FastForward(absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds + 1));
   // Verify that the visibility has expired and we are back to self share.
@@ -268,13 +278,12 @@ TEST_F(NearbyShareSettingsTest,
 TEST_F(NearbyShareSettingsTest,
        SetPersistentThenTemporaryVisibilityExpiresAndRestoresOriginal) {
   // Set our initial visibility to self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   // Set persistent everyone mode.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
   // Set everyone mode temporarily.
-  settings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-      absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
   // Fast forward to the expiration time.
   FastForward(absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds + 1));
   // Verify that the visibility has expired and we are back to self share.
@@ -288,7 +297,7 @@ TEST_F(NearbyShareSettingsTest,
 TEST_F(NearbyShareSettingsTest,
        GetFallbackVisibilityReturnsUnspecifiedIfPermanent) {
   // Set our initial visibility to self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
 
   // Since this is permanent, we shouldn't have a fallback.
   NearbyShareSettings::FallbackVisibilityInfo fallback_visibility =
@@ -301,12 +310,11 @@ TEST_F(NearbyShareSettingsTest,
 TEST_F(NearbyShareSettingsTest,
        TransitionToPermanentNonEveryoneClearsFallback) {
   // Set our initial visibility to self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   // Set everyone mode temporarily.
   absl::Time now = fake_clock_.Now();
-  settings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-      absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
   // Verify that the fallback visibility is valid and set to self share.
   NearbyShareSettings::FallbackVisibilityInfo fallback_visibility =
       settings()->GetFallbackVisibility();
@@ -317,7 +325,7 @@ TEST_F(NearbyShareSettingsTest,
   EXPECT_LT(fallback_visibility.fallback_time - expected_fallback_time,
             absl::Seconds(1));
   // Transition to permanent self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   // Verify that the fallback visibility is unset.
   fallback_visibility = settings()->GetFallbackVisibility();
   EXPECT_EQ(fallback_visibility.visibility,
@@ -328,13 +336,12 @@ TEST_F(NearbyShareSettingsTest,
 TEST_F(NearbyShareSettingsTest,
        TransitionToPermanentEveryoneDoesNotClearFallback) {
   // Set our initial visibility to self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   // Transition to temporary everyone mode.
-  settings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-      absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
   // Transition to permanent everyone mode.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
   // Verify that the saved fallback visibility is intact, since we can go back
   // to temporary.
   EXPECT_EQ(preference_manager_.GetInteger(PrefNames::kFallbackVisibility,
@@ -350,7 +357,7 @@ TEST_F(NearbyShareSettingsTest,
 
 TEST_F(NearbyShareSettingsTest, TemporaryVisibilityIsCorrect) {
   // Set our initial visibility to self share.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   // Verify that the visibility is not temporary via absence of fallback
   // visibility.
   NearbyShareSettings::FallbackVisibilityInfo fallback_visibility =
@@ -360,9 +367,8 @@ TEST_F(NearbyShareSettingsTest, TemporaryVisibilityIsCorrect) {
   EXPECT_EQ(fallback_visibility.fallback_time, absl::UnixEpoch());
   // Transition to temporary everyone mode.
   absl::Time now = fake_clock_.Now();
-  settings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-      absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                absl::Seconds(prefs::kDefaultMaxVisibilityExpirationSeconds));
   // Verify that the visibility is temporary via fallback visibility being
   // present.
   fallback_visibility = settings()->GetFallbackVisibility();
@@ -376,8 +382,7 @@ TEST_F(NearbyShareSettingsTest, TemporaryVisibilityIsCorrect) {
 
 TEST_F(NearbyShareSettingsTest, SetVisibilityWithExpirationTooLong) {
   // Set visibility with expiration longer than the max.
-  settings()->SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE,
-                            absl::Hours(1));
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE, absl::Hours(1));
   // Expiration capped at 10minutes.
   absl::Time expected_fallback_time =
       fake_clock_.Now() + absl::Minutes(10);
@@ -447,6 +452,7 @@ TEST(NearbyShareVisibilityTest, RestoresFallbackVisibility_ExpiredTimer) {
   // Make sure we restore the correct visibility.
   EXPECT_EQ(settings.GetVisibility(),
             DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  fake_task_runner.Shutdown();
 }
 
 TEST(NearbyShareVisibilityTest, RestoresFallbackVisibility_FutureTimer) {
@@ -476,6 +482,88 @@ TEST(NearbyShareVisibilityTest, RestoresFallbackVisibility_FutureTimer) {
   // Make sure we restore the correct visibility.
   EXPECT_EQ(settings.GetVisibility(),
             DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
+  fake_task_runner.Shutdown();
+}
+
+TEST(NearbyShareVisibilityTest,
+     ExecutorShutdownDrainsExpiringTimerBeforeSettingsDestruction) {
+  absl::Notification blocker_started;
+  absl::Notification release_blocker;
+  FakeClock fake_clock;
+  TestSingleThreadExecutor fake_task_runner(&fake_clock);
+  FakeDeviceInfo fake_device_info;
+  FakePreferenceManager preference_manager;
+  FakeNearbyShareLocalDeviceDataManager local_device_data_manager(
+      kDefaultDeviceName);
+  prefs::RegisterNearbySharingPrefs(preference_manager);
+
+  NearbyShareSettings settings(&fake_task_runner, &fake_clock, fake_device_info,
+                               preference_manager, &local_device_data_manager);
+  fake_task_runner.Execute([&]() {
+    settings.SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+    settings.SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                           absl::Seconds(10));
+    blocker_started.Notify();
+    release_blocker.WaitForNotification();
+  });
+  if (!blocker_started.WaitForNotificationWithTimeout(absl::Seconds(5))) {
+    release_blocker.Notify();
+    fake_task_runner.Shutdown();
+    FAIL() << "Timed out waiting for blocker task to start";
+  }
+
+  fake_clock.FastForward(absl::Seconds(10));
+  release_blocker.Notify();
+  fake_task_runner.Shutdown();
+  EXPECT_EQ(settings.GetVisibility(),
+            DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+}
+
+TEST(NearbyShareVisibilityTest,
+     ReplacingVisibilityTimerOnTaskRunnerCancelsQueuedExpiration) {
+  absl::Notification blocker_started;
+  absl::Notification release_blocker;
+  FakeClock fake_clock;
+  TestSingleThreadExecutor fake_task_runner(&fake_clock);
+  FakeDeviceInfo fake_device_info;
+  FakePreferenceManager preference_manager;
+  FakeNearbyShareLocalDeviceDataManager local_device_data_manager(
+      kDefaultDeviceName);
+  prefs::RegisterNearbySharingPrefs(preference_manager);
+
+  NearbyShareSettings settings(&fake_task_runner, &fake_clock, fake_device_info,
+                               preference_manager, &local_device_data_manager);
+  fake_task_runner.Execute([&]() {
+    settings.SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+    settings.SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                           absl::Seconds(10));
+    blocker_started.Notify();
+    release_blocker.WaitForNotification();
+    // Timer 1 has already expired and queued its callback behind this task.
+    // Replacing it on `fake_task_runner` cancels Timer 1 before it runs.
+    settings.SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                           absl::Seconds(20));
+  });
+  if (!blocker_started.WaitForNotificationWithTimeout(absl::Seconds(5))) {
+    release_blocker.Notify();
+    fake_task_runner.Shutdown();
+    FAIL() << "Timed out waiting for blocker task to start";
+  }
+
+  // Expire Timer 1 while `fake_task_runner` is busy, then allow the task to
+  // install Timer 2 before Timer 1's queued callback executes.
+  fake_clock.FastForward(absl::Seconds(10));
+  release_blocker.Notify();
+  EXPECT_TRUE(fake_task_runner.SyncWithTimeout(absl::Seconds(5)));
+
+  // Timer 1's queued callback must not revert visibility or cancel Timer 2.
+  EXPECT_EQ(settings.GetVisibility(),
+            DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
+  fake_clock.FastForward(absl::Seconds(20));
+  EXPECT_TRUE(fake_task_runner.SyncWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(settings.GetVisibility(),
+            DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  fake_task_runner.Shutdown();
 }
 
 }  // namespace

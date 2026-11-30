@@ -56,6 +56,7 @@ TEST(TransferManager, MediumUpgradeSuccess) {
       notification.WaitForNotificationWithTimeout(kNotificationTimeout));
   ASSERT_TRUE(is_called);
   ASSERT_FALSE(transfer_manager.StartTransfer());
+  executor.Shutdown();
 }
 
 TEST(TransferManager, SendAfterMediumUpgradeSuccess) {
@@ -83,6 +84,7 @@ TEST(TransferManager, SendAfterMediumUpgradeSuccess) {
   is_called = false;
   transfer_manager.Send(std::make_unique<Payload>());
   ASSERT_TRUE(is_called);
+  executor.Shutdown();
 }
 
 TEST(TransferManager, MediumUpgradeFailed) {
@@ -107,6 +109,7 @@ TEST(TransferManager, MediumUpgradeFailed) {
   ASSERT_FALSE(
       notification.WaitForNotificationWithTimeout(kNotificationTimeout));
   ASSERT_FALSE(is_called);
+  executor.Shutdown();
 }
 
 TEST(TransferManager, MediumUpgradeTimeout) {
@@ -132,6 +135,7 @@ TEST(TransferManager, MediumUpgradeTimeout) {
   ASSERT_TRUE(
       notification.WaitForNotificationWithTimeout(kNotificationTimeout));
   ASSERT_TRUE(is_called);
+  executor.Shutdown();
 }
 
 TEST(TransferManager, CancelStartedTransfer) {
@@ -158,6 +162,7 @@ TEST(TransferManager, CancelStartedTransfer) {
   ASSERT_FALSE(
       notification.WaitForNotificationWithTimeout(kNotificationTimeout));
   ASSERT_FALSE(is_called);
+  executor.Shutdown();
 }
 
 TEST(TransferManager, CancelTimedOutMediumUpgrade) {
@@ -184,6 +189,7 @@ TEST(TransferManager, CancelTimedOutMediumUpgrade) {
       notification.WaitForNotificationWithTimeout(kNotificationTimeout));
   ASSERT_TRUE(is_called);
   ASSERT_FALSE(transfer_manager.CancelTransfer());
+  executor.Shutdown();
 }
 
 TEST(TransferManager, MediumUpgradeBeforeStartTransfer) {
@@ -207,6 +213,91 @@ TEST(TransferManager, MediumUpgradeBeforeStartTransfer) {
   ASSERT_TRUE(
       notification.WaitForNotificationWithTimeout(kNotificationTimeout));
   ASSERT_TRUE(is_called);
+  executor.Shutdown();
+}
+
+TEST(TransferManager, ExecutorShutdownDrainsInFlightTimeoutBeforeDestruction) {
+  absl::Notification blocker_started;
+  absl::Notification release_blocker;
+  FakeClock fake_clock;
+  TestSingleThreadExecutor executor(&fake_clock);
+  bool is_called = false;
+
+  executor.Execute([&]() {
+    blocker_started.Notify();
+    release_blocker.WaitForNotification();
+  });
+  if (!blocker_started.WaitForNotificationWithTimeout(absl::Seconds(5))) {
+    release_blocker.Notify();
+    executor.Shutdown();
+    FAIL() << "Timed out waiting for blocker task to start";
+  }
+
+  TransferManager transfer_manager{
+      &executor, kEndpointId,
+      [&](absl::string_view endpoint_id, std::unique_ptr<Payload> payload) {
+        is_called = true;
+      }};
+  transfer_manager.Send(std::make_unique<Payload>());
+  if (!transfer_manager.StartTransfer()) {
+    release_blocker.Notify();
+    executor.Shutdown();
+    FAIL() << "StartTransfer failed unexpectedly";
+  }
+
+  fake_clock.FastForward(TransferManager::kMediumUpgradeTimeout);
+  release_blocker.Notify();
+  executor.Shutdown();
+  EXPECT_TRUE(is_called);
+}
+
+TEST(TransferManager, StaleExpiredTimeoutDoesNotCancelReplacementTransfer) {
+  absl::Notification blocker_started;
+  absl::Notification release_blocker;
+  FakeClock fake_clock;
+  TestSingleThreadExecutor executor(&fake_clock);
+  int send_count = 0;
+
+  executor.Execute([&]() {
+    blocker_started.Notify();
+    release_blocker.WaitForNotification();
+  });
+  if (!blocker_started.WaitForNotificationWithTimeout(absl::Seconds(5))) {
+    release_blocker.Notify();
+    executor.Shutdown();
+    FAIL() << "Timed out waiting for blocker task to start";
+  }
+
+  TransferManager transfer_manager{
+      &executor, kEndpointId,
+      [&](absl::string_view endpoint_id, std::unique_ptr<Payload> payload) {
+        ++send_count;
+      }};
+  transfer_manager.Send(std::make_unique<Payload>());
+  if (!transfer_manager.StartTransfer()) {
+    release_blocker.Notify();
+    executor.Shutdown();
+    FAIL() << "StartTransfer failed unexpectedly";
+  }
+
+  // Expire Timer 1 while `executor` is blocked, then restart the transfer with
+  // a fresh timeout window before Timer 1's queued callback executes.
+  fake_clock.FastForward(TransferManager::kMediumUpgradeTimeout);
+  EXPECT_TRUE(transfer_manager.CancelTransfer());
+  if (!transfer_manager.StartTransfer()) {
+    release_blocker.Notify();
+    executor.Shutdown();
+    FAIL() << "Second StartTransfer failed unexpectedly";
+  }
+
+  release_blocker.Notify();
+  EXPECT_TRUE(executor.SyncWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(send_count, 0);
+
+  fake_clock.FastForward(TransferManager::kMediumUpgradeTimeout);
+  EXPECT_TRUE(executor.SyncWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(send_count, 1);
+  executor.Shutdown();
 }
 
 }  // namespace

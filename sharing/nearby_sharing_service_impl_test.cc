@@ -494,8 +494,11 @@ class NearbySharingServiceImplTest : public testing::Test {
         /*supports_file_sync=*/false);
   }
 
-  void SetVisibility(DeviceVisibility visibility) {
-    service_->GetSettings()->SetVisibility(visibility);
+  void SetVisibility(DeviceVisibility visibility,
+                     absl::Duration expiration = absl::ZeroDuration()) {
+    sharing_service_task_runner_->Execute([this, visibility, expiration]() {
+      service_->GetSettings()->SetVisibility(visibility, expiration);
+    });
     FlushTesting();
   }
 
@@ -4995,8 +4998,7 @@ TEST_F(NearbySharingServiceImplTest, LogoutShouldSetValidVisibility) {
   EXPECT_TRUE(sharing_service_task_runner_->SyncWithTimeout(kTaskWaitTimeout));
 
   // Set visibility.
-  service_->GetSettings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
 
   // Logout user.
   absl::Notification logout_notification;
@@ -5017,8 +5019,7 @@ TEST_F(NearbySharingServiceImplTest, LogoutShouldSetValidVisibility) {
   EXPECT_TRUE(sharing_service_task_runner_->SyncWithTimeout(kTaskWaitTimeout));
 
   // Set visibility.
-  service_->GetSettings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE);
 
   // Logout user.
   absl::Notification logout2_notification;
@@ -5087,8 +5088,7 @@ TEST_F(NearbySharingServiceImplTest,
 TEST_F(NearbySharingServiceImplTest,
        IsReceivingEnabledWithRegisterReceiveSurfaceBackground) {
   MockTransferUpdateCallback callback;
-  service_->GetSettings()->SetVisibility(
-      DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_SELF_SHARE);
   NearbySharingService::StatusCodes result = RegisterReceiveSurface(
       &callback, NearbySharingService::ReceiveSurfaceState::kBackground);
   EXPECT_EQ(result, NearbySharingService::StatusCodes::kOk);
@@ -5694,5 +5694,25 @@ TEST_F(NearbySharingServiceImplTest,
   EXPECT_EQ(fake_device_info_.GetScreenLockedListenerCount(), 0);
 }
 
+TEST_F(NearbySharingServiceImplTest,
+       DestructorWithoutShutdownShutsDownExecutorAndConnectionsManager) {
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_ALL_CONTACTS);
+  local_device_data_manager()->SetDeviceName(kDeviceName);
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+
+  // Skip explicit `Shutdown()` in `TearDown()` and destroy `service_` directly
+  // while advertising and a temporary visibility timer are active.
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+                absl::Seconds(10));
+  bool shutdown_called = false;
+  fake_nearby_connections_manager_->set_on_shutdown_callback(
+      [&shutdown_called]() { shutdown_called = true; });
+  is_shutdown_ = true;
+  sharing_service_task_runner_ = nullptr;
+  fake_nearby_connections_manager_ = nullptr;
+  service_.reset();
+  EXPECT_TRUE(shutdown_called);
+}
 }  // namespace NearbySharingServiceUnitTests
 }  // namespace nearby::sharing

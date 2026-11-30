@@ -219,8 +219,9 @@ cc_library(
     deps = [
         "//internal/platform:types",
         "//sharing/internal/public:logging",
-        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
     ],
 )
@@ -858,7 +859,6 @@ cc_test(
         ":nearby_sharing_service",
         "//internal/platform/implementation:platform_impl",
         "//internal/test",
-        "//sharing/internal/test:nearby_test",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
@@ -1001,9 +1001,11 @@ cc_test(
     srcs = ["thread_timer_test.cc"],
     deps = [
         ":thread_timer",
+        "//internal/platform:types",
         "//internal/platform/implementation:platform_impl",
         "//internal/test",
         "@com_github_protobuf_matchers//protobuf-matchers",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
     ],

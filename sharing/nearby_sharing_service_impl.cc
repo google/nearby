@@ -268,8 +268,8 @@ sync::SyncBinding::SourceDeviceType ShareTargetTypeToSourceDeviceType(
 }  // namespace
 
 NearbySharingServiceImpl::NearbySharingServiceImpl(
-    std::unique_ptr<SingleThreadExecutor> service_thread, Context* context,
-    SharingPlatform& sharing_platform,
+    absl_nonnull std::unique_ptr<SingleThreadExecutor> service_thread,
+    Context* context, SharingPlatform& sharing_platform,
     nearby::sharing::api::IdentityRpcClient* absl_nonnull
         nearby_identity_client,
     std::unique_ptr<NearbyConnectionsManager> nearby_connections_manager,
@@ -358,10 +358,13 @@ void NearbySharingServiceImpl::Start() {
 }
 
 NearbySharingServiceImpl::~NearbySharingServiceImpl() {
+  // Enqueue `DoShutdown()` on `service_thread_` before calling `Shutdown()`,
+  // which blocks until `DoShutdown()` and all previously queued or in-flight
+  // tasks complete before `settings_`, `outgoing_targets_manager_`, and
+  // `nearby_connections_manager_` are destroyed.
+  service_thread_->Execute([this]() { DoShutdown(); });
+  service_thread_->Shutdown();
   is_shutting_down_->store(true, std::memory_order_seq_cst);
-  if (service_thread_ != nullptr) {
-    service_thread_->Shutdown();
-  }
 }
 
 void NearbySharingServiceImpl::Shutdown(
@@ -369,39 +372,44 @@ void NearbySharingServiceImpl::Shutdown(
   RunOnNearbySharingServiceThread(
       "api_shutdown",
       [this, status_codes_callback = std::move(status_codes_callback)]() {
-        is_shutting_down_->store(true, std::memory_order_seq_cst);
-        service_observers_.Clear();
-
-        StopAdvertising();
-        StopFastInitiationAdvertising();
-        StopScanning();
-        nearby_connections_manager_->Shutdown();
-
-        Cleanup();
-
-        certificate_manager_->RemoveObserver(this);
-        account_manager_.RemoveObserver(this);
-        context_->GetConnectivityManager()->UnregisterLanListener(
-            kConnectionListenerName);
-        context_->GetBluetoothAdapter().RemoveObserver(this);
-        nearby_fast_initiation_->RemoveObserver(this);
-
-        on_network_changed_delay_timer_.reset();
-
-        foreground_receive_callbacks_map_.clear();
-        background_receive_callbacks_map_.clear();
-
-        device_info_.UnregisterScreenLockedListener(kScreenStateListenerName);
-        device_info_.UnregisterSuspendResumeListener(
-            suspend_resume_listener_id_);
-        resume_delay_timer_.reset();
-
-        settings_->RemoveSettingsObserver(this);
-
-        certificate_manager_->StopScheduledTasks();
-
+        DoShutdown();
         std::move(status_codes_callback)(StatusCodes::kOk);
       });
+}
+
+void NearbySharingServiceImpl::DoShutdown() {
+  if (IsShuttingDown()) {
+    return;
+  }
+  is_shutting_down_->store(true, std::memory_order_seq_cst);
+  service_observers_.Clear();
+
+  StopAdvertising();
+  StopFastInitiationAdvertising();
+  StopScanning();
+  nearby_connections_manager_->Shutdown();
+
+  Cleanup();
+
+  certificate_manager_->RemoveObserver(this);
+  account_manager_.RemoveObserver(this);
+  context_->GetConnectivityManager()->UnregisterLanListener(
+      kConnectionListenerName);
+  context_->GetBluetoothAdapter().RemoveObserver(this);
+  nearby_fast_initiation_->RemoveObserver(this);
+
+  on_network_changed_delay_timer_.reset();
+
+  foreground_receive_callbacks_map_.clear();
+  background_receive_callbacks_map_.clear();
+
+  device_info_.UnregisterScreenLockedListener(kScreenStateListenerName);
+  device_info_.UnregisterSuspendResumeListener(suspend_resume_listener_id_);
+  resume_delay_timer_.reset();
+
+  settings_->RemoveSettingsObserver(this);
+
+  certificate_manager_->StopScheduledTasks();
 }
 
 bool NearbySharingServiceImpl::IsShuttingDown() {

@@ -49,6 +49,9 @@ void FakeNearbyConnectionsManager::Shutdown() {
   DCHECK(!IsAdvertising());
   DCHECK(!IsDiscovering());
   is_shutdown_ = true;
+  if (on_shutdown_callback_) {
+    on_shutdown_callback_();
+  }
 }
 
 void FakeNearbyConnectionsManager::StartAdvertising(

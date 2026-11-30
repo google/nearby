@@ -14,14 +14,12 @@
 
 #include "sharing/thread_timer.h"
 
-#include <atomic>
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "absl/debugging/leak_check.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "internal/platform/single_thread_executor.h"
 #include "sharing/internal/public/logging.h"
@@ -30,47 +28,66 @@ namespace nearby::sharing {
 
 ThreadTimer::ThreadTimer(SingleThreadExecutor& task_runner, std::string name,
                          absl::Duration delay, absl::AnyInvocable<void()> task)
-    : name_(std::move(name)) {
-  auto run_cnt = std::make_unique<std::atomic<int8_t>>(0);
-  // Do not capture any member variables in the lambda. as the object may be
-  // deleted before the task is run.
-  if (task_runner.DelayedExecute(
-          delay, [run_cnt = run_cnt.get(), task = std::move(task),
-                  name = name_]() mutable {
-            if (run_cnt->fetch_add(1) == 0) {
-              // Timer has not been cancelled, run the task.
-              LOG(INFO) << "Timer " << name << " fired.";
-              std::move(task)();
-            } else {
-              // Timer has been cancelled, need to delete the run_cnt.
-              VLOG(1) << "Timer " << name << " expired but was cancelled.";
-              delete run_cnt;
-            }
-          })) {
-    // During tests, long running timers may not expire leaving run_cnt_
-    // undeleted.  Ignore leaks here to reduce noise.
-    run_cnt_ = absl::IgnoreLeak(run_cnt.release());
+    : name_(std::move(name)), state_(std::make_shared<State>()) {
+  if (!task) {
+    return;
+  }
+  {
+    absl::MutexLock lock(state_->mutex);
+    state_->status = Status::kPending;
+    state_->task = std::move(task);
+  }
+  // Do not capture any member variables by reference in the lambda, as the
+  // object may be deleted before the task is run.
+  if (!task_runner.DelayedExecute(delay, [state = state_, name = name_]() {
+        absl::AnyInvocable<void()> task_to_run;
+        {
+          absl::MutexLock lock(state->mutex);
+          if (state->status == Status::kPending) {
+            state->status = Status::kFired;
+            task_to_run = std::move(state->task);
+          }
+        }
+        if (task_to_run) {
+          LOG(INFO) << "Timer " << name << " fired.";
+          std::move(task_to_run)();
+        } else {
+          VLOG(1) << "Timer " << name << " expired but was cancelled.";
+        }
+      })) {
+    absl::AnyInvocable<void()> unscheduled_task;
+    {
+      absl::MutexLock lock(state_->mutex);
+      state_->status = Status::kCancelled;
+      unscheduled_task = std::move(state_->task);
+    }
   }
 }
 
 ThreadTimer::~ThreadTimer() { Cancel(); }
 
 void ThreadTimer::Cancel() {
-  if (run_cnt_ != nullptr) {
-    LOG(INFO) << "Timer " << name_ << " cancelled.";
-    if (run_cnt_->fetch_add(1) > 0) {
-      // Timer has already fired, delete the run_cnt.
-      delete run_cnt_;
+  absl::AnyInvocable<void()> cancelled_task;
+  Status prev_status;
+  {
+    absl::MutexLock lock(state_->mutex);
+    prev_status = state_->status;
+    if (prev_status == Status::kPending) {
+      state_->status = Status::kCancelled;
+      cancelled_task = std::move(state_->task);
     }
-    run_cnt_ = nullptr;
+  }
+  if (prev_status == Status::kPending) {
+    LOG(INFO) << "Timer " << name_ << " cancelled.";
+  } else {
+    VLOG(1) << "Trying to cancel Timer " << name_ << ", but it was already "
+            << (prev_status == Status::kFired ? "fired" : "cancelled");
   }
 }
 
-bool ThreadTimer::IsRunning() {
-  if (run_cnt_ == nullptr) {
-    return false;
-  }
-  return run_cnt_->load() == 0;
+bool ThreadTimer::IsRunning() const {
+  absl::MutexLock lock(state_->mutex);
+  return state_->status == Status::kPending;
 }
 
 }  // namespace nearby::sharing

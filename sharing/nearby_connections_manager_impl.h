@@ -44,6 +44,10 @@ namespace nearby {
 namespace sharing {
 
 // Concrete NearbyConnectionsManager implementation.
+//
+// `connections_callback_task_runner` must be shut down before
+// `NearbyConnectionsManagerImpl` is destroyed so all in-flight callbacks and
+// queued `TransferManager` destructions complete before teardown.
 class NearbyConnectionsManagerImpl : public NearbyConnectionsManager {
  public:
   explicit NearbyConnectionsManagerImpl(
