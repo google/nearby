@@ -14,6 +14,7 @@
 
 #include "internal/test/fake_device_info.h"
 
+#include <cstdint>
 #include <functional>
 
 #include "gtest/gtest.h"
@@ -168,6 +169,38 @@ TEST(FakeDeviceInfo, PreventSleep) {
 TEST(FakeDeviceInfo, AllowSleep) {
   FakeDeviceInfo device_info;
   EXPECT_TRUE(device_info.AllowSleep());
+}
+
+TEST(FakeDeviceInfo, SuspendResumeListeners) {
+  FakeDeviceInfo device_info;
+  EXPECT_EQ(device_info.GetSuspendResumeListenerCount(), 0);
+
+  api::DeviceInfo::SuspendResumeEvent event_1 =
+      api::DeviceInfo::SuspendResumeEvent::kResume;
+  int count_2 = 0;
+  int64_t id_1 = device_info.RegisterSuspendResumeListener(
+      [&event_1](api::DeviceInfo::SuspendResumeEvent event) {
+        event_1 = event;
+      });
+  int64_t id_2 = device_info.RegisterSuspendResumeListener(
+      [&count_2](api::DeviceInfo::SuspendResumeEvent) { ++count_2; });
+  EXPECT_EQ(device_info.GetSuspendResumeListenerCount(), 2);
+
+  device_info.TriggerSuspendResumeEvent(
+      api::DeviceInfo::SuspendResumeEvent::kSuspend);
+  EXPECT_EQ(event_1, api::DeviceInfo::SuspendResumeEvent::kSuspend);
+  EXPECT_EQ(count_2, 1);
+
+  device_info.UnregisterSuspendResumeListener(id_2);
+  EXPECT_EQ(device_info.GetSuspendResumeListenerCount(), 1);
+
+  device_info.TriggerSuspendResumeEvent(
+      api::DeviceInfo::SuspendResumeEvent::kResume);
+  EXPECT_EQ(event_1, api::DeviceInfo::SuspendResumeEvent::kResume);
+  EXPECT_EQ(count_2, 1);
+
+  device_info.UnregisterSuspendResumeListener(id_1);
+  EXPECT_EQ(device_info.GetSuspendResumeListenerCount(), 0);
 }
 
 }  // namespace

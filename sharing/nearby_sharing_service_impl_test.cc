@@ -32,6 +32,7 @@
 
 #include "google/protobuf/timestamp.pb.h"
 #include "location/nearby/analytics/cpp/logging/mock_event_logger.h"
+#include "location/nearby/sharing/lib/account/account_manager.h"
 #include "location/nearby/sharing/lib/account/fake_account_manager.h"
 #include "location/nearby/sharing/lib/account/mock_account_observer.h"
 #include "location/nearby/sharing/lib/account/signin_attempt.h"
@@ -52,6 +53,8 @@
 #include "internal/base/file_path.h"
 #include "internal/base/files.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/platform/implementation/device_info.h"
+#include "internal/platform/single_thread_executor.h"
 #include "internal/test/fake_device_info.h"
 #include "internal/test/test_single_thread_executor.h"
 #include "sharing/advertisement.h"
@@ -457,6 +460,7 @@ class NearbySharingServiceImplTest : public testing::Test {
         /*vendor_id=*/0, /*event_logger=*/nullptr);
 
     service_ = CreateService(std::move(fake_task_runner));
+    FlushTesting();
   }
 
   void TearDown() override {
@@ -5520,6 +5524,174 @@ TEST_F(NearbySharingServiceImplTest,
   ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
                                            /*success=*/true);
   EXPECT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       SuspendAndResumeStopsAndRestartsAdvertisingAfterDelay) {
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_ALL_CONTACTS);
+  local_device_data_manager()->SetDeviceName(kDeviceName);
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+  EXPECT_TRUE(fake_nearby_connections_manager_->IsAdvertising());
+
+  SingleThreadExecutor external_thread;
+  auto trigger_from_external_thread =
+      [&](nearby::api::DeviceInfo::SuspendResumeEvent event) {
+        absl::Notification dispatched;
+        external_thread.Execute([this, event, &dispatched]() {
+          fake_device_info_.TriggerSuspendResumeEvent(event);
+          dispatched.Notify();
+        });
+        if (!dispatched.WaitForNotificationWithTimeout(kWaitTimeout)) {
+          external_thread.Shutdown();
+          return false;
+        }
+        FlushTesting();
+        return true;
+      };
+
+  ASSERT_TRUE(trigger_from_external_thread(
+      nearby::api::DeviceInfo::SuspendResumeEvent::kSuspend));
+  EXPECT_FALSE(fake_nearby_connections_manager_->IsAdvertising());
+
+  // Resume arms `resume_delay_timer_` (500ms); suspending again before it
+  // expires cancels the pending resume.
+  ASSERT_TRUE(trigger_from_external_thread(
+      nearby::api::DeviceInfo::SuspendResumeEvent::kResume));
+  EXPECT_FALSE(fake_nearby_connections_manager_->IsAdvertising());
+  ASSERT_TRUE(trigger_from_external_thread(
+      nearby::api::DeviceInfo::SuspendResumeEvent::kSuspend));
+  FastForward(absl::Milliseconds(500));
+  EXPECT_FALSE(fake_nearby_connections_manager_->IsAdvertising());
+
+  // A subsequent resume restarts advertising once the 500ms delay elapses.
+  ASSERT_TRUE(trigger_from_external_thread(
+      nearby::api::DeviceInfo::SuspendResumeEvent::kResume));
+  EXPECT_FALSE(fake_nearby_connections_manager_->IsAdvertising());
+  FastForward(absl::Milliseconds(500));
+  EXPECT_TRUE(fake_nearby_connections_manager_->IsAdvertising());
+
+  external_thread.Shutdown();
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       ShutdownCancelsPendingResumeAndNetworkChangeTimers) {
+  AccountManager::Account account;
+  account.id = kTestAccountId;
+  account_manager().SetAccount(account);
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_ALL_CONTACTS);
+  local_device_data_manager()->SetDeviceName(kDeviceName);
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  EXPECT_TRUE(fake_nearby_connections_manager_->IsAdvertising());
+
+  fake_device_info_.TriggerSuspendResumeEvent(
+      nearby::api::DeviceInfo::SuspendResumeEvent::kSuspend);
+  fake_device_info_.TriggerSuspendResumeEvent(
+      nearby::api::DeviceInfo::SuspendResumeEvent::kResume);
+  SetLanIsConnected(false);
+
+  Shutdown();
+  EXPECT_TRUE(fake_nearby_connections_manager_->is_shutdown());
+  EXPECT_FALSE(certificate_manager()->is_running());
+
+  FastForward(absl::Seconds(2));
+  EXPECT_FALSE(fake_nearby_connections_manager_->IsAdvertising());
+  EXPECT_FALSE(certificate_manager()->is_running());
+  account_manager().SetAccount(std::nullopt);
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       ConcurrentExternalLanAndSuspendResumeEventsAreThreadSafe) {
+  SetVisibility(DeviceVisibility::DEVICE_VISIBILITY_ALL_CONTACTS);
+  local_device_data_manager()->SetDeviceName(kDeviceName);
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification lan_done;
+  absl::Notification power_done;
+  SingleThreadExecutor lan_thread;
+  SingleThreadExecutor power_thread;
+
+  lan_thread.Execute([this, &lan_done]() {
+    FakeConnectivityManager* connectivity_manager =
+        fake_context_.fake_connectivity_manager();
+    for (int i = 0; i < 25; ++i) {
+      connectivity_manager->SetLanConnected((i % 2) == 0);
+    }
+    lan_done.Notify();
+  });
+  power_thread.Execute([this, &power_done]() {
+    for (int i = 0; i < 25; ++i) {
+      fake_device_info_.TriggerSuspendResumeEvent(
+          (i % 2) == 0 ? nearby::api::DeviceInfo::SuspendResumeEvent::kSuspend
+                       : nearby::api::DeviceInfo::SuspendResumeEvent::kResume);
+    }
+    power_done.Notify();
+  });
+
+  EXPECT_TRUE(lan_done.WaitForNotificationWithTimeout(kWaitTimeout));
+  EXPECT_TRUE(power_done.WaitForNotificationWithTimeout(kWaitTimeout));
+  lan_thread.Shutdown();
+  power_thread.Shutdown();
+  FlushTesting();
+  FastForward(absl::Seconds(2));
+  EXPECT_FALSE(fake_nearby_connections_manager_->IsAdvertising());
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       ShutdownBeforeStartExecutesSerializesAndUnregistersListeners) {
+  Shutdown();
+  sharing_service_task_runner_ = nullptr;
+  fake_nearby_connections_manager_ = nullptr;
+  mock_app_info_ = nullptr;
+  service_.reset();
+
+  absl::Notification blocker_started;
+  absl::Notification release_blocker;
+  auto blocked_executor =
+      std::make_unique<TestSingleThreadExecutor>(fake_context_.fake_clock());
+  TestSingleThreadExecutor* blocked_executor_ptr = blocked_executor.get();
+  blocked_executor_ptr->Execute([&]() {
+    blocker_started.Notify();
+    release_blocker.WaitForNotification();
+  });
+  if (!blocker_started.WaitForNotificationWithTimeout(kWaitTimeout)) {
+    release_blocker.Notify();
+    blocked_executor_ptr->Shutdown();
+    FAIL() << "Timed out waiting for executor blocker task";
+  }
+
+  EXPECT_CALL(mock_sharing_platform_, CreateAppInfo())
+      .WillOnce(Return(std::make_unique<StrictMock<MockAppInfo>>()));
+  auto connections_manager = std::make_unique<FakeNearbyConnectionsManager>();
+  FakeNearbyConnectionsManager* connections_manager_ptr =
+      connections_manager.get();
+  auto service = std::make_unique<NearbySharingServiceImpl>(
+      std::move(blocked_executor), &fake_context_, mock_sharing_platform_,
+      &nearby_identity_client_, std::move(connections_manager),
+      analytics_recorder_.get(), /*supports_file_sync=*/false);
+  // Listeners are not enabled until the queued `Start()` task runs on
+  // `service_thread_`.
+  EXPECT_EQ(fake_device_info_.GetSuspendResumeListenerCount(), 0);
+  EXPECT_EQ(fake_device_info_.GetScreenLockedListenerCount(), 0);
+
+  absl::Notification shutdown_done;
+  service->Shutdown([&shutdown_done](NearbySharingService::StatusCodes status) {
+    EXPECT_EQ(status, NearbySharingService::StatusCodes::kOk);
+    shutdown_done.Notify();
+  });
+
+  release_blocker.Notify();
+  if (!shutdown_done.WaitForNotificationWithTimeout(kWaitTimeout)) {
+    service.reset();
+    FAIL() << "Timed out waiting for Shutdown to complete";
+  }
+  EXPECT_TRUE(connections_manager_ptr->is_shutdown());
+  EXPECT_EQ(fake_device_info_.GetSuspendResumeListenerCount(), 0);
+  EXPECT_EQ(fake_device_info_.GetScreenLockedListenerCount(), 0);
 }
 
 }  // namespace NearbySharingServiceUnitTests

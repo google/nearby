@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
@@ -80,11 +81,27 @@ class FakeDeviceInfo : public api::DeviceInfo {
     screen_locked_listeners_.erase(listener_name);
   }
 
+  int64_t RegisterSuspendResumeListener(
+      std::function<void(api::DeviceInfo::SuspendResumeEvent)> callback)
+      override {
+    int64_t listener_id = ++next_suspend_resume_listener_id_;
+    suspend_resume_listeners_.emplace(listener_id, std::move(callback));
+    return listener_id;
+  }
+
+  void UnregisterSuspendResumeListener(int64_t listener_id) override {
+    suspend_resume_listeners_.erase(listener_id);
+  }
+
   bool PreventSleep() override { return true; }
 
   bool AllowSleep() override { return true; }
 
   int GetScreenLockedListenerCount() { return screen_locked_listeners_.size(); }
+
+  int GetSuspendResumeListenerCount() const {
+    return suspend_resume_listeners_.size();
+  }
 
   // Mock methods.
   void SetOsDeviceName(std::string_view device_name) {
@@ -121,6 +138,12 @@ class FakeDeviceInfo : public api::DeviceInfo {
     }
   }
 
+  void TriggerSuspendResumeEvent(api::DeviceInfo::SuspendResumeEvent event) {
+    for (auto& listener : suspend_resume_listeners_) {
+      listener.second(event);
+    }
+  }
+
  private:
   std::string device_name_ = "nearby";
   api::DeviceInfo::DeviceType device_type_ =
@@ -133,6 +156,10 @@ class FakeDeviceInfo : public api::DeviceInfo {
   absl::flat_hash_map<std::string,
                       std::function<void(api::DeviceInfo::ScreenStatus)>>
       screen_locked_listeners_;
+  int64_t next_suspend_resume_listener_id_ = 0;
+  absl::flat_hash_map<
+      int64_t, std::function<void(api::DeviceInfo::SuspendResumeEvent)>>
+      suspend_resume_listeners_;
   bool is_screen_locked_ = false;
 };
 

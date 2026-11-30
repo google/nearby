@@ -44,7 +44,6 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "third_party/gloop/util/time/protoutil.h"
@@ -310,7 +309,7 @@ NearbySharingServiceImpl::NearbySharingServiceImpl(
   CHECK(nearby_connections_manager_);
   CHECK(analytics_recorder);
 
-  is_shutting_down_ = std::make_unique<bool>(false);
+  // Initialization phase: configure child objects with no callbacks enabled.
   FilePath profile_path =
       device_info_.GetLocalAppDataPath(FilePath(kProfileRelativePath));
 
@@ -319,40 +318,47 @@ NearbySharingServiceImpl::NearbySharingServiceImpl(
       profile_path, nearby_identity_client, &sync_manager_,
       std::make_unique<SingleThreadExecutor>());
 
+  screen_unlock_time_ = context_->GetClock()->Now();
+
+  // Setup saving path.
+  std::string custom_save_path = settings_->GetCustomSavePath();
+  LOG(INFO) << __func__ << ": Set custom save path: " << custom_save_path;
+  nearby_connections_manager_->SetCustomSavePath(custom_save_path);
+
+  // Start phase: register observers/listeners and run initial surface
+  // invalidation on `service_thread_` so startup and shutdown are serialized.
+  RunOnNearbySharingServiceThread("start", [this]() { Start(); });
+}
+
+void NearbySharingServiceImpl::Start() {
   certificate_manager_->AddObserver(this);
   context_->GetConnectivityManager()->RegisterLanListener(
       kConnectionListenerName, [this](bool is_lan_connected) {
         OnLanConnectedChanged(is_lan_connected);
       });
-
-  screen_unlock_time_ = context_->GetClock()->Now();
-  is_screen_locked_ = device_info_.IsScreenLocked();
   device_info_.RegisterScreenLockedListener(
       kScreenStateListenerName,
       [this](nearby::api::DeviceInfo::ScreenStatus screen_status) {
         OnLockStateChanged(screen_status ==
                            nearby::api::DeviceInfo::ScreenStatus::kLocked);
       });
+  is_screen_locked_ = device_info_.IsScreenLocked();
   suspend_resume_listener_id_ = device_info_.RegisterSuspendResumeListener(
       absl::bind_front(&NearbySharingServiceImpl::OnSuspendResumeEvent, this));
-
   account_manager_.AddObserver(this);
   settings_->AddSettingsObserver(this);
   nearby_fast_initiation_->AddObserver(this);
-  // Setup saving path.
-  std::string custom_save_path = settings_->GetCustomSavePath();
-  LOG(INFO) << __func__ << ": Set custom save path: " << custom_save_path;
-  nearby_connections_manager_->SetCustomSavePath(custom_save_path);
+  context_->GetBluetoothAdapter().AddObserver(this);
 
   if (account_manager_.GetCurrentAccount().has_value()) {
     certificate_manager_->StartScheduledTasks();
   }
 
-  SetupBluetoothAdapter();
+  InvalidateSurfaceState();
 }
 
 NearbySharingServiceImpl::~NearbySharingServiceImpl() {
-  is_shutting_down_ = nullptr;
+  is_shutting_down_->store(true, std::memory_order_seq_cst);
   if (service_thread_ != nullptr) {
     service_thread_->Shutdown();
   }
@@ -363,7 +369,7 @@ void NearbySharingServiceImpl::Shutdown(
   RunOnNearbySharingServiceThread(
       "api_shutdown",
       [this, status_codes_callback = std::move(status_codes_callback)]() {
-        *is_shutting_down_ = true;
+        is_shutting_down_->store(true, std::memory_order_seq_cst);
         service_observers_.Clear();
 
         StopAdvertising();
@@ -388,18 +394,18 @@ void NearbySharingServiceImpl::Shutdown(
         device_info_.UnregisterScreenLockedListener(kScreenStateListenerName);
         device_info_.UnregisterSuspendResumeListener(
             suspend_resume_listener_id_);
+        resume_delay_timer_.reset();
 
         settings_->RemoveSettingsObserver(this);
 
         certificate_manager_->StopScheduledTasks();
 
-        is_shutting_down_ = nullptr;
         std::move(status_codes_callback)(StatusCodes::kOk);
       });
 }
 
 bool NearbySharingServiceImpl::IsShuttingDown() {
-  return (is_shutting_down_ == nullptr || *is_shutting_down_);
+  return is_shutting_down_->load(std::memory_order_seq_cst);
 }
 
 void NearbySharingServiceImpl::Cleanup() {
@@ -822,11 +828,14 @@ NearbySharingServiceImpl::ConnectOutgoingSessionOnServiceThread(
 bool NearbySharingServiceImpl::OutgoingSessionAccept(
     OutgoingShareSession& session) {
   return session.AcceptTransfer(
-      [this, is_shutting_down = std::weak_ptr<bool>(is_shutting_down_),
+      [this,
+       is_shutting_down = std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
        share_target_id = session.share_target().id](
           bool is_timeout, std::optional<ConnectionResponseFrame> frame) {
-        std::shared_ptr<bool> shutting_down = is_shutting_down.lock();
-        if (shutting_down == nullptr || *shutting_down) {
+        std::shared_ptr<std::atomic<bool>> shutting_down =
+            is_shutting_down.lock();
+        if (shutting_down == nullptr ||
+            shutting_down->load(std::memory_order_seq_cst)) {
           return;
         }
         OnReceiveConnectionResponse(share_target_id, is_timeout,
@@ -1425,41 +1434,29 @@ void NearbySharingServiceImpl::OnSuspendResumeEvent(
     nearby::api::DeviceInfo::SuspendResumeEvent event) {
   bool suspended =
       event == nearby::api::DeviceInfo::SuspendResumeEvent::kSuspend;
-  {
-    absl::MutexLock lock(suspend_mutex_);
-    suspended_ = suspended;
-    if (!suspended) {
-      resume_delay_timer_ = std::make_unique<ThreadTimer>(
-          *service_thread_, "suspend_resume_timer", kResumeDelay, [this]() {
-            {
-              absl::MutexLock lock(suspend_mutex_);
+  RunOnNearbySharingServiceThread(
+      "on_suspend_resume_event", [this, suspended]() {
+        suspended_ = suspended;
+        if (suspended) {
+          LOG(INFO) << "InvalidateSurfaceState due to system suspend";
+          resume_delay_timer_.reset();
+          InvalidateSurfaceState();
+          return;
+        }
+        resume_delay_timer_ = std::make_unique<ThreadTimer>(
+            *service_thread_, "suspend_resume_timer", kResumeDelay, [this]() {
               if (suspended_) {
                 return;
               }
-            }
-            LOG(INFO) << "InvalidateSurfaceState due to system resume";
-            InvalidateSurfaceState();
-            LOG(INFO) << "Reschedule schedulers due to system resume";
-            certificate_manager_->StopScheduledTasks();
-            if (account_manager_.GetCurrentAccount().has_value()) {
-              certificate_manager_->StartScheduledTasks();
-            }
-          });
-    }
-  }
-  if (suspended) {
-    RunOnNearbySharingServiceThread("on_suspend", [this]() {
-      LOG(INFO) << "InvalidateSurfaceState due to system suspend";
-      {
-        absl::MutexLock lock(suspend_mutex_);
-        if (!suspended_) {
-          return;
-        }
-        resume_delay_timer_.reset();
-      }
-      InvalidateSurfaceState();
-    });
-  }
+              LOG(INFO) << "InvalidateSurfaceState due to system resume";
+              InvalidateSurfaceState();
+              LOG(INFO) << "Reschedule schedulers due to system resume";
+              certificate_manager_->StopScheduledTasks();
+              if (account_manager_.GetCurrentAccount().has_value()) {
+                certificate_manager_->StartScheduledTasks();
+              }
+            });
+      });
 }
 
 void NearbySharingServiceImpl::AdapterPresentChanged(
@@ -1498,12 +1495,6 @@ void NearbySharingServiceImpl::HardwareErrorReported(
     service_observers_.NotifyIrrecoverableHardwareErrorReported();
     InvalidateSurfaceState();
   });
-}
-
-void NearbySharingServiceImpl::SetupBluetoothAdapter() {
-  VLOG(1) << __func__ << ": Setup bluetooth adapter.";
-  context_->GetBluetoothAdapter().AddObserver(this);
-  InvalidateSurfaceState();
 }
 
 BlockedVendorId NearbySharingServiceImpl::GetReceivingVendorId() const {
@@ -1919,14 +1910,11 @@ void NearbySharingServiceImpl::InvalidateSendSurfaceState() {
 }
 
 void NearbySharingServiceImpl::InvalidateScanningState() {
-  {
-    absl::MutexLock lock(suspend_mutex_);
-    if (suspended_) {
-      StopScanning();
-      VLOG(1) << __func__
-              << ": Stopping discovery because the system is suspended.";
-      return;
-    }
+  if (suspended_) {
+    StopScanning();
+    VLOG(1) << __func__
+            << ": Stopping discovery because the system is suspended.";
+    return;
   }
 
   // Stop scanning when screen is off.
@@ -1966,15 +1954,12 @@ void NearbySharingServiceImpl::InvalidateScanningState() {
 }
 
 void NearbySharingServiceImpl::InvalidateFastInitiationAdvertising() {
-  {
-    absl::MutexLock lock(suspend_mutex_);
-    if (suspended_) {
-      StopFastInitiationAdvertising();
-      VLOG(1) << __func__
-              << ": Stopping fast initiation advertising because the "
-                 "system is suspended.";
-      return;
-    }
+  if (suspended_) {
+    StopFastInitiationAdvertising();
+    VLOG(1) << __func__
+            << ": Stopping fast initiation advertising because the "
+               "system is suspended.";
+    return;
   }
 
   // Screen is off. Do no work.
@@ -2016,14 +2001,11 @@ void NearbySharingServiceImpl::InvalidateFastInitiationAdvertising() {
 }
 
 void NearbySharingServiceImpl::InvalidateAdvertisingState() {
-  {
-    absl::MutexLock lock(suspend_mutex_);
-    if (suspended_) {
-      StopAdvertising();
-      VLOG(1) << __func__
-              << ": Stopping advertising because the system is suspended.";
-      return;
-    }
+  if (suspended_) {
+    StopAdvertising();
+    VLOG(1) << __func__
+            << ": Stopping advertising because the system is suspended.";
+    return;
   }
 
   bool supports_advertising_on_lock_screen =
@@ -2605,12 +2587,15 @@ std::function<void(bool is_timeout,
                    std::optional<nearby::sharing::service::proto::V1Frame>)>
 NearbySharingServiceImpl::CreateIncomingFrameReadCallback(
     int64_t share_target_id) {
-  return [this, is_shutting_down = std::weak_ptr<bool>(is_shutting_down_),
+  return [this,
+          is_shutting_down =
+              std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
           share_target_id](
              bool is_timeout,
              std::optional<nearby::sharing::service::proto::V1Frame> frame) {
-    std::shared_ptr<bool> shutting_down = is_shutting_down.lock();
-    if (shutting_down == nullptr || *shutting_down) {
+    std::shared_ptr<std::atomic<bool>> shutting_down = is_shutting_down.lock();
+    if (shutting_down == nullptr ||
+        shutting_down->load(std::memory_order_seq_cst)) {
       return;
     }
     OnIncomingSessionFrameRead(share_target_id, is_timeout, std::move(frame));
@@ -2621,12 +2606,15 @@ std::function<void(bool is_timeout,
                    std::optional<nearby::sharing::service::proto::V1Frame>)>
 NearbySharingServiceImpl::CreateOutgoingFrameReadCallback(
     int64_t share_target_id) {
-  return [this, is_shutting_down = std::weak_ptr<bool>(is_shutting_down_),
+  return [this,
+          is_shutting_down =
+              std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
           share_target_id](
              bool is_timeout,
              std::optional<nearby::sharing::service::proto::V1Frame> frame) {
-    std::shared_ptr<bool> shutting_down = is_shutting_down.lock();
-    if (shutting_down == nullptr || *shutting_down) {
+    std::shared_ptr<std::atomic<bool>> shutting_down = is_shutting_down.lock();
+    if (shutting_down == nullptr ||
+        shutting_down->load(std::memory_order_seq_cst)) {
       return;
     }
     OnOutgoingSessionFrameRead(share_target_id, is_timeout, std::move(frame));
@@ -2826,10 +2814,14 @@ void NearbySharingServiceImpl::OnInitiateSyncBindingResponse(
                     << ": Sync binding rpc succeeded: id=" << binding_id;
           session->StartPeerBinding(
               binding_id, BindingRequest::FILESYNC, GetCertIdsForSyncBinding(),
-              [this, is_shutting_down = std::weak_ptr<bool>(is_shutting_down_),
+              [this,
+               is_shutting_down =
+                   std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
                share_target_id, binding_id](const BindingResponse& response) {
-                std::shared_ptr<bool> shutting_down = is_shutting_down.lock();
-                if (shutting_down == nullptr || *shutting_down) {
+                std::shared_ptr<std::atomic<bool>> shutting_down =
+                    is_shutting_down.lock();
+                if (shutting_down == nullptr ||
+                    shutting_down->load(std::memory_order_seq_cst)) {
                   return;
                 }
                 OnPeerSyncBindingComplete(share_target_id, binding_id,
@@ -3307,15 +3299,15 @@ void NearbySharingServiceImpl::SetInHighVisibility(
 }
 
 void NearbySharingServiceImpl::OnLanConnectedChanged(bool connected) {
-  on_network_changed_delay_timer_ = std::make_unique<ThreadTimer>(
-      *service_thread_, "on_network_changed_delay_timer",
-      kProcessNetworkChangeTimerDelay,
-      [this]() { StopAdvertisingAndInvalidateSurfaceState(); });
   RunOnNearbySharingServiceThread(
       "lan_connection_changed", [this, connected]() {
         VLOG(1) << __func__
                 << ": LAN Connection state changed. (Connected: " << connected
                 << ")";
+        on_network_changed_delay_timer_ = std::make_unique<ThreadTimer>(
+            *service_thread_, "on_network_changed_delay_timer",
+            kProcessNetworkChangeTimerDelay,
+            [this]() { StopAdvertisingAndInvalidateSurfaceState(); });
         NearbySharingService::Observer::AdapterState state =
             connected ? NearbySharingService::Observer::AdapterState::ENABLED
                       : NearbySharingService::Observer::AdapterState::DISABLED;
@@ -3391,10 +3383,13 @@ void NearbySharingServiceImpl::RunOnNearbySharingServiceThread(
             << " on API thread.";
 
   service_thread_->Execute(
-      [this, is_shutting_down = std::weak_ptr<bool>(is_shutting_down_),
+      [this,
+       is_shutting_down = std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
        task_name = std::string(task_name), task = std::move(task)]() mutable {
-        std::shared_ptr<bool> is_shutting = is_shutting_down.lock();
-        if (is_shutting == nullptr || *is_shutting) {
+        std::shared_ptr<std::atomic<bool>> is_shutting =
+            is_shutting_down.lock();
+        if (is_shutting == nullptr ||
+            is_shutting->load(std::memory_order_seq_cst)) {
           LOG(WARNING) << "Give up the task " << task_name
                        << " due to service is shutting down.";
           return;
@@ -3421,10 +3416,12 @@ void NearbySharingServiceImpl::RunOnNearbySharingServiceThreadDelayed(
             << " on API thread.";
   service_thread_->DelayedExecute(
       delay,
-      [is_shutting_down = std::weak_ptr<bool>(is_shutting_down_),
+      [is_shutting_down = std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
        task_name = std::string(task_name), task = std::move(task)]() mutable {
-        std::shared_ptr<bool> is_shutting = is_shutting_down.lock();
-        if (is_shutting == nullptr || *is_shutting) {
+        std::shared_ptr<std::atomic<bool>> is_shutting =
+            is_shutting_down.lock();
+        if (is_shutting == nullptr ||
+            is_shutting->load(std::memory_order_seq_cst)) {
           LOG(WARNING) << "Give up the delayed task " << task_name
                        << " due to service is shutting down.";
           return;

@@ -31,13 +31,11 @@
 #include "location/nearby/sharing/lib/rpc/sharing_rpc_client.h"
 #include "location/nearby/sharing/lib/sync/sync_manager.h"
 #include "absl/base/nullability.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "internal/platform/clock.h"
@@ -87,7 +85,10 @@ class NearbySharingServiceImplTest_CreateShareTarget_Test;
 class NearbySharingServiceImplTest_RemoveIncomingPayloads_Test;
 };  // namespace NearbySharingServiceUnitTests
 
-// All methods should be called from the same sequence that created the service.
+// Public API methods and observer/listener callbacks may be called from any
+// thread and dispatch work onto `service_thread_`. Unless otherwise noted, all
+// private methods and mutable members must only be accessed on
+// `service_thread_`.
 class NearbySharingServiceImpl
     : public NearbySharingService,
       public NearbyShareSettings::Observer,
@@ -232,7 +233,9 @@ class NearbySharingServiceImpl
   // Handle the hardware error reported that requires PC restart.
   void HardwareErrorReported(NearbyFastInitiation* fast_init) override;
 
-  void SetupBluetoothAdapter();
+  // Registers observers/listeners, starts scheduled tasks, and performs the
+  // initial surface invalidation on `service_thread_`.
+  void Start();
 
   absl::flat_hash_map<TransferUpdateCallback*, Advertisement::BlockedVendorId>&
   GetReceiveCallbacksMapFromState(ReceiveSurfaceState state);
@@ -532,9 +535,10 @@ class NearbySharingServiceImpl
   // finishes. When processing finishes, the event is removed from the queue.
   std::queue<std::function<void()>> endpoint_discovery_events_;
 
-  // Shouldn't schedule new task after shutting down, and skip task if the
-  // object is null.
-  std::shared_ptr<bool> is_shutting_down_ = nullptr;
+  // Tracks whether the service is shutting down so new tasks are not scheduled
+  // and already-queued tasks are skipped.
+  const std::shared_ptr<std::atomic<bool>> is_shutting_down_ =
+      std::make_shared<std::atomic<bool>>(false);
 
   // Used to identify current scanning session.
   int64_t scanning_session_id_ = 0;
@@ -558,10 +562,8 @@ class NearbySharingServiceImpl
       proto::DeviceVisibility::DEVICE_VISIBILITY_UNSPECIFIED;
   bool advertising_on_screen_locked_ = false;
   int64_t suspend_resume_listener_id_ = 0;
-  absl::Mutex suspend_mutex_;
-  bool suspended_ ABSL_GUARDED_BY(suspend_mutex_) = false;
-  std::unique_ptr<ThreadTimer> resume_delay_timer_
-      ABSL_GUARDED_BY(suspend_mutex_);
+  bool suspended_ = false;
+  std::unique_ptr<ThreadTimer> resume_delay_timer_;
 };
 
 }  // namespace nearby::sharing
