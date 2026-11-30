@@ -19,6 +19,8 @@
 #include <string>
 #include <utility>
 
+#include "gmock/gmock.h"
+#include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
@@ -43,6 +45,7 @@
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mediums/utils.h"
+#include "connections/implementation/p2p_awdl_support_test_helper.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/listeners.h"
@@ -62,6 +65,12 @@
 
 namespace nearby::connections {
 namespace {
+
+using ::location::nearby::proto::connections::Medium;
+using ::testing::Contains;
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using ::testing::Not;
 
 constexpr BooleanMediumSelector kTestCases[] = {
     BooleanMediumSelector{
@@ -2985,6 +2994,49 @@ TEST_F(P2pClusterPcpHandlerTest,
             Status{Status::kError});
   EXPECT_FALSE(recorder_b.WasLost(kEndpointId));
 }
+
+class P2pClusterAwdlSupportTest
+    : public P2pClusterPcpHandlerTest,
+      public testing::WithParamInterface<P2pAwdlSupportTestCase> {
+ protected:
+  void SetUp() override {
+    P2pClusterPcpHandlerTest::SetUp();
+    env_.Start();
+  }
+
+  void TearDown() override {
+    env_.Stop();
+    P2pClusterPcpHandlerTest::TearDown();
+  }
+};
+
+TEST_P(P2pClusterAwdlSupportTest, ComputesAwdlPriorityAndPreference) {
+  const P2pAwdlSupportTestCase& test_case = GetParam();
+  P2pAwdlSupportResult result = ObserveP2pAwdlSupport<P2pClusterPcpHandler>(
+      Strategy::kP2pCluster, client_a_, service_id_, test_case);
+
+  EXPECT_EQ(result.awdl_available, !test_case.use_unavailable_awdl);
+  EXPECT_TRUE(result.wifi_lan_available);
+  ASSERT_THAT(result.priority_mediums, Not(IsEmpty()));
+  ASSERT_THAT(result.supported_mediums, Not(IsEmpty()));
+  if (test_case.expect_awdl) {
+    EXPECT_EQ(result.priority_mediums.front(), Medium::AWDL);
+    EXPECT_THAT(result.priority_mediums, Contains(Medium::WIFI_LAN));
+    EXPECT_EQ(result.supported_mediums.front(), Medium::AWDL);
+    EXPECT_THAT(result.supported_mediums, Contains(Medium::WIFI_LAN));
+    EXPECT_THAT(result.discovered_mediums,
+                ElementsAre(Medium::AWDL, Medium::WIFI_LAN));
+  } else {
+    EXPECT_THAT(result.priority_mediums, Not(Contains(Medium::AWDL)));
+    EXPECT_EQ(result.priority_mediums.front(), Medium::WIFI_LAN);
+    EXPECT_THAT(result.supported_mediums, Not(Contains(Medium::AWDL)));
+    EXPECT_EQ(result.supported_mediums.front(), Medium::WIFI_LAN);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(P2pClusterAwdlSupportTests, P2pClusterAwdlSupportTest,
+                         testing::ValuesIn(kP2pAwdlSupportTestCases),
+                         P2pAwdlSupportTestName);
 
 }  // namespace
 }  // namespace nearby::connections
