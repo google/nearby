@@ -227,6 +227,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionFileSyncNoCertificate) {
               Eq(TransferMetadata::Status::kRejected));
 
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsFalse());
+  EXPECT_THAT(session_.session_usage(), Eq(ShareSessionUsage::kFileSync));
 }
 
 TEST_F(IncomingShareSessionTest,
@@ -241,6 +242,7 @@ TEST_F(IncomingShareSessionTest,
               Eq(TransferMetadata::Status::kRejected));
 
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsFalse());
+  EXPECT_THAT(session_.session_usage(), Eq(ShareSessionUsage::kFileSync));
 }
 
 TEST_F(IncomingShareSessionTest,
@@ -256,6 +258,7 @@ TEST_F(IncomingShareSessionTest,
               Eq(TransferMetadata::Status::kRejected));
 
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsFalse());
+  EXPECT_THAT(session_.session_usage(), Eq(ShareSessionUsage::kFileSync));
 }
 
 TEST_F(IncomingShareSessionTest,
