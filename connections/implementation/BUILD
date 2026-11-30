@@ -126,6 +126,7 @@ cc_library(
         "//internal/platform:connection_info",
         "//internal/platform:error_code_recorder",
         "//internal/platform:logging",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform/implementation:comm",
         "//internal/platform/implementation:platform",

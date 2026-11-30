@@ -61,7 +61,6 @@
 #include "internal/flags/nearby_flags.h"
 #include "internal/interop/device.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/connection_info.h"
 #ifndef NEARBY_CHROMIUM
@@ -77,6 +76,7 @@
 #include "internal/platform/mutex_lock.h"
 #include "internal/platform/os_name.h"
 #include "internal/platform/prng.h"
+#include "internal/platform/thread_timer.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -300,7 +300,10 @@ ClientProxy::ClientProxy(std::unique_ptr<AnalyticsRecorder> analytics_recorder)
   }
 }
 
-ClientProxy::~ClientProxy() { Reset(); }
+ClientProxy::~ClientProxy() {
+  Reset();
+  single_thread_executor_.Shutdown();
+}
 
 std::int64_t ClientProxy::GetClientId() const { return client_id_; }
 
@@ -1479,17 +1482,14 @@ void ClientProxy::ScheduleClearCachedEndpointIdAlarm() {
   LOG(INFO) << "ClientProxy [High Visibility Mode Adv, Schedule to "
                "Clear Cache EndpointId]: client="
             << GetClientId() << "; cached_endpoint_id_=" << cached_endpoint_id_;
-  cached_endpoint_id_alarm_ = std::make_unique<CancelableAlarm>(
-      "clear_high_power_endpoint_id_cache",
-      [this]() { ClearCachedLocalEndpointId(); },
-      kHighPowerAdvertisementEndpointIdCacheTimeout, &single_thread_executor_);
+  cached_endpoint_id_timer_ = std::make_unique<ThreadTimer>(
+      single_thread_executor_, "clear_high_power_endpoint_id_cache",
+      kHighPowerAdvertisementEndpointIdCacheTimeout,
+      [this]() { ClearCachedLocalEndpointId(); });
 }
 
 void ClientProxy::CancelClearCachedEndpointIdAlarm() {
-  if (cached_endpoint_id_alarm_ && cached_endpoint_id_alarm_->IsValid()) {
-    cached_endpoint_id_alarm_->Cancel();
-    cached_endpoint_id_alarm_.reset();
-  }
+  cached_endpoint_id_timer_.reset();
 }
 
 void ClientProxy::ClearCachedLocalEndpointId() {

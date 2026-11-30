@@ -133,4 +133,21 @@ TEST(ScheduledExecutorTest, SimulatedClockCanScheduleRepeatedly) {
   MediumEnvironment::Instance().Stop();
 }
 
+TEST(ScheduledExecutorTest, SimulatedClockFiresAfterEnvironmentRestart) {
+  MediumEnvironment::Instance().Start({.use_simulated_clock = true});
+  ScheduledExecutor executor;
+
+  MediumEnvironment::Instance().Stop();
+  MediumEnvironment::Instance().Start({.use_simulated_clock = true});
+
+  absl::Notification task_notification;
+  executor.Schedule([&]() { task_notification.Notify(); }, kShortDelay);
+
+  MediumEnvironment::Instance().FastForward(kShortDelay);
+  EXPECT_TRUE(
+      task_notification.WaitForNotificationWithTimeout(absl::Seconds(1)));
+
+  MediumEnvironment::Instance().Stop();
+}
+
 }  // namespace nearby

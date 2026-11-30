@@ -328,7 +328,6 @@ cc_library(
     name = "thread_timer",
     srcs = ["thread_timer.cc"],
     hdrs = ["thread_timer.h"],
-    compatible_with = ["//buildenv/target:non_prod"],
     visibility = [
         "//:__subpackages__",
     ],

@@ -91,6 +91,8 @@ std::shared_ptr<api::Cancelable> ScheduledExecutor::Schedule(
   if (MediumEnvironment::Instance()
           .GetEnvironmentConfig()
           .use_simulated_clock) {
+    MediumEnvironment::Instance().AddSimulatedClockObserver(
+        name_, [this]() { RunReadyTasks(); });
     absl::Time trigger_time = MediumEnvironment::Instance().Now() + delay;
     absl::MutexLock lock(mutex_);
     tasks_.insert(std::pair<absl::Time, std::unique_ptr<Runnable>>(

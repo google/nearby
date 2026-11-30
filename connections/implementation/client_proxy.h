@@ -47,7 +47,6 @@
 #include "internal/interop/device.h"
 #include "internal/interop/device_provider.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/error_code_recorder.h"
 #include "internal/platform/implementation/app_lifecycle_monitor.h"
@@ -55,7 +54,8 @@
 #include "internal/platform/mutex.h"
 #include "internal/platform/mutex_lock.h"
 #include "internal/platform/os_name.h"
-#include "internal/platform/scheduled_executor.h"
+#include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby::connections {
 
@@ -481,8 +481,8 @@ class ClientProxy final {
   // Caches the endpoint id for stable endpoint ID mode.
   std::string cached_endpoint_id_;
 
-  ScheduledExecutor single_thread_executor_;
-  std::unique_ptr<CancelableAlarm> cached_endpoint_id_alarm_;
+  SingleThreadExecutor single_thread_executor_;
+  std::unique_ptr<ThreadTimer> cached_endpoint_id_timer_;
 
   // If not empty, we are currently advertising and accepting connection
   // requests for the given service_id.
