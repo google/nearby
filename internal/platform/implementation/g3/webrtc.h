@@ -23,7 +23,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/implementation/shared/single_thread_executor.h"
 #include "internal/platform/implementation/webrtc.h"
-#include "third_party/webrtc/files/stable/webrtc/api/peer_connection_interface.h"
+#include "third_party/webrtc/api/peer_connection_interface.h"
 
 namespace nearby::g3 {
 
