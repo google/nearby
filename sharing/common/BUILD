@@ -20,11 +20,9 @@ cc_library(
     name = "common",
     srcs = [
         "nearby_share_prefs.cc",
-        "nearby_share_switches.cc",
     ],
     hdrs = [
         "nearby_share_prefs.h",
-        "nearby_share_switches.h",
     ],
     visibility = ["//visibility:public"],
     deps = [
