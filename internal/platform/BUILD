@@ -325,6 +325,24 @@ cc_library(
 )
 
 cc_library(
+    name = "thread_timer",
+    srcs = ["thread_timer.cc"],
+    hdrs = ["thread_timer.h"],
+    compatible_with = ["//buildenv/target:non_prod"],
+    visibility = [
+        "//:__subpackages__",
+    ],
+    deps = [
+        ":logging",
+        ":types",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+    ],
+)
+
+cc_library(
     name = "mac_address",
     srcs = ["mac_address.cc"],
     hdrs = ["mac_address.h"],
@@ -581,6 +599,21 @@ cc_test(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_absl//absl/types:variant",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "thread_timer_test",
+    srcs = ["thread_timer_test.cc"],
+    deps = [
+        ":thread_timer",
+        ":types",
+        "//internal/platform/implementation:platform_impl",
+        "//internal/test",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
     ],
 )

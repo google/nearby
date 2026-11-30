@@ -35,6 +35,7 @@
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/implementation/device_info.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 #include "sharing/advertisement.h"
 #include "sharing/common/nearby_share_enums.h"
 #include "sharing/constants.h"
@@ -46,7 +47,6 @@
 #include "sharing/nearby_connections_manager.h"
 #include "sharing/nearby_connections_service.h"
 #include "sharing/nearby_connections_types.h"
-#include "sharing/thread_timer.h"
 #include "sharing/transfer_manager.h"
 
 namespace nearby::sharing {

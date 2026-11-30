@@ -174,8 +174,8 @@ cc_library(
     srcs = ["incoming_frames_reader.cc"],
     hdrs = ["incoming_frames_reader.h"],
     deps = [
-        ":thread_timer",
         ":types",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//sharing/internal/public:logging",
         "//sharing/proto:wire_format_cc_proto",
@@ -212,21 +212,6 @@ cc_library(
 )
 
 cc_library(
-    name = "thread_timer",
-    srcs = ["thread_timer.cc"],
-    hdrs = ["thread_timer.h"],
-    visibility = ["//sharing:__subpackages__"],
-    deps = [
-        "//internal/platform:types",
-        "//sharing/internal/public:logging",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-    ],
-)
-
-cc_library(
     name = "share_session",
     srcs = [
         "incoming_share_session.cc",
@@ -249,12 +234,12 @@ cc_library(
         ":nearby_sharing_util",
         ":paired_key_verification_runner",
         ":share_session_usage",
-        ":thread_timer",
         ":transfer_metadata",
         ":types",
         ":worker_queue",
         "//internal/base:file_path",
         "//internal/base:files",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform/implementation:types",
         "//location/nearby/cpp/sharing/clients/cpp/common",
@@ -297,9 +282,9 @@ cc_library(
     ],
     deps = [
         ":share_session",
-        ":thread_timer",
         ":transfer_metadata",
         ":types",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//proto:sharing_enums_cc_proto",
         "//sharing/analytics",
@@ -392,7 +377,6 @@ cc_library(
         ":paired_key_verification_runner",
         ":share_session",
         ":share_session_usage",
-        ":thread_timer",
         ":transfer_metadata",
         ":types",
         "//connections:core",
@@ -409,6 +393,7 @@ cc_library(
         "//internal/platform:comm",
         "//internal/platform:logging",
         "//internal/platform:mac_address",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform/implementation:types",
         "//location/nearby/analytics/cpp/logging:event_logger",
@@ -993,21 +978,6 @@ cc_test(
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@com_google_protobuf//:protobuf",
-    ],
-)
-
-cc_test(
-    name = "thread_timer_test",
-    srcs = ["thread_timer_test.cc"],
-    deps = [
-        ":thread_timer",
-        "//internal/platform:types",
-        "//internal/platform/implementation:platform_impl",
-        "//internal/test",
-        "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_NEARBY_SHARING_THREAD_TIMER_H_
-#define THIRD_PARTY_NEARBY_SHARING_THREAD_TIMER_H_
+#ifndef THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_THREAD_TIMER_H_
+#define THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_THREAD_TIMER_H_
 
 #include <cstdint>
 #include <memory>
@@ -25,7 +25,7 @@
 #include "absl/time/time.h"
 #include "internal/platform/single_thread_executor.h"
 
-namespace nearby::sharing {
+namespace nearby {
 
 // A one-shot timer that runs a task on the `task_runner` thread on expiration.
 //
@@ -71,6 +71,6 @@ class ThreadTimer {
   const std::shared_ptr<State> state_;
 };
 
-}  // namespace nearby::sharing
+}  // namespace nearby
 
-#endif  // THIRD_PARTY_NEARBY_SHARING_THREAD_TIMER_H_
+#endif  // THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_THREAD_TIMER_H_

@@ -28,9 +28,9 @@
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 #include "sharing/nearby_connection.h"
 #include "sharing/proto/wire_format.pb.h"
-#include "sharing/thread_timer.h"
 
 namespace nearby::sharing {
 

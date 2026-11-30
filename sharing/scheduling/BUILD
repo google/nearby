@@ -51,8 +51,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":format",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
-        "//sharing:thread_timer",
         "//sharing/internal/api:platform",
         "//sharing/internal/public:logging",
         "//sharing/internal/public:types",

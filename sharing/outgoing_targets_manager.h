@@ -31,6 +31,7 @@
 #include "absl/time/time.h"
 #include "internal/platform/clock.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 #include "proto/sharing_enums.pb.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/certificates/nearby_share_decrypted_public_certificate.h"
@@ -39,7 +40,6 @@
 #include "sharing/proto/enums.pb.h"
 #include "sharing/proto/wire_format.pb.h"
 #include "sharing/share_target.h"
-#include "sharing/thread_timer.h"
 #include "sharing/transfer_metadata.h"
 
 namespace nearby::sharing {

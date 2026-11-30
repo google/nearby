@@ -29,6 +29,7 @@
 #include "absl/types/span.h"
 #include "internal/platform/clock.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/attachment_container.h"
 #include "sharing/certificates/nearby_share_decrypted_public_certificate.h"
@@ -38,7 +39,6 @@
 #include "sharing/proto/enums.pb.h"
 #include "sharing/share_session.h"
 #include "sharing/share_target.h"
-#include "sharing/thread_timer.h"
 #include "sharing/transfer_metadata.h"
 
 namespace nearby::sharing {

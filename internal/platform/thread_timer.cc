@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "sharing/thread_timer.h"
+#include "internal/platform/thread_timer.h"
 
 #include <memory>
 #include <string>
@@ -21,10 +21,10 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "internal/platform/logging.h"
 #include "internal/platform/single_thread_executor.h"
-#include "sharing/internal/public/logging.h"
 
-namespace nearby::sharing {
+namespace nearby {
 
 ThreadTimer::ThreadTimer(SingleThreadExecutor& task_runner, std::string name,
                          absl::Duration delay, absl::AnyInvocable<void()> task)
@@ -90,4 +90,4 @@ bool ThreadTimer::IsRunning() const {
   return state_->status == Status::kPending;
 }
 
-}  // namespace nearby::sharing
+}  // namespace nearby

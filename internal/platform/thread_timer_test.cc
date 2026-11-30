@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "sharing/thread_timer.h"
+#include "internal/platform/thread_timer.h"
 
 #include <atomic>
 #include <memory>
@@ -27,7 +27,7 @@
 #include "internal/test/fake_clock.h"
 #include "internal/test/test_single_thread_executor.h"
 
-namespace nearby::sharing {
+namespace nearby {
 namespace {
 
 static_assert(!std::is_copy_constructible_v<ThreadTimer>);
@@ -237,4 +237,4 @@ TEST_F(ThreadTimerTest, ConcurrentCancelAndIsRunningIsThreadSafe) {
 }
 
 }  // namespace
-}  // namespace nearby::sharing
+}  // namespace nearby

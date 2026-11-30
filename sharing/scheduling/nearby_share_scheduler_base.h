@@ -26,11 +26,11 @@
 #include "absl/time/time.h"
 #include "internal/platform/clock.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 #include "sharing/internal/api/preference_manager.h"
 #include "sharing/internal/public/connectivity_manager.h"
 #include "sharing/internal/public/context.h"
 #include "sharing/scheduling/nearby_share_scheduler.h"
-#include "sharing/thread_timer.h"
 
 namespace nearby {
 namespace sharing {

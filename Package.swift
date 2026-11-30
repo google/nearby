@@ -468,6 +468,7 @@ let package = Package(
         "internal/platform/stream_reader_test.cc",
         "internal/platform/stream_writer_test.cc",
         "internal/platform/pipe_test.cc",
+        "internal/platform/thread_timer_test.cc",
         "internal/platform/timer_impl_test.cc",
         "internal/platform/uuid_test.cc",
         "internal/platform/wifi_lan_connection_info_test.cc",
