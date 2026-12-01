@@ -47,27 +47,35 @@ WifiAwareInputStream::WifiAwareInputStream(GNCWiFiAwareConnectionWrapper* socket
     : socket_(socket) {}
 
 ExceptionOr<ByteArray> WifiAwareInputStream::Read(std::int64_t size) {
-  NSCAssert(![NSThread isMainThread], @"This method must not be called on the main thread");
-  GNCWiFiAwareConnectionWrapper* socket = socket_;
-  if (socket == nil) {
-    return ExceptionOr<ByteArray>{ByteArray()};
+  // Nearby's endpoint reader calls Read() in a loop inside a single executor task (one
+  // NSOperation) for the lifetime of the connection, so that task's autorelease pool is only
+  // drained when the connection ends. Drain any Objective-C objects autoreleased on this thread by
+  // this read on every call so they cannot accumulate in proportion to the bytes received
+  // (b/572710164). (The returned NSData itself is bridged on the Swift callback thread and is
+  // retained by `blockData`, not autoreleased here.)
+  @autoreleasepool {
+    NSCAssert(![NSThread isMainThread], @"This method must not be called on the main thread");
+    GNCWiFiAwareConnectionWrapper* socket = socket_;
+    if (socket == nil) {
+      return ExceptionOr<ByteArray>{ByteArray()};
+    }
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    __block NSData* blockData = nil;
+
+    [socket readMaxLength:size
+        completionHandler:^(NSData* _Nullable data) {
+          blockData = data;
+          dispatch_semaphore_signal(semaphore);
+        }];
+
+    dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+
+    if (blockData == nil) {
+      return ExceptionOr<ByteArray>{ByteArray()};
+    }
+
+    return ExceptionOr<ByteArray>{ByteArray((const char*)blockData.bytes, blockData.length)};
   }
-  dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-  __block NSData* blockData = nil;
-
-  [socket readMaxLength:size
-      completionHandler:^(NSData* _Nullable data) {
-        blockData = data;
-        dispatch_semaphore_signal(semaphore);
-      }];
-
-  dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
-
-  if (blockData == nil) {
-    return ExceptionOr<ByteArray>{ByteArray()};
-  }
-
-  return ExceptionOr<ByteArray>{ByteArray((const char*)blockData.bytes, blockData.length)};
 }
 
 Exception WifiAwareInputStream::Close() {
@@ -83,28 +91,33 @@ WifiAwareOutputStream::WifiAwareOutputStream(GNCWiFiAwareConnectionWrapper* sock
     : socket_(socket) {}
 
 Exception WifiAwareOutputStream::Write(absl::string_view data) {
-  NSCAssert(![NSThread isMainThread], @"This method must not be called on the main thread");
-  GNCWiFiAwareConnectionWrapper* socket = socket_;
-  if (socket == nil) {
-    return {Exception::kIo};
+  // Like Read(), Write() is called repeatedly from long-lived executor tasks whose autorelease
+  // pools are not drained per call. `+[NSData dataWithBytes:length:]` returns an autoreleased,
+  // payload-sized copy, so drain per call to release it immediately (b/572710164).
+  @autoreleasepool {
+    NSCAssert(![NSThread isMainThread], @"This method must not be called on the main thread");
+    GNCWiFiAwareConnectionWrapper* socket = socket_;
+    if (socket == nil) {
+      return {Exception::kIo};
+    }
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    __block NSError* blockError = nil;
+
+    NSData* nsData = [NSData dataWithBytes:data.data() length:data.size()];
+    [socket write:nsData
+        completionHandler:^(NSError* _Nullable error) {
+          blockError = error;
+          dispatch_semaphore_signal(semaphore);
+        }];
+
+    dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+
+    if (blockError != nil) {
+      GNCLoggerError(@"[NEARBY] WifiAwareOutputStream Write error: %@", blockError);
+      return {Exception::kIo};
+    }
+    return {Exception::kSuccess};
   }
-  dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-  __block NSError* blockError = nil;
-
-  NSData* nsData = [NSData dataWithBytes:data.data() length:data.size()];
-  [socket write:nsData
-      completionHandler:^(NSError* _Nullable error) {
-        blockError = error;
-        dispatch_semaphore_signal(semaphore);
-      }];
-
-  dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
-
-  if (blockError != nil) {
-    GNCLoggerError(@"[NEARBY] WifiAwareOutputStream Write error: %@", blockError);
-    return {Exception::kIo};
-  }
-  return {Exception::kSuccess};
 }
 
 Exception WifiAwareOutputStream::Flush() { return {Exception::kSuccess}; }

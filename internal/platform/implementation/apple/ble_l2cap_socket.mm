@@ -163,7 +163,9 @@ Exception BleL2capOutputStream::Write(absl::string_view data) {
     // dispatch_data_t is toll-free bridged to NSData
     packet = (NSData *)dispatchData;
   } else {
-    packet = [NSMutableData dataWithBytes:data.data() length:data.size()];
+    // Use an owned (non-autoreleased) allocation: Write() runs repeatedly inside long-lived
+    // executor tasks whose autorelease pools are not drained per call (b/572710164).
+    packet = [[NSMutableData alloc] initWithBytes:data.data() length:data.size()];
   }
 
   // Send the data, blocking until the completion handler is called.

@@ -35,22 +35,28 @@ namespace apple {
 AwdlInputStream::AwdlInputStream(GNCNWFrameworkSocket* socket) : socket_(socket) {}
 
 ExceptionOr<ByteArray> AwdlInputStream::Read(std::int64_t size) {
-  NSError* error = nil;
-  if (GNCFeatureFlags.singleCopyEnabled) {
-    auto result = [socket_ readStringWithMaxLength:size error:&error];
-    if (!result.has_value()) {
-      GNCLoggerError(@"Error reading socket: %@", error);
-      return {Exception::kIo};
+  // Read() is called repeatedly from long-lived executor tasks whose autorelease pools are not
+  // drained per call, and `GNCNWFrameworkSocket` returns autoreleased objects (`NSData*` /
+  // `dispatch_data_t`). Drain per call so they are released immediately (b/572710164). `error`
+  // must be declared and consumed inside the pool because it is an autoreleasing out-parameter.
+  @autoreleasepool {
+    NSError* error = nil;
+    if (GNCFeatureFlags.singleCopyEnabled) {
+      auto result = [socket_ readStringWithMaxLength:size error:&error];
+      if (!result.has_value()) {
+        GNCLoggerError(@"Error reading socket: %@", error);
+        return {Exception::kIo};
+      }
+      // OPTIMIZATION: Zero-copy transfer from std::string to ByteArray
+      return ExceptionOr<ByteArray>{ByteArray(std::move(result.value()))};
+    } else {
+      NSData* data = [socket_ readMaxLength:size error:&error];
+      if (data == nil) {
+        GNCLoggerError(@"Error reading socket: %@", error);
+        return {Exception::kIo};
+      }
+      return ExceptionOr<ByteArray>{ByteArray((const char*)data.bytes, data.length)};
     }
-    // OPTIMIZATION: Zero-copy transfer from std::string to ByteArray
-    return ExceptionOr<ByteArray>{ByteArray(std::move(result.value()))};
-  } else {
-    NSData* data = [socket_ readMaxLength:size error:&error];
-    if (data == nil) {
-      GNCLoggerError(@"Error reading socket: %@", error);
-      return {Exception::kIo};
-    }
-    return ExceptionOr<ByteArray>{ByteArray((const char*)data.bytes, data.length)};
   }
 }
 
@@ -65,13 +71,20 @@ Exception AwdlInputStream::Close() {
 AwdlOutputStream::AwdlOutputStream(GNCNWFrameworkSocket* socket) : socket_(socket) {}
 
 Exception AwdlOutputStream::Write(absl::string_view data) {
-  NSError* error = nil;
-  BOOL result = [socket_ write:[NSData dataWithBytes:data.data() length:data.size()] error:&error];
-  if (!result) {
-    GNCLoggerError(@"Error writing socket: %@", error);
-    return {Exception::kIo};
+  // Write() is called repeatedly from long-lived executor tasks whose autorelease pools are not
+  // drained per call, and `+[NSData dataWithBytes:length:]` returns an autoreleased payload-sized
+  // copy. Drain per call so it is released immediately (b/572710164). `error` must be declared and
+  // consumed inside the pool because it is an autoreleasing out-parameter.
+  @autoreleasepool {
+    NSError* error = nil;
+    BOOL result = [socket_ write:[NSData dataWithBytes:data.data() length:data.size()]
+                           error:&error];
+    if (!result) {
+      GNCLoggerError(@"Error writing socket: %@", error);
+      return {Exception::kIo};
+    }
+    return {Exception::kSuccess};
   }
-  return {Exception::kSuccess};
 }
 
 Exception AwdlOutputStream::Flush() {
