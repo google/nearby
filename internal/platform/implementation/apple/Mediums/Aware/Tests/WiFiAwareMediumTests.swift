@@ -268,6 +268,75 @@ final class WiFiAwareMediumTests: XCTestCase {
     XCTAssertNil(manager.getLatestConnectionWrapper())
   }
 
+  func testBrowse_discoveryTimeoutForgetsPairingRecordOfPeer() async {
+    let peerId = "8c983c575d361dbb"
+    let otherPeerId = "1122334455667788"
+    let otherEntry = PairedPeerRegistry.Entry(deviceId: 3, fingerprint: "Pixel 10 Pro")
+    PairedPeerRegistry.save([
+      peerId: PairedPeerRegistry.Entry(deviceId: 2, fingerprint: "Pixel 11 Pro XL"),
+      otherPeerId: otherEntry,
+    ])
+
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      attemptCounter.withLock { $0 += 1 }
+      throw makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: peerId)
+
+    XCTAssertEqual(browseError?.domain, kWiFiAwareDiscoveryErrorDomain)
+    XCTAssertEqual(browseError?.code, kWiFiAwareDiscoveryTimeoutErrorCode)
+    // A peer that was never discovered is not retried with a fresh browser.
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 1)
+    // The record is dropped so the next upgrade presents the pairing UI; other peers keep theirs.
+    XCTAssertNil(PairedPeerRegistry.load()[peerId])
+    XCTAssertEqual(PairedPeerRegistry.load()[otherPeerId], otherEntry)
+  }
+
+  func testBrowse_discoveryTimeoutAfterPeerWasDiscoveredPreservesPeer() async {
+    let peerId = "8c983c575d361dbb"
+    let seededEntry = PairedPeerRegistry.Entry(deviceId: 2, fingerprint: "Pixel 11 Pro XL")
+    PairedPeerRegistry.save([peerId: seededEntry])
+
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      let attempt = attemptCounter.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if attempt == 1 {
+        // The peer was discovered, but the handshake timed out.
+        throw NSError(domain: "InternalConnectionWrapper", code: -2)
+      }
+      throw makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: peerId)
+
+    XCTAssertEqual(browseError?.code, kWiFiAwareDiscoveryTimeoutErrorCode)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 2)
+    // The first attempt discovered the peer, so its pairing is still valid.
+    XCTAssertEqual(PairedPeerRegistry.load()[peerId], seededEntry)
+  }
+
+  func testIsWiFiAwareDiscoveryTimeoutError() {
+    XCTAssertTrue(
+      isWiFiAwareDiscoveryTimeoutError(
+        makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)))
+
+    XCTAssertFalse(
+      isWiFiAwareDiscoveryTimeoutError(NSError(domain: "InternalConnectionWrapper", code: -1)))
+    XCTAssertFalse(
+      isWiFiAwareDiscoveryTimeoutError(NSError(domain: kWiFiAwareDiscoveryErrorDomain, code: -2)))
+  }
+
   func testIsRetriableWiFiAwareBrowseError() {
     XCTAssertTrue(
       isRetriableWiFiAwareBrowseError(NSError(domain: "InternalConnectionWrapper", code: -2)))
@@ -294,6 +363,9 @@ final class WiFiAwareMediumTests: XCTestCase {
           domain: "InternalConnectionWrapper", code: -1,
           userInfo: [NSLocalizedDescriptionKey: "Connection closed during handshake"])))
     XCTAssertFalse(isRetriableWiFiAwareBrowseError(NSError(domain: "AwareManager", code: -2)))
+    XCTAssertFalse(
+      isRetriableWiFiAwareBrowseError(
+        makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)))
   }
 
   // MARK: - WiFiAwareConnectionWrapper Listener Tests

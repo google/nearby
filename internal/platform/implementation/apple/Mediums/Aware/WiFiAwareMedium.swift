@@ -904,6 +904,39 @@ let kMaxDataPathBrowseAttempts = 3
 /// timeout.
 let kConnectionReadyTimeoutSeconds: Double = 8.0
 
+/// How long a browse waits for `NWBrowser` to report the peer before giving up.
+///
+/// `NWBrowser` reports nothing, and no error, while the peer stays undiscovered. A browse restricted
+/// to paired devices is expected to end up there when the peer no longer holds the pairing, for
+/// example after the peer's Wi-Fi Aware pairings were reset. Without a bound the browse then lasts
+/// until the 40 s `ConnectToService` timeout, and the transfer stays on the slower medium for all
+/// of it.
+///
+/// A narrowed browse and its unrestricted fallback can each wait this long, so a peer that is
+/// never discovered fails the upgrade after about 16 s. The 40 s `ConnectToService` timeout stays
+/// in place as the backstop for browses that also spend time on handshake attempts.
+let kDiscoveryTimeoutSeconds: Double = 8.0
+
+let kWiFiAwareDiscoveryErrorDomain = "WiFiAwareDiscovery"
+let kWiFiAwareDiscoveryTimeoutErrorCode = -1
+
+/// Builds the error a browse fails with when the peer was not discovered in time.
+func makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: Double) -> NSError {
+  return NSError(
+    domain: kWiFiAwareDiscoveryErrorDomain, code: kWiFiAwareDiscoveryTimeoutErrorCode,
+    userInfo: [
+      NSLocalizedDescriptionKey:
+        "NWBrowser did not discover the peer within \(timeoutSeconds)s"
+    ])
+}
+
+/// Returns true when `error` reports that a browse ended without discovering the peer.
+func isWiFiAwareDiscoveryTimeoutError(_ error: Error) -> Bool {
+  let nsError = error as NSError
+  return nsError.domain == kWiFiAwareDiscoveryErrorDomain
+    && nsError.code == kWiFiAwareDiscoveryTimeoutErrorCode
+}
+
 /// Delay between consecutive browse attempts after a failed or timed-out handshake so `wifip2pd`
 /// and the peer can finish tearing down the aborted session and update NAN availability schedules
 /// before the next Discovery Window.
@@ -949,8 +982,8 @@ func isTerminalWiFiAwareDataPathError(_ error: Error) -> Bool {
 ///
 /// These are failures after the peer was discovered: the terminal NAN Data Path error, an outbound
 /// connection that entered `.waiting`, or a handshake that did not reach `.ready` within
-/// `kConnectionReadyTimeoutSeconds`. Discovery failures (for example `-11992`) are not retried
-/// here.
+/// `kConnectionReadyTimeoutSeconds`. Discovery failures (for example `-11992`, or the peer not
+/// being discovered within `kDiscoveryTimeoutSeconds`) are not retried here.
 func isRetriableWiFiAwareBrowseError(_ error: Error) -> Bool {
   if isTerminalWiFiAwareDataPathError(error) {
     return true
@@ -1402,34 +1435,54 @@ actor NetworkManager: Sendable {
         try await withTaskCancellationHandler {
           try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<(WAEndpoint, NWEndpoint), Error>) in
-            let resumedLock = OSAllocatedUnfairLock(initialState: false)
+            struct DiscoveryState {
+              var resumed = false
+              var timeoutWorkItem: DispatchWorkItem?
+            }
+            let stateLock = OSAllocatedUnfairLock(uncheckedState: DiscoveryState())
+            let timeoutWorkItem = DispatchWorkItem {
+              let shouldResume = stateLock.withLockUnchecked { state -> Bool in
+                guard !state.resumed else { return false }
+                state.resumed = true
+                state.timeoutWorkItem = nil
+                return true
+              }
+              if shouldResume {
+                continuation.resume(
+                  throwing: makeWiFiAwareDiscoveryTimeoutError(
+                    timeoutSeconds: kDiscoveryTimeoutSeconds))
+              }
+            }
+            stateLock.withLockUnchecked { $0.timeoutWorkItem = timeoutWorkItem }
+            let resumeOnce: @Sendable (Result<(WAEndpoint, NWEndpoint), Error>) -> Void = {
+              result in
+              let (shouldResume, workItemToCancel) = stateLock.withLockUnchecked {
+                state -> (Bool, DispatchWorkItem?) in
+                guard !state.resumed else { return (false, nil) }
+                state.resumed = true
+                let workItem = state.timeoutWorkItem
+                state.timeoutWorkItem = nil
+                return (true, workItem)
+              }
+              if shouldResume {
+                workItemToCancel?.cancel()
+                continuation.resume(with: result)
+              }
+            }
 
             browser.stateUpdateHandler = { [weak self] state in
               self?.logger.info("Browser onStateUpdate: \(state)")
               switch state {
               case .failed(let error):
-                let alreadyResumed = resumedLock.withLock {
-                  let old = $0
-                  $0 = true
-                  return old
-                }
-                if !alreadyResumed {
-                  continuation.resume(throwing: error)
-                }
+                resumeOnce(.failure(error))
               case .cancelled:
-                let alreadyResumed = resumedLock.withLock {
-                  let old = $0
-                  $0 = true
-                  return old
-                }
-                if !alreadyResumed {
-                  continuation.resume(
-                    throwing: NSError(
+                resumeOnce(
+                  .failure(
+                    NSError(
                       domain: "NetworkManager", code: -1,
                       userInfo: [
                         NSLocalizedDescriptionKey: "NWBrowser cancelled before discovery"
-                      ]))
-                }
+                      ])))
               default:
                 break
               }
@@ -1450,20 +1503,18 @@ actor NetworkManager: Sendable {
                   self?.logger.info(
                     " - Discovered WAEndpoint: \(waEndpoint), device: \(waEndpoint.device), nwEndpoint: \(result.endpoint)"
                   )
-                  let alreadyResumed = resumedLock.withLock {
-                    let old = $0
-                    $0 = true
-                    return old
-                  }
-                  if !alreadyResumed {
-                    continuation.resume(returning: (waEndpoint, result.endpoint))
-                  }
+                  resumeOnce(.success((waEndpoint, result.endpoint)))
                   return
                 }
               }
             }
 
             browser.start(queue: self.browserQueue)
+
+            // NWBrowser never fails on its own when the peer stays undiscovered, so bound the
+            // wait. The catch below cancels the browser.
+            self.browserQueue.asyncAfter(
+              deadline: .now() + kDiscoveryTimeoutSeconds, execute: timeoutWorkItem)
           }
         } onCancel: {
           browser.cancel()
@@ -1673,6 +1724,9 @@ public class AwareManager: NSObject, @unchecked Sendable {
           await PairedPeerRegistry.pairedDevice(forPeerId: peerId)
         }
       var lastError: Error?
+      // Every browse failure of this call, used to tell a peer that was never discovered from one
+      // that was discovered and then failed later.
+      var browseErrors: [Error] = []
 
       for attempt in 1...kMaxDataPathBrowseAttempts {
         if Task.isCancelled { break }
@@ -1688,6 +1742,7 @@ public class AwareManager: NSObject, @unchecked Sendable {
           return
         } catch {
           lastError = error
+          browseErrors.append(error)
           // Failures after discovery (data path refused, connection stuck in `.waiting`, or no
           // `.ready` within kConnectionReadyTimeoutSeconds) are retried with a fresh browser and
           // connection. Any other error ends the loop. Either way, a narrowed browse falls back to
@@ -1731,10 +1786,13 @@ public class AwareManager: NSObject, @unchecked Sendable {
           return
         } catch {
           self.logger.error("fallback browse also failed: \(error)")
+          browseErrors.append(error)
+          self.forgetPeerIfNeverDiscovered(peerId, browseErrors: browseErrors)
           completion(error as NSError)
           return
         }
       }
+      self.forgetPeerIfNeverDiscovered(peerId, browseErrors: browseErrors)
       let finalError =
         lastError
         ?? NSError(
@@ -1744,6 +1802,28 @@ public class AwareManager: NSObject, @unchecked Sendable {
       completion(finalError as NSError)
     }
     browseTaskLock.withLock { $0 = task }
+  }
+
+  /// Drops the pairing record for `peerId` when none of the browses in `browseErrors` discovered
+  /// the peer.
+  ///
+  /// A record says the pairing UI can be skipped for this peer. If the peer cannot be discovered
+  /// through its recorded pairing or through any other paired device, the peer most likely no
+  /// longer holds that pairing, and keeping the record would send every later upgrade down the
+  /// same path. Without it, the next upgrade presents the pairing UI.
+  ///
+  /// The record is kept when any browse got past discovery, because that proves the pairing is
+  /// still discoverable, and when the browse was cancelled.
+  private func forgetPeerIfNeverDiscovered(_ peerId: String, browseErrors: [Error]) {
+    guard !peerId.isEmpty, !Task.isCancelled, !browseErrors.isEmpty,
+      browseErrors.allSatisfy(isWiFiAwareDiscoveryTimeoutError)
+    else {
+      return
+    }
+    logger.warning(
+      "peer \(peerId) was not discovered by any browse, forgetting its pairing record so the "
+        + "next attempt pairs again")
+    PairedPeerRegistry.forget(peerId: peerId)
   }
 
   /// Reports whether we already hold a Wi-Fi Aware pairing with the peer identified by `peerId`.
