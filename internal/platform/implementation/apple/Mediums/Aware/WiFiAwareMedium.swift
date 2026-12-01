@@ -133,11 +133,11 @@ func logPairedDevices() async -> Int {
 /// IDs are regenerated from `SecureRandom` and rotate, service IDs are per transfer — so this
 /// string is the only durable handle we have on "which device is this".
 ///
-/// Without it the only question we can answer is *"is anything at all paired?"*, which is the
-/// wrong question and the direct cause of the second-device failure: with one Android already
-/// paired, a request from a second, unpaired Android answered "yes", the pairing UI was skipped,
-/// and the browse that followed was filtered by `wifip2pd` to the first device's allow-list. The
-/// second device was then dropped during discovery with no error surfaced anywhere.
+/// Without it the only question we can answer is *"is anything at all paired?"*, which is the wrong
+/// question and the direct cause of the second-device failure: with one Android already paired, a
+/// request from a second, unpaired Android answered "yes", the pairing UI was skipped, and the
+/// browse that followed was filtered by `wifip2pd` to the first device's allow-list. The second
+/// device was then dropped during discovery with no error surfaced anywhere.
 ///
 /// ## Why an entry is more than a `WAPairedDevice.ID`
 ///
@@ -152,12 +152,12 @@ func logPairedDevices() async -> Int {
 /// stable `PairingKeyStoreID` that `wifip2pd` keeps internally is not exposed), so entries are
 /// defended three ways instead:
 ///
-///  1. every read prunes the *whole* registry against the live store, not just the entry being
-///     looked up — an entry that is never queried can no longer rot unnoticed;
-///  2. an ID maps to exactly one peer, so recording a new pairing evicts any other peer claiming
-///     that ID;
-///  3. entries carry a fingerprint of the device they were bound to and stop resolving when the
-///     device behind the ID no longer matches it.
+/// 1. every read prunes the *whole* registry against the live store, not just the entry being
+///    looked up — an entry that is never queried can no longer rot unnoticed;
+/// 2. an ID maps to exactly one peer, so recording a new pairing evicts any other peer claiming
+///    that ID;
+/// 3. entries carry a fingerprint of the device they were bound to and stop resolving when the
+///    device behind the ID no longer matches it.
 ///
 /// Any one of the three is enough to catch plain ID reuse. Together they also cover reuse between
 /// two devices that report identical names, which the fingerprint alone cannot see. Failure is
@@ -176,8 +176,8 @@ enum PairedPeerRegistry {
 
   /// Everything `WAPairedDevice` exposes that describes the device rather than the session.
   ///
-  /// This does not uniquely identify a device — two of the same model are indistinguishable — so
-  /// it is a corroborating check, never the only one.
+  /// This does not uniquely identify a device — two of the same model are indistinguishable — so it
+  /// is a corroborating check, never the only one.
   private static func fingerprint(of device: WAPairedDevice) -> String {
     let info = device.pairingInfo
     return [
@@ -212,9 +212,9 @@ enum PairedPeerRegistry {
 
   /// Drops every entry that no longer describes a device in `devices`, and persists the result.
   ///
-  /// Pruning the whole registry rather than just the entry we came for is the point: the entry
-  /// that goes stale is usually not the one being looked up, and it stays wrong until something
-  /// forces a re-check.
+  /// Pruning the whole registry rather than just the entry we came for is the point: the entry that
+  /// goes stale is usually not the one being looked up, and it stays wrong until something forces a
+  /// re-check.
   private static func pruned(against devices: WAPairedDevice.Devices) -> [String: Entry] {
     let map = load()
     var kept: [String: Entry] = [:]
@@ -895,13 +895,12 @@ let kMaxDataPathBrowseAttempts = 3
 /// Per-attempt timeout for an outbound `NWConnection` to reach `.ready` once `NWBrowser` has
 /// discovered the peer.
 ///
-/// A healthy NAN Pair Verify + NAN Data Path + TCP handshake completes in under 2 s, and
-/// `wifip2pd` terminates a NAN pairing initiator that has not paired within 6 s without retrying
-/// it or failing the `NWConnection`, which stays in its connecting state. Waiting longer than that
-/// only delays the retry: with a 30 s timeout, a lost first Pair Verify kept the transfer on BLE
-/// for ~30 s before a fresh attempt connected in 1.8 s (b/572731904). This value also keeps all
-/// attempts, including the unrestricted fallback browse, within the 40 s `ConnectToService`
-/// timeout.
+/// A healthy NAN Pair Verify + NAN Data Path + TCP handshake completes in under 2 s, and `wifip2pd`
+/// terminates a NAN pairing initiator that has not paired within 6 s without retrying it or failing
+/// the `NWConnection`, which stays in its connecting state. Waiting longer than that only delays
+/// the retry: with a 30 s timeout, a lost first Pair Verify kept the transfer on BLE for ~30 s
+/// before a fresh attempt connected in 1.8 s (b/572731904). This value also keeps all attempts,
+/// including the unrestricted fallback browse, within the 40 s `ConnectToService` timeout.
 let kConnectionReadyTimeoutSeconds: Double = 8.0
 
 /// How long a browse waits for `NWBrowser` to report the peer before giving up.
@@ -1391,9 +1390,9 @@ actor NetworkManager: Sendable {
   /// - Parameter peerDevice: the device we expect to find, when the peer identified itself and we
   ///   have a pairing on record for it. Restricting the browse to that one device is both more
   ///   precise and, with several devices paired, the only way to be sure we connect to the right
-  ///   one — `wifip2pd` reports every allowed device and we would otherwise take whichever
-  ///   answered first. Nil falls back to the whole paired store, which is what we have to do for
-  ///   peers that send no identifier.
+  ///   one — `wifip2pd` reports every allowed device and we would otherwise take whichever answered
+  ///   first. Nil falls back to the whole paired store, which is what we have to do for peers that
+  ///   send no identifier.
   func browse(
     serviceName: String,
     connectionManager: ConnectionManager,
@@ -1939,6 +1938,90 @@ public class GNCWiFiAwareMedium: NSObject {
   }
 
   #if canImport(UIKit)
+    /// The publishing pairing UI presented by this instance, while it is still alive.
+    ///
+    /// Kept so the UI can be taken down when the pairing attempt it belongs to is abandoned (for
+    /// example the transfer finished over BLE before the user entered the PIN). Otherwise the sheet
+    /// stays on screen until Apple's own pairing session times out.
+    @MainActor weak var presentedPublishingViewController: UIViewController?
+
+    /// The subscribing pairing UI (PIN entry) presented by this instance, while it is still alive.
+    /// See `presentedPublishingViewController`.
+    @MainActor weak var presentedSubscribingViewController: UIViewController?
+
+    /// Dismisses `viewController` if it is still presented, then calls `completion`.
+    ///
+    /// Dismissal goes through the view controller's own presenter rather than the current top view
+    /// controller, so that nothing the host app presented below it is affected. Anything presented
+    /// on top of the pairing UI is dismissed along with it.
+    ///
+    /// If the view controller is in the middle of a transition, the dismissal is deferred until
+    /// that transition ends, and the state is then re-evaluated:
+    /// - Being presented (e.g. the pairing attempt is abandoned right after the UI was shown):
+    ///   UIKit ignores a dismissal requested while a transition is in progress.
+    /// - Being dismissed (e.g. the user is interactively pulling the sheet down): `completion` must
+    ///   not run before the UI is really gone, and the user may still cancel the gesture, in which
+    ///   case the sheet snaps back and has to be dismissed here.
+    @MainActor
+    private func dismissPairingViewController(
+      _ viewController: UIViewController?, role: String, completion: @escaping () -> Void
+    ) {
+      guard let viewController, viewController.presentingViewController != nil else {
+        completion()
+        return
+      }
+      if viewController.isBeingPresented || viewController.isBeingDismissed,
+        let coordinator = viewController.transitionCoordinator
+      {
+        // `self` is captured strongly on purpose: this instance may be released (e.g. when the
+        // owning medium is destroyed) while the transition is still in flight, and the deferred
+        // dismissal must still run. UIKit releases the completion once the transition ends, so
+        // this does not create a retain cycle.
+        let scheduled = coordinator.animate(alongsideTransition: nil) { _ in
+          // The transition may have completed or been cancelled; re-check. A completed dismissal
+          // leaves no presenter, so the re-entry just calls `completion`.
+          self.dismissPairingViewController(viewController, role: role, completion: completion)
+        }
+        if scheduled {
+          logger.info("deferring \(role) pairing UI dismissal until its transition finishes")
+          return
+        }
+        // UIKit will never call the completion if it could not be queued (e.g. the transition
+        // already ended), so fall through instead of dropping it.
+        logger.info("could not defer \(role) pairing UI dismissal; handling it immediately")
+      }
+      // A dismissal that is still in flight and could not be observed above is left to finish on
+      // its own; requesting another one would be ignored by UIKit.
+      guard let presenter = viewController.presentingViewController,
+        !viewController.isBeingDismissed
+      else {
+        completion()
+        return
+      }
+      logger.info("dismissing \(role) pairing UI")
+      presenter.dismiss(animated: true, completion: completion)
+    }
+
+    /// Dismisses the publishing pairing UI, if it is still showing, then calls `completion`.
+    ///
+    /// The dismissal tracker attached to the UI still fires, so the regular dismissal path runs as
+    /// if the user had closed it.
+    @MainActor
+    @objc public func dismissAwarePublishingView(completion: @escaping () -> Void) {
+      let viewController = presentedPublishingViewController
+      presentedPublishingViewController = nil
+      dismissPairingViewController(viewController, role: "publishing", completion: completion)
+    }
+
+    /// Dismisses the subscribing pairing UI (PIN entry), if it is still showing, then calls
+    /// `completion`. See `dismissAwarePublishingView(completion:)`.
+    @MainActor
+    @objc public func dismissAwareSubscribingView(completion: @escaping () -> Void) {
+      let viewController = presentedSubscribingViewController
+      presentedSubscribingViewController = nil
+      dismissPairingViewController(viewController, role: "subscribing", completion: completion)
+    }
+
     @MainActor
     private func findTopViewController(controller: UIViewController? = nil) -> UIViewController? {
       let controller =
@@ -1993,6 +2076,7 @@ public class GNCWiFiAwareMedium: NSObject {
         return
       }
       topVC.present(paringVC, animated: true, completion: nil)
+      presentedPublishingViewController = paringVC
     }
 
     @available(iOS 26.0, *)
@@ -2040,6 +2124,7 @@ public class GNCWiFiAwareMedium: NSObject {
         return
       }
       topVC.present(pickerVC, animated: true, completion: nil)
+      presentedSubscribingViewController = pickerVC
     }
   #else
     @objc public func showAwarePublishingViewAtTop(
@@ -2053,6 +2138,14 @@ public class GNCWiFiAwareMedium: NSObject {
       serviceName: String, completion: @escaping () -> Void
     ) {
       self.logger.info("showAwareSubscribingViewAtTop not supported on this platform")
+      completion()
+    }
+
+    @objc public func dismissAwarePublishingView(completion: @escaping () -> Void) {
+      completion()
+    }
+
+    @objc public func dismissAwareSubscribingView(completion: @escaping () -> Void) {
       completion()
     }
   #endif
@@ -2085,7 +2178,8 @@ public class GNCWiFiAwareSwiftWrapper: GNCWiFiAwareMedium {}
       super.viewDidDisappear(animated)
       guard !hasDismissed else { return }
       hasDismissed = true
-      // Wait 1.5s settling delay (matches Apple Sample / SimulationEngine restart delay) to allow daemon & kernel to persist keys
+      // Wait 1.5s settling delay (matches Apple Sample / SimulationEngine restart delay) to allow
+      // daemon & kernel to persist keys
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
         self.onDismiss()
       }

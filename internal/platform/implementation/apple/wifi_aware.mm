@@ -28,13 +28,61 @@
 #import "internal/platform/implementation/apple/Mediums/WiFiCommon/GNCNWFramework.h"
 
 #import "internal/platform/implementation/apple/network_utils.h"
+#import "internal/platform/implementation/apple/utils.h"
 
 #if TARGET_OS_IOS && !defined(GITHUB_BUILD)
+#import "internal/platform/implementation/apple/Mediums/Aware/GNCWiFiAwarePairingUIState.h"
 #import "internal/platform/implementation/apple/Mediums/Aware/WiFiAwareMedium-Swift.h"
 #endif
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+#if TARGET_OS_IOS && !defined(GITHUB_BUILD)
+
+/**
+ * How long a pairing UI dismissal may take before it is treated as finished anyway.
+ *
+ * A dismissal normally completes within about a second, even when it first has to wait for the
+ * presentation to finish. The margin on top of that is for a user who keeps the sheet half pulled
+ * down for a while.
+ */
+static const int64_t kPairingUIDismissalWatchdogSeconds = 5;
+
+/**
+ * Returns a block that runs `finish` the first time it is called and does nothing afterwards, and
+ * arms a watchdog that calls it if nobody else has within `kPairingUIDismissalWatchdogSeconds`.
+ *
+ * UIKit can drop a dismissal requested while another transition is in flight, and then never runs
+ * its completion. Without the watchdog the pending dismissal count of that role would stay above
+ * zero, and no later pairing UI for it would ever be presented on this medium.
+ *
+ * Must be called on the main queue, which is also where the returned block must be called.
+ */
+static dispatch_block_t _Nonnull FinishDismissalOnceWithWatchdog(NSString* _Nonnull role,
+                                                                 dispatch_block_t _Nonnull finish) {
+  __block BOOL finished = NO;
+  dispatch_block_t finishOnce = ^{
+    if (finished) {
+      return;
+    }
+    finished = YES;
+    finish();
+  };
+  dispatch_after(
+      dispatch_time(DISPATCH_TIME_NOW, kPairingUIDismissalWatchdogSeconds * NSEC_PER_SEC),
+      dispatch_get_main_queue(), ^{
+        if (!finished) {
+          GNCLoggerError(@"[NEARBY] WifiAwareMedium %@ pairing UI dismissal did not complete "
+                         @"within %lld s; treating it as finished",
+                         role, (long long)kPairingUIDismissalWatchdogSeconds);
+        }
+        finishOnce();
+      });
+  return finishOnce;
+}
+
+#endif  // TARGET_OS_IOS && !defined(GITHUB_BUILD)
 
 namespace nearby {
 namespace apple {
@@ -235,8 +283,10 @@ class WifiAwareServerSocket : public api::WifiAwareServerSocket {
 
 #pragma mark - WifiAwareMedium
 
-WifiAwareMedium::WifiAwareMedium() {
-  medium_ = [[GNCNWFramework alloc] initWithPeerToPeer:YES];
+WifiAwareMedium::WifiAwareMedium()
+    : medium_([[GNCNWFramework alloc] initWithPeerToPeer:YES]),
+      aware_swift_wrapper_([[GNCWiFiAwareSwiftWrapper alloc] init]),
+      pairing_ui_state_([[GNCWiFiAwarePairingUIState alloc] init]) {
   if (@available(iOS 26.0, *)) {
     aware_manager_ = [[GNCAwareManager alloc] init];
   } else {
@@ -244,7 +294,59 @@ WifiAwareMedium::WifiAwareMedium() {
   }
 }
 
-WifiAwareMedium::WifiAwareMedium(GNCNWFramework* medium) : medium_(medium) {}
+WifiAwareMedium::WifiAwareMedium(GNCNWFramework* medium)
+    : medium_(medium),
+      aware_swift_wrapper_([[GNCWiFiAwareSwiftWrapper alloc] init]),
+      pairing_ui_state_([[GNCWiFiAwarePairingUIState alloc] init]) {}
+
+WifiAwareMedium::~WifiAwareMedium() {
+  // Blocks already queued only hold ARC references to `pairing_ui_state_` and the wrappers, never
+  // to `this`, so they are safe to outlive us. Bump both generations (via the dismissals) so any
+  // pending show attempt bails out instead of presenting a pairing UI with nothing behind it, and
+  // take down any UI that is still up.
+  DismissPublishingPairingUi("~WifiAwareMedium");
+  DismissSubscribingPairingUi("~WifiAwareMedium");
+}
+
+void WifiAwareMedium::DismissPublishingPairingUi(absl::string_view reason) {
+  GNCWiFiAwareSwiftWrapper* awareSwiftWrapper = aware_swift_wrapper_;
+  GNCWiFiAwarePairingUIState* uiState = pairing_ui_state_;
+  NSString* reasonString = ObjCStringFromCppString(reason);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    uiState.publishGeneration++;
+    [uiState publishDismissalStarted];
+    dispatch_block_t finish = FinishDismissalOnceWithWatchdog(@"publishing", ^{
+      [uiState publishDismissalFinished];
+    });
+    [awareSwiftWrapper dismissAwarePublishingViewWithCompletion:^{
+      GNCLoggerInfo(@"[NEARBY] WifiAwareMedium publishing pairing UI cleared (%@)", reasonString);
+      // Only now, once UIKit has finished the (animated) dismissal, may a newer publishing attempt
+      // that was waiting present its own pairing UI.
+      finish();
+    }];
+  });
+}
+
+void WifiAwareMedium::DismissSubscribingPairingUi(absl::string_view reason) {
+  GNCWiFiAwareSwiftWrapper* awareSwiftWrapper = aware_swift_wrapper_;
+  GNCWiFiAwarePairingUIState* uiState = pairing_ui_state_;
+  NSString* reasonString = ObjCStringFromCppString(reason);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    uiState.subscribeGeneration++;
+    [uiState subscribeDismissalStarted];
+    dispatch_block_t finish = FinishDismissalOnceWithWatchdog(@"subscribing", ^{
+      [uiState subscribeDismissalFinished];
+    });
+    [awareSwiftWrapper dismissAwareSubscribingViewWithCompletion:^{
+      GNCLoggerInfo(@"[NEARBY] WifiAwareMedium subscribing pairing UI cleared (%@)", reasonString);
+      // Finished only once UIKit has completed the (animated) dismissal, not before it starts: a
+      // new upgrade attempt that arrived during the animation is waiting on this to present its
+      // own UI. This is still earlier than the dismissal tracker (1.5 s after the UI is gone), so
+      // an attempt arriving in between gets to show its own UI too.
+      finish();
+    }];
+  });
+}
 
 bool WifiAwareMedium::StartAdvertising(const WifiAwareServiceInfo& wifi_aware_service_info) {
   return network_utils::StartAdvertising(medium_,
@@ -290,21 +392,38 @@ bool WifiAwareMedium::StartPublishing(const std::string& service_name) {
     publish_pairing_semaphore_ = dispatch_semaphore_create(0);
     dispatch_semaphore_t sem = publish_pairing_semaphore_;
     NSString* serviceName = [NSString stringWithUTF8String:service_name.c_str()];
+    GNCWiFiAwareSwiftWrapper* awareSwiftWrapper = aware_swift_wrapper_;
+    GNCWiFiAwarePairingUIState* uiState = pairing_ui_state_;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-      GNCWiFiAwareMedium* awareMedium = [[GNCWiFiAwareMedium alloc] init];
-      [awareMedium getPairedDeviceCountWithCompletionHandler:^(NSInteger pairedDeviceCount) {
+      // Captured on the main queue, ahead of any StopPublishing() issued after this call.
+      uint64_t generation = uiState.publishGeneration;
+      [awareSwiftWrapper getPairedDeviceCountWithCompletionHandler:^(NSInteger pairedDeviceCount) {
         GNCLoggerInfo(@"[NEARBY] Aware paired devices count: %@", @(pairedDeviceCount));
         if (pairedDeviceCount == 0) {
           dispatch_async(dispatch_get_main_queue(), ^{
-            [awareMedium
-                showAwarePublishingViewAtTopWithServiceName:serviceName
-                                                 completion:^{
-                                                   GNCLoggerInfo(
-                                                       @"[NEARBY] showAwarePublishingViewAtTop "
-                                                       @"dismissed, signaling semaphore");
-                                                   dispatch_semaphore_signal(sem);
-                                                 }];
+            // A pairing UI from a publishing attempt that was just stopped may still be animating
+            // away. Presenting on top of it would be dropped by UIKit without ever running the
+            // completion, leaving Accept() blocked on the semaphore, so wait for it to be gone.
+            [uiState performAfterPublishDismissals:^{
+              if (generation != uiState.publishGeneration) {
+                // Publishing stopped while we were checking the paired-device store or waiting
+                // for the previous UI to go away; showing the UI now would leave it up with
+                // nothing behind it.
+                GNCLoggerInfo(@"[NEARBY] Publishing stopped before the pairing View was shown, "
+                              @"not showing it");
+                dispatch_semaphore_signal(sem);
+                return;
+              }
+              [awareSwiftWrapper
+                  showAwarePublishingViewAtTopWithServiceName:serviceName
+                                                   completion:^{
+                                                     GNCLoggerInfo(
+                                                         @"[NEARBY] showAwarePublishingViewAtTop "
+                                                         @"dismissed, signaling semaphore");
+                                                     dispatch_semaphore_signal(sem);
+                                                   }];
+            }];
           });
         } else {
           GNCLoggerInfo(@"[NEARBY] Skipping publishing View, already have Aware paired devices %@",
@@ -327,6 +446,7 @@ bool WifiAwareMedium::StopPublishing() {
   GNCLoggerInfo(@"[NEARBY] WifiAwareMedium StopPublishing");
   is_publishing_ = false;
   [aware_manager_ cancelListenTask];
+  DismissPublishingPairingUi("StopPublishing");
   if (publish_pairing_semaphore_ != nil) {
     dispatch_semaphore_signal(publish_pairing_semaphore_);
     publish_pairing_semaphore_ = nil;
@@ -368,43 +488,74 @@ bool WifiAwareMedium::StartSubscribing(const std::string& service_name) {
 
     NSString* peerId = [NSString stringWithUTF8String:expected_peer_id_.c_str()];
     BOOL peerIdKnown = expected_peer_id_.empty() ? NO : YES;
+    GNCWiFiAwareSwiftWrapper* awareSwiftWrapper = aware_swift_wrapper_;
+    // Everything below runs asynchronously (the dismissal completion as late as 1.5 s after the UI
+    // goes away), possibly after this medium is destroyed, so only ARC-retained locals are captured
+    // and never `this`.
+    GNCWiFiAwarePairingUIState* uiState = pairing_ui_state_;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-      GNCWiFiAwareSwiftWrapper* awareSwiftWrapper = [[GNCWiFiAwareSwiftWrapper alloc] init];
+      // Captured on the main queue, ahead of any StopSubscribing() issued after this call, so that
+      // a dismissal for this attempt is visible below as a generation mismatch.
+      uint64_t generation = uiState.subscribeGeneration;
 
       // Presents Apple's pairing UI and releases the gate once a pairing for `peerId` exists or the
       // sheet goes away, whichever happens first.
       void (^pairWithPeer)() = ^{
-        [awareManager awaitNewPairedDeviceForPeerId:peerId
-                                  completionHandler:^{
-                                    releaseGate(@"new pairing recorded");
-                                  }];
-        if (is_showing_pairing_ui_) {
-          // Android re-sends UPGRADE_PATH_AVAILABLE every few seconds, so a sheet from an earlier
-          // attempt may still be up. Presenting a second one silently fails and its completion
-          // never runs, which would wedge this attempt on the gate forever.
-          GNCLoggerInfo(@"[NEARBY] WifiAwareMedium  Already showing subscribing pairing View, not "
-                        @"stacking another");
-          releaseGate(@"pairing UI already showing");
-          return;
-        }
-        is_showing_pairing_ui_ = true;
+        // Callers reach this from Swift completion handlers on arbitrary threads; hop to the main
+        // queue, which owns `uiState`.
         dispatch_async(dispatch_get_main_queue(), ^{
-          [awareSwiftWrapper
-              showAwareSubscribingViewAtTopWithServiceName:serviceName
-                                                completion:^{
-                                                  // Backstop: also covers the user cancelling
-                                                  // without ever pairing.
-                                                  is_showing_pairing_ui_ = false;
-                                                  // The attempt is over either way. A successful
-                                                  // pairing has already been bound by now (the
-                                                  // store updates well before the sheet's success
-                                                  // animation ends); an abandoned one must not
-                                                  // leave a watch behind to bind whatever gets
-                                                  // paired next to this `peerId`.
-                                                  [awareManager cancelPairingWatch];
-                                                  releaseGate(@"pairing UI dismissal");
-                                                }];
+          // Android re-sends UPGRADE_PATH_AVAILABLE every few seconds, and each retry stops the
+          // previous attempt first, so the previous attempt's sheet may still be animating away.
+          // That sheet is not staying up for PIN entry, and UIKit would silently drop a
+          // presentation issued on top of it, so wait until it is gone before showing ours.
+          [uiState performAfterSubscribeDismissals:^{
+            if (generation != uiState.subscribeGeneration) {
+              // Subscribing stopped (e.g. the transfer finished over BLE and the endpoint went
+              // away) before the UI got shown. Showing it now would leave a PIN entry sheet on
+              // screen with nothing behind it until Apple's pairing session times out.
+              GNCLoggerInfo(@"[NEARBY] WifiAwareMedium Subscribing stopped before the pairing "
+                            @"View was shown, not showing it");
+              releaseGate(@"subscribing stopped");
+              return;
+            }
+            [awareManager awaitNewPairedDeviceForPeerId:peerId
+                                      completionHandler:^{
+                                        releaseGate(@"new pairing recorded");
+                                      }];
+            if (uiState.showingSubscribingPairingUI) {
+              // No dismissal is in flight, so this is a sheet that is genuinely staying up.
+              // Presenting a second one silently fails and its completion never runs, which
+              // would wedge this attempt on the gate forever.
+              GNCLoggerInfo(@"[NEARBY] WifiAwareMedium  Already showing subscribing pairing View, "
+                            @"not stacking another");
+              releaseGate(@"pairing UI already showing");
+              return;
+            }
+            uiState.showingSubscribingPairingUI = YES;
+            [awareSwiftWrapper
+                showAwareSubscribingViewAtTopWithServiceName:serviceName
+                                                  completion:^{
+                                                    releaseGate(@"pairing UI dismissal");
+                                                    if (generation != uiState.subscribeGeneration) {
+                                                      // Dismissed by DismissSubscribingPairingUi(),
+                                                      // which already cleaned up. A newer attempt
+                                                      // may own the flag and the pairing watch by
+                                                      // now, so leave both alone.
+                                                      return;
+                                                    }
+                                                    // Backstop: also covers the user cancelling
+                                                    // without ever pairing.
+                                                    uiState.showingSubscribingPairingUI = NO;
+                                                    // The attempt is over either way. A successful
+                                                    // pairing has already been bound by now (the
+                                                    // store updates well before the sheet's
+                                                    // success animation ends); an abandoned one
+                                                    // must not leave a watch behind to bind
+                                                    // whatever gets paired next to this `peerId`.
+                                                    [awareManager cancelPairingWatch];
+                                                  }];
+          }];
         });
       };
 
@@ -463,6 +614,9 @@ bool WifiAwareMedium::StopSubscribing() {
   is_subscribing_ = false;
   [aware_manager_ cancelBrowseTask];
   [aware_manager_ cancelPairingWatch];
+  // The attempt is over, successful or not. On success the pairing is already in the store by
+  // the time we get here, so cutting the sheet's success animation short loses nothing.
+  DismissSubscribingPairingUi("StopSubscribing");
   if (subscribe_pairing_semaphore_ != nil) {
     dispatch_semaphore_signal(subscribe_pairing_semaphore_);
     subscribe_pairing_semaphore_ = nil;
@@ -495,19 +649,30 @@ std::unique_ptr<api::WifiAwareSocket> WifiAwareMedium::ConnectToService(
     return nullptr;
   }
 
-  if (subscribe_pairing_semaphore_ != nil) {
+  // Captured by value: the cancel listener runs on whichever thread calls
+  // `CancellationFlag::Cancel()`, so it must not read `subscribe_pairing_semaphore_`.
+  dispatch_semaphore_t pairing_semaphore = subscribe_pairing_semaphore_;
+  if (pairing_semaphore != nil) {
     GNCLoggerInfo(@"[NEARBY] ConnectToService: waiting for subscription pairing UI...");
-    std::unique_ptr<CancellationFlagListener> pairing_cancellation_listener;
-    if (cancellation_flag != nullptr) {
-      pairing_cancellation_listener =
-          std::make_unique<CancellationFlagListener>(cancellation_flag, [this]() {
-            GNCLoggerInfo(@"[NEARBY] ConnectToService: cancellation requested during pairing UI");
-            if (subscribe_pairing_semaphore_ != nil) {
-              dispatch_semaphore_signal(subscribe_pairing_semaphore_);
-            }
-          });
-    }
-    dispatch_semaphore_wait(subscribe_pairing_semaphore_, DISPATCH_TIME_FOREVER);
+    {
+      std::unique_ptr<CancellationFlagListener> pairing_cancellation_listener;
+      if (cancellation_flag != nullptr) {
+        auto cancel_pairing = [this, pairing_semaphore]() {
+          GNCLoggerInfo(@"[NEARBY] ConnectToService: cancellation requested during pairing UI");
+          [aware_manager_ cancelPairingWatch];
+          DismissSubscribingPairingUi("ConnectToService cancelled");
+          dispatch_semaphore_signal(pairing_semaphore);
+        };
+        pairing_cancellation_listener =
+            std::make_unique<CancellationFlagListener>(cancellation_flag, cancel_pairing);
+        // Registering does not invoke the listener if the flag was cancelled between the check
+        // above and the registration, so re-check to avoid waiting forever on an orphaned sheet.
+        if (cancellation_flag->Cancelled()) {
+          cancel_pairing();
+        }
+      }
+      dispatch_semaphore_wait(pairing_semaphore, DISPATCH_TIME_FOREVER);
+    }  // Unregisters the listener and waits for any in-flight callback.
     GNCLoggerInfo(@"[NEARBY] ConnectToService: subscription pairing UI dismissed, proceeding.");
     subscribe_pairing_semaphore_ = nil;
   }
@@ -594,20 +759,30 @@ std::unique_ptr<api::WifiAwareSocket> WifiAwareMedium::ConnectToService(
     return nullptr;
   }
 
-  if (subscribe_pairing_semaphore_ != nil) {
+  // Captured by value: the cancel listener runs on whichever thread calls
+  // `CancellationFlag::Cancel()`, so it must not read `subscribe_pairing_semaphore_`.
+  dispatch_semaphore_t pairing_semaphore = subscribe_pairing_semaphore_;
+  if (pairing_semaphore != nil) {
     NSLog(@"QS_AWARE ConnectToService: waiting for subscription pairing UI...");
-    std::unique_ptr<CancellationFlagListener> pairing_cancellation_listener;
-    if (cancellation_flag != nullptr) {
-      pairing_cancellation_listener =
-          std::make_unique<CancellationFlagListener>(cancellation_flag, [this]() {
-            NSLog(@"QS_AWARE ConnectToService: cancellation requested during pairing UI");
-            [aware_manager_ cancelPairingWatch];
-            if (subscribe_pairing_semaphore_ != nil) {
-              dispatch_semaphore_signal(subscribe_pairing_semaphore_);
-            }
-          });
-    }
-    dispatch_semaphore_wait(subscribe_pairing_semaphore_, DISPATCH_TIME_FOREVER);
+    {
+      std::unique_ptr<CancellationFlagListener> pairing_cancellation_listener;
+      if (cancellation_flag != nullptr) {
+        auto cancel_pairing = [this, pairing_semaphore]() {
+          NSLog(@"QS_AWARE ConnectToService: cancellation requested during pairing UI");
+          [aware_manager_ cancelPairingWatch];
+          DismissSubscribingPairingUi("ConnectToService cancelled");
+          dispatch_semaphore_signal(pairing_semaphore);
+        };
+        pairing_cancellation_listener =
+            std::make_unique<CancellationFlagListener>(cancellation_flag, cancel_pairing);
+        // Registering does not invoke the listener if the flag was cancelled between the check
+        // above and the registration, so re-check to avoid waiting forever on an orphaned sheet.
+        if (cancellation_flag->Cancelled()) {
+          cancel_pairing();
+        }
+      }
+      dispatch_semaphore_wait(pairing_semaphore, DISPATCH_TIME_FOREVER);
+    }  // Unregisters the listener and waits for any in-flight callback.
     NSLog(@"QS_AWARE ConnectToService: subscription pairing UI dismissed, proceeding.");
     subscribe_pairing_semaphore_ = nil;
   }
@@ -723,6 +898,12 @@ Exception WifiAwareSocket::Close() { return {Exception::kSuccess}; }
 WifiAwareMedium::WifiAwareMedium() : medium_(nil), aware_manager_(nil) {}
 
 WifiAwareMedium::WifiAwareMedium(GNCNWFramework* medium) : medium_(medium), aware_manager_(nil) {}
+
+WifiAwareMedium::~WifiAwareMedium() = default;
+
+void WifiAwareMedium::DismissPublishingPairingUi(absl::string_view reason) {}
+
+void WifiAwareMedium::DismissSubscribingPairingUi(absl::string_view reason) {}
 
 bool WifiAwareMedium::StartAdvertising(const WifiAwareServiceInfo& wifi_aware_service_info) {
   return false;

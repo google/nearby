@@ -123,6 +123,7 @@ objc_library(
         "//internal/base:files",
         "//internal/base:masker",
         "//internal/platform/implementation/apple/Flags",
+        "//internal/platform/implementation/apple/Mediums/Aware:GNCWiFiAwarePairingUIState",
         "//internal/platform/implementation/apple/Mediums/Hotspot",
         "//internal/account",
         "//internal/crypto_cros",

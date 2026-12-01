@@ -13,6 +13,7 @@
 # limitations under the License.
 
 load("@rules_apple//apple:ios.bzl", "ios_unit_test")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//third_party/nearby:minimum_os.bzl", "IOS_LATEST_TEST_RUNNER", "IOS_MINIMUM_OS")
 load("//tools/build_defs/swift:swift_library.bzl", "swift_library")
 
@@ -47,6 +48,16 @@ alias(
     actual = ":WiFiAwareMedium",
 )
 
+objc_library(
+    name = "GNCWiFiAwarePairingUIState",
+    srcs = ["GNCWiFiAwarePairingUIState.m"],
+    hdrs = ["GNCWiFiAwarePairingUIState.h"],
+    deps = [
+        "//third_party/apple_frameworks:Dispatch",
+        "//third_party/apple_frameworks:Foundation",
+    ],
+)
+
 swift_library(
     name = "WiFiAwareMediumTestsLib",
     testonly = True,
@@ -57,6 +68,22 @@ swift_library(
         "//third_party/apple_frameworks:Foundation",
         "//third_party/apple_frameworks:XCTest",
         "//third_party/apple_frameworks:os",
+    ] + select({
+        "@platforms//os:platform_ios": [
+            "//third_party/apple_frameworks:UIKit",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+objc_library(
+    name = "GNCWiFiAwarePairingUIStateTestsLib",
+    testonly = True,
+    srcs = ["Tests/GNCWiFiAwarePairingUIStateTest.m"],
+    deps = [
+        ":GNCWiFiAwarePairingUIState",
+        "//third_party/apple_frameworks:Foundation",
+        "//third_party/apple_frameworks:XCTest",
     ],
 )
 
@@ -65,6 +92,7 @@ ios_unit_test(
     minimum_os_version = IOS_MINIMUM_OS,
     runner = IOS_LATEST_TEST_RUNNER,
     deps = [
+        ":GNCWiFiAwarePairingUIStateTestsLib",
         ":WiFiAwareMediumTestsLib",
     ],
 )
