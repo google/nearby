@@ -205,7 +205,6 @@ TEST_F(NearbyShareSettingsTest, GetAndSetIsFastInitiationHardwareSupported) {
 }
 
 TEST_F(NearbyShareSettingsTest, GetAndSetDeviceName) {
-  std::string name = "not_the_default";
   EXPECT_EQ(kDefaultDeviceName, settings()->GetDeviceName());
 
   // When we get a validation error, setting the name should not succeed.
