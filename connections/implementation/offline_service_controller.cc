@@ -197,6 +197,13 @@ void OfflineServiceController::DisconnectFromEndpoint(
   endpoint_manager_.UnregisterEndpoint(client, endpoint_id);
 }
 
+void OfflineServiceController::CancelPendingConnections(ClientProxy* client) {
+  if (stop_ || client == nullptr) return;
+  LOG(INFO) << "Client " << client->GetClientId()
+            << " cancelling pending connections.";
+  pcp_manager_.CancelPendingConnections(client);
+}
+
 Status OfflineServiceController::UpdateAdvertisingOptions(
     ClientProxy* client, absl::string_view service_id,
     const AdvertisingOptions& advertising_options) {
@@ -225,6 +232,11 @@ void OfflineServiceController::SetCustomSavePath(ClientProxy* client,
   LOG(INFO) << "Client " << client->GetClientId()
             << " requested to set custom save path to " << path;
   payload_manager_.SetCustomSavePath(client, path);
+}
+
+void OfflineServiceController::FlushEndpointManager() {
+  if (stop_) return;
+  endpoint_manager_.Flush();
 }
 
 void OfflineServiceController::ShutdownBwuManagerExecutors() {

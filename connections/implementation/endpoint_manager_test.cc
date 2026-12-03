@@ -41,6 +41,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/runnable.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/test/fake_single_thread_executor.h"
 
@@ -671,6 +672,113 @@ TEST_F(EndpointManagerTest,
 
   em_.UnregisterEndpoint(client_.get(), endpoint_id_);
   EXPECT_TRUE(cancelled_when_notified);
+}
+
+TEST_F(
+    EndpointManagerTest,
+    FlushDrainsDiscardEndpointAndTrailingWorkerExitDiscardBeforeClientReset) {
+  class NotifyingSingleThreadExecutor : public SingleThreadExecutor {
+   public:
+    using SingleThreadExecutor::Execute;
+
+    explicit NotifyingSingleThreadExecutor(absl::Notification* on_flush_queued)
+        : on_flush_queued_(on_flush_queued) {}
+
+    bool Execute(const std::string& name, Runnable&& runnable) override {
+      bool result = SingleThreadExecutor::Execute(name, std::move(runnable));
+      if (name == "flush-endpoint-manager" && on_flush_queued_ != nullptr &&
+          !on_flush_queued_->HasBeenNotified()) {
+        on_flush_queued_->Notify();
+      }
+      return result;
+    }
+
+   private:
+    absl::Notification* on_flush_queued_;
+  };
+
+  absl::Notification read_started;
+  absl::Notification channel_closed;
+  absl::Notification in_disconnect_processor;
+  absl::Notification allow_disconnect_finish;
+  absl::Notification flush_barrier_queued;
+
+  EndpointChannelManager ecm;
+  MockFrameProcessor frame_processor;
+  TestEndpointManager em(&ecm, std::make_unique<NotifyingSingleThreadExecutor>(
+                                   &flush_barrier_queued));
+
+  auto endpoint_channel = std::make_unique<MockEndpointChannel>();
+  EXPECT_CALL(*endpoint_channel, GetMedium())
+      .WillRepeatedly(Return(Medium::BLE));
+  EXPECT_CALL(*endpoint_channel, GetLastReadTimestamp())
+      .WillRepeatedly(Return(start_time_));
+  EXPECT_CALL(*endpoint_channel, GetLastWriteTimestamp())
+      .WillRepeatedly(Return(start_time_));
+  EXPECT_CALL(*endpoint_channel, Read())
+      .WillOnce([&read_started, &channel_closed]() {
+        read_started.Notify();
+        channel_closed.WaitForNotification();
+        return ExceptionOr<ByteArray>(Exception::kIo);
+      })
+      .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
+  EXPECT_CALL(*endpoint_channel, Write(_))
+      .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+  EXPECT_CALL(*endpoint_channel, Close(_))
+      .WillRepeatedly([&channel_closed](DisconnectionReason /*reason*/) {
+        if (!channel_closed.HasBeenNotified()) {
+          channel_closed.Notify();
+        }
+      });
+
+  EXPECT_CALL(frame_processor, OnEndpointDisconnect)
+      .WillOnce([&in_disconnect_processor, &allow_disconnect_finish](
+                    ClientProxy* /*client*/, const std::string& /*service_id*/,
+                    const std::string& /*endpoint_id*/,
+                    std::shared_ptr<absl::Notification> barrier,
+                    DisconnectionReason /*reason*/) {
+        in_disconnect_processor.Notify();
+        allow_disconnect_finish.WaitForNotification();
+        barrier->Notify();
+      });
+  em.RegisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION,
+                            &frame_processor);
+
+  EXPECT_CALL(mock_listener_.initiated_cb, Call).Times(1);
+  em.RegisterEndpoint(client_.get(), endpoint_id_, info_, connection_options_,
+                      std::move(endpoint_channel), listener_,
+                      connection_token_);
+  ASSERT_TRUE(read_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Queue an async DiscardEndpoint and wait until RemoveEndpoint is mid-flight
+  // (after closing the channel and before RemoveEndpointState joins
+  // reader_thread_ and keep_alive_thread_).
+  em.DiscardEndpoint(client_.get(), endpoint_id_,
+                     DisconnectionReason::UNFINISHED);
+  ASSERT_TRUE(
+      in_disconnect_processor.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Start Flush() from another thread while RemoveEndpoint is blocked so the
+  // first barrier is queued BEFORE keep_alive_thread_ / reader_thread_ exit and
+  // enqueue trailing DiscardEndpoint(..., IO_ERROR) tasks.
+  absl::Notification flush_done;
+  SingleThreadExecutor flush_caller;
+  flush_caller.Execute("call-flush", [&em, &flush_done]() {
+    em.Flush();
+    flush_done.Notify();
+  });
+  ASSERT_TRUE(
+      flush_barrier_queued.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  allow_disconnect_finish.Notify();
+
+  ASSERT_TRUE(flush_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  flush_caller.Shutdown();
+
+  // Destroying ClientProxy immediately after Flush() must not UAF on any
+  // trailing worker-exit DiscardEndpoint(..., IO_ERROR) task.
+  client_.reset();
+  em.UnregisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION,
+                              &frame_processor);
 }
 
 }  // namespace

@@ -192,6 +192,14 @@ Status PcpManager::RejectConnection(ClientProxy* client,
   return current_->RejectConnection(client, endpoint_id);
 }
 
+void PcpManager::CancelPendingConnections(ClientProxy* client) {
+  if (client == nullptr) return;
+  for (auto& item : handlers_) {
+    if (!item.second) continue;
+    item.second->CancelPendingConnections(client);
+  }
+}
+
 Status PcpManager::UpdateAdvertisingOptions(
     ClientProxy* client, absl::string_view service_id,
     const AdvertisingOptions& advertising_options) {

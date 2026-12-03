@@ -159,6 +159,16 @@ class EndpointManager {
   void DiscardEndpoint(ClientProxy* client, const std::string& endpoint_id,
                        DisconnectionReason reason);
 
+  // Blocks until all tasks previously queued onto EndpointManager's serial
+  // executor (such as asynchronous DiscardEndpoint calls) and any trailing
+  // worker-exit DiscardEndpoint tasks enqueued by exiting reader/keep-alive
+  // threads have completed. Returns immediately if EndpointManager is already
+  // shutting down.
+  //
+  // Must not be called from EndpointManager's serial_executor_ or from a
+  // FrameProcessor callback (to avoid self-deadlock).
+  void Flush();
+
  protected:
   // For unit tests only to control executing tasks on the executor.
   EndpointManager(EndpointChannelManager* manager,

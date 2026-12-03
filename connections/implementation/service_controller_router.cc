@@ -757,6 +757,16 @@ ServiceController* ServiceControllerRouter::GetServiceController() {
 }
 
 void ServiceControllerRouter::FinishClientSession(ClientProxy* client) {
+  // Stop any advertising, discovery, and incoming listening that may be
+  // underway due to this client, then cancel any pending handshakes and
+  // delayed-close alarms before disconnecting.
+  GetServiceController()->StopAdvertising(client);
+  GetServiceController()->StopDiscovery(client);
+  if (client->IsListeningForIncomingConnections()) {
+    GetServiceController()->StopListeningForIncomingConnections(client);
+  }
+  GetServiceController()->CancelPendingConnections(client);
+
   // Disconnect from all the connected endpoints tied to this clientProxy.
   for (auto& endpoint_id : client->GetPendingConnectedEndpoints()) {
     GetServiceController()->DisconnectFromEndpoint(client, endpoint_id);
@@ -766,9 +776,11 @@ void ServiceControllerRouter::FinishClientSession(ClientProxy* client) {
     GetServiceController()->DisconnectFromEndpoint(client, endpoint_id);
   }
 
-  // Stop any advertising and discovery that may be underway due to this client.
-  GetServiceController()->StopAdvertising(client);
-  GetServiceController()->StopDiscovery(client);
+  // Drain any asynchronous EndpointManager tasks (e.g. DiscardEndpoint posted
+  // by rejected connections or exiting reader/keep-alive loops) before
+  // resetting or destroying `client`.
+  GetServiceController()->FlushEndpointManager();
+
   GetServiceController()->ShutdownBwuManagerExecutors();
 
   // Finally, clear all state maintained by this client.

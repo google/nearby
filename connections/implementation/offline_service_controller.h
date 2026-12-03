@@ -91,6 +91,8 @@ class OfflineServiceController : public ServiceController {
   void DisconnectFromEndpoint(ClientProxy* client,
                               const std::string& endpoint_id) override;
 
+  void CancelPendingConnections(ClientProxy* client) override;
+
   Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,
       const AdvertisingOptions& advertising_options) override;
@@ -102,6 +104,8 @@ class OfflineServiceController : public ServiceController {
   void Stop() override;
 
   void SetCustomSavePath(ClientProxy* client, const std::string& path) override;
+
+  void FlushEndpointManager() override;
 
   void ShutdownBwuManagerExecutors() override;
 

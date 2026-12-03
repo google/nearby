@@ -128,6 +128,12 @@ class PcpHandler {
   virtual Status RejectConnection(ClientProxy* client,
                                   const std::string& endpoint_id) = 0;
 
+  // Synchronously cancels and closes any pre-connection-initiated pending
+  // handshakes, cancels delayed-close alarms (and unregisters those endpoints
+  // on `EndpointManager`), cancels endpoint-lost alarms associated with
+  // `client`, and flushes queued `EndpointManager` tasks.
+  virtual void CancelPendingConnections(ClientProxy* client) = 0;
+
   virtual Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,
       const AdvertisingOptions& advertising_options) = 0;

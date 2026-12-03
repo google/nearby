@@ -171,6 +171,8 @@ class BasePcpHandler : public PcpHandler,
                             std::shared_ptr<absl::Notification> barrier,
                             DisconnectionReason reason) override;
 
+  void CancelPendingConnections(ClientProxy* client) override;
+
   Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,
       const AdvertisingOptions& advertising_options) override;
@@ -403,6 +405,10 @@ class BasePcpHandler : public PcpHandler,
       location::nearby::proto::connections::Medium medium)
       RUN_ON_PCP_HANDLER_THREAD();
 
+  void ScheduleDelayedCloseAlarm(ClientProxy* client,
+                                 const std::string& endpoint_id)
+      RUN_ON_PCP_HANDLER_THREAD();
+
   // Returns a vector of ConnectionInfos generated from a StartOperationResult.
   std::vector<ConnectionInfoVariant> GetConnectionInfoFromResult(
       absl::string_view service_id, StartOperationResult result);
@@ -426,6 +432,17 @@ class BasePcpHandler : public PcpHandler,
   // Test only.
   int GetEndpointLostByMediumAlarmsCount() RUN_ON_PCP_HANDLER_THREAD() {
     return endpoint_lost_by_medium_alarms_.size();
+  }
+
+  // Test only.
+  int GetPendingAlarmsCount() RUN_ON_PCP_HANDLER_THREAD() {
+    return pending_alarms_.size();
+  }
+
+  // Test only.
+  void FlushAlarmExecutorForTesting(absl::Notification* notification) {
+    alarm_executor_.Schedule([notification]() { notification->Notify(); },
+                             absl::ZeroDuration());
   }
 
   Mediums* mediums_;
@@ -495,6 +512,12 @@ class BasePcpHandler : public PcpHandler,
 
     // The medium that the connection was established on.
     location::nearby::proto::connections::Medium medium;
+  };
+
+  struct PendingAlarm {
+    std::uint64_t id = 0;
+    ClientProxy* client = nullptr;
+    std::unique_ptr<CancelableAlarm> alarm;
   };
 
   // @EncryptionRunnerThread
@@ -603,7 +626,8 @@ class BasePcpHandler : public PcpHandler,
   // delay (because they will also close the connection).
   void EvaluateConnectionResult(ClientProxy* client,
                                 const std::string& endpoint_id,
-                                bool can_close_immediately);
+                                bool can_close_immediately)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   ExceptionOr<location::nearby::connections::OfflineFrame>
   ReadConnectionRequestFrame(EndpointChannel* channel);
@@ -662,6 +686,9 @@ class BasePcpHandler : public PcpHandler,
   void OptionsAllowed(const BooleanMediumSelector& allowed,
                       std::ostringstream& result) const;
 
+  void CancelEndpointLostByMediumAlarms(ClientProxy* client)
+      RUN_ON_PCP_HANDLER_THREAD();
+
   AtomicBoolean closed_{false};
   ScheduledExecutor alarm_executor_;
   SingleThreadExecutor serial_executor_;
@@ -682,8 +709,8 @@ class BasePcpHandler : public PcpHandler,
   // after reading the message (in which case, this alarm should be cancelled
   // as it's no longer needed), but this alarm is the fallback in case that
   // doesn't happen.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
-      pending_alarms_;
+  absl::flat_hash_map<std::string, PendingAlarm> pending_alarms_
+      ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // The active ClientProxy's connection lifecycle listener. Non-null while
   // advertising.
@@ -691,8 +718,12 @@ class BasePcpHandler : public PcpHandler,
 
   // Mapping from endpoint_id -> CancelableAlarm for triggering endpoint loss
   // while discovery options are updated.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
-      endpoint_lost_by_medium_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
+  absl::flat_hash_map<std::string, PendingAlarm> endpoint_lost_by_medium_alarms_
+      ABSL_GUARDED_BY(GetPcpHandlerThread());
+
+  // Monotonic ID generator for PendingAlarm instances so stale fired alarm
+  // callbacks cannot match replacement alarms under the same key.
+  std::uint64_t next_alarm_id_ ABSL_GUARDED_BY(GetPcpHandlerThread()) = 0;
 
   Pcp pcp_;
   Strategy strategy_{PcpToStrategy(pcp_)};

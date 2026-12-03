@@ -1385,6 +1385,8 @@ TEST_F(ServiceControllerRouterTest, StopAllEndpointsCalled) {
   EXPECT_CALL(*mock_, DisconnectFromEndpoint).Times(1);
   EXPECT_CALL(*mock_, StopAdvertising).Times(1);
   EXPECT_CALL(*mock_, StopDiscovery).Times(1);
+  EXPECT_CALL(*mock_, CancelPendingConnections).Times(1);
+  EXPECT_CALL(*mock_, FlushEndpointManager).Times(1);
   EXPECT_CALL(*mock_, ShutdownBwuManagerExecutors).Times(1);
 
   {
@@ -1411,6 +1413,37 @@ TEST_F(ServiceControllerRouterTest, StopAllEndpointsCalled) {
   EXPECT_FALSE(client_.IsConnectedToEndpoint(kRemoteEndpointId));
   EXPECT_TRUE(client_.GetConnectedEndpoints().empty());
   EXPECT_TRUE(client_.GetPendingConnectedEndpoints().empty());
+}
+
+TEST_F(ServiceControllerRouterTest,
+       StopAllEndpointsStopsListeningForIncomingConnectionsWhenActive) {
+  client_.StartedListeningForIncomingConnections(
+      kServiceId, Strategy::kP2pPointToPoint, {}, {});
+
+  EXPECT_CALL(*mock_, StopAdvertising).Times(1);
+  EXPECT_CALL(*mock_, StopDiscovery).Times(1);
+  EXPECT_CALL(*mock_, StopListeningForIncomingConnections).Times(1);
+  EXPECT_CALL(*mock_, CancelPendingConnections).Times(1);
+  EXPECT_CALL(*mock_, FlushEndpointManager).Times(1);
+  EXPECT_CALL(*mock_, ShutdownBwuManagerExecutors).Times(1);
+
+  {
+    absl::MutexLock lock(mutex_);
+    complete_ = false;
+  }
+  router_.StopAllEndpoints(&client_, [this](Status status) {
+    absl::MutexLock lock(mutex_);
+    result_ = status;
+    complete_ = true;
+    cond_.SignalAll();
+  });
+  {
+    absl::MutexLock lock(mutex_);
+    while (!complete_ && !cond_.WaitWithTimeout(&mutex_, absl::Seconds(1))) {
+    }
+    EXPECT_TRUE(complete_);
+    EXPECT_EQ(result_, Status{Status::kSuccess});
+  }
 }
 
 TEST_F(ServiceControllerRouterTest, SetCustomSavePathCalled) {

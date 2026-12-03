@@ -764,6 +764,30 @@ void EndpointManager::DiscardEndpoint(ClientProxy* client,
   });
 }
 
+void EndpointManager::Flush() {
+  // Execute two sequential barriers on `serial_executor_`:
+  // 1. The first barrier drains queued RemoveEndpoint / DiscardEndpoint tasks
+  //    and their `~EndpointState()` worker joins.
+  // 2. The second barrier drains any trailing worker-exit
+  //    `DiscardEndpoint(..., IO_ERROR)` tasks that `reader_thread_` or
+  //    `keep_alive_thread_` enqueued right before exiting.
+  for (int pass = 0; pass < 2; ++pass) {
+    {
+      MutexLock lock(&mutex_);
+      if (is_shutdown_) {
+        return;
+      }
+    }
+    absl::Notification notification;
+    if (!serial_executor_->Execute("flush-endpoint-manager", [&notification]() {
+          notification.Notify();
+        })) {
+      return;
+    }
+    notification.WaitForNotification();
+  }
+}
+
 std::vector<std::string> EndpointManager::SendControlMessage(
     const PayloadTransferFrame::PayloadHeader& header,
     const PayloadTransferFrame::ControlMessage& control,

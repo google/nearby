@@ -16,11 +16,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "securegcm/ukey2_handshake.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
@@ -35,7 +38,6 @@ namespace nearby {
 namespace connections {
 namespace {
 
-constexpr absl::Duration kTimeout = absl::Seconds(15);
 constexpr std::int32_t kMaxUkey2VerificationStringLength = 32;
 constexpr std::int32_t kTokenLength = 5;
 constexpr securegcm::UKey2Handshake::HandshakeCipher kCipher =
@@ -68,22 +70,28 @@ bool HandleEncryptionSuccess(const std::string& endpoint_id,
   return true;
 }
 
+std::string FormatClientId(std::optional<std::int64_t> client_id) {
+  return client_id.has_value() ? absl::StrCat(*client_id) : "unknown";
+}
+
 void CancelableAlarmRunnable(
-    ClientProxy* client, const std::string& endpoint_id,
-    std::shared_ptr<EndpointChannel> endpoint_channel) {
-  LOG(INFO) << "Timing out encryption for client " << client->GetClientId()
+    std::optional<std::int64_t> client_id, absl::string_view endpoint_id,
+    absl::Duration timeout, std::shared_ptr<EndpointChannel> endpoint_channel) {
+  LOG(INFO) << "Timing out encryption for client " << FormatClientId(client_id)
             << " to endpoint_id=" << endpoint_id << " after "
-            << absl::FormatDuration(kTimeout);
+            << absl::FormatDuration(timeout);
   endpoint_channel->Close();
 }
 
 class ServerRunnable final {
  public:
-  ServerRunnable(ClientProxy* client, ScheduledExecutor* alarm_executor,
+  ServerRunnable(std::optional<std::int64_t> client_id, absl::Duration timeout,
+                 ScheduledExecutor* alarm_executor,
                  const std::string& endpoint_id,
                  std::shared_ptr<EndpointChannel> channel,
                  EncryptionRunner::ResultListener listener)
-      : client_(client),
+      : client_id_(client_id),
+        timeout_(timeout),
         alarm_executor_(alarm_executor),
         endpoint_id_(endpoint_id),
         weak_channel_(channel),
@@ -100,12 +108,13 @@ class ServerRunnable final {
     }
     CancelableAlarm timeout_alarm(
         "EncryptionRunner.StartServer() timeout",
-        [this, weak_channel = weak_channel_]() {
+        [client_id = client_id_, endpoint_id = endpoint_id_, timeout = timeout_,
+         weak_channel = weak_channel_]() {
           if (auto channel = weak_channel.lock()) {
-            CancelableAlarmRunnable(client_, endpoint_id_, channel);
+            CancelableAlarmRunnable(client_id, endpoint_id, timeout, channel);
           }
         },
-        kTimeout, alarm_executor_);
+        timeout_, alarm_executor_);
 
     std::unique_ptr<securegcm::UKey2Handshake> server =
         securegcm::UKey2Handshake::ForResponder(kCipher);
@@ -210,13 +219,14 @@ class ServerRunnable final {
       std::shared_ptr<EndpointChannel> channel) const {
     Exception write_exception = channel->Write(*parse_result.alert_to_send);
     if (!write_exception.Ok()) {
-      LOG(WARNING) << "In StartServer(), client " << client_->GetClientId()
+      LOG(WARNING) << "In StartServer(), client " << FormatClientId(client_id_)
                    << " failed to pass the alert error message to endpoint(id="
                    << endpoint_id_ << ").";
     }
   }
 
-  ClientProxy* client_;
+  std::optional<std::int64_t> client_id_;
+  absl::Duration timeout_;
   ScheduledExecutor* alarm_executor_;
   const std::string endpoint_id_;
   std::weak_ptr<EndpointChannel> weak_channel_;
@@ -225,11 +235,13 @@ class ServerRunnable final {
 
 class ClientRunnable final {
  public:
-  ClientRunnable(ClientProxy* client, ScheduledExecutor* alarm_executor,
+  ClientRunnable(std::optional<std::int64_t> client_id, absl::Duration timeout,
+                 ScheduledExecutor* alarm_executor,
                  const std::string& endpoint_id,
                  std::shared_ptr<EndpointChannel> channel,
                  EncryptionRunner::ResultListener listener)
-      : client_(client),
+      : client_id_(client_id),
+        timeout_(timeout),
         alarm_executor_(alarm_executor),
         endpoint_id_(endpoint_id),
         weak_channel_(channel),
@@ -247,12 +259,13 @@ class ClientRunnable final {
 
     CancelableAlarm timeout_alarm(
         "EncryptionRunner.StartClient() timeout",
-        [this, weak_channel = weak_channel_]() {
+        [client_id = client_id_, endpoint_id = endpoint_id_, timeout = timeout_,
+         weak_channel = weak_channel_]() {
           if (auto channel = weak_channel.lock()) {
-            CancelableAlarmRunnable(client_, endpoint_id_, channel);
+            CancelableAlarmRunnable(client_id, endpoint_id, timeout, channel);
           }
         },
-        kTimeout, alarm_executor_);
+        timeout_, alarm_executor_);
 
     std::unique_ptr<securegcm::UKey2Handshake> crypto =
         securegcm::UKey2Handshake::ForInitiator(kCipher);
@@ -356,13 +369,14 @@ class ClientRunnable final {
       std::shared_ptr<EndpointChannel> channel) const {
     Exception write_exception = channel->Write(*parse_result.alert_to_send);
     if (!write_exception.Ok()) {
-      LOG(WARNING) << "In StartClient(), client " << client_->GetClientId()
+      LOG(WARNING) << "In StartClient(), client " << FormatClientId(client_id_)
                    << " failed to pass the alert error message to endpoint(id="
                    << endpoint_id_ << ").";
     }
   }
 
-  ClientProxy* client_;
+  std::optional<std::int64_t> client_id_;
+  absl::Duration timeout_;
   ScheduledExecutor* alarm_executor_;
   const std::string endpoint_id_;
   std::weak_ptr<EndpointChannel> weak_channel_;
@@ -377,7 +391,10 @@ void EncryptionRunner::StartServer(
     ClientProxy* client, const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     EncryptionRunner::ResultListener listener) {
-  ServerRunnable runnable(client, &alarm_executor_, endpoint_id,
+  std::optional<std::int64_t> client_id =
+      client != nullptr ? std::make_optional(client->GetClientId())
+                        : std::nullopt;
+  ServerRunnable runnable(client_id, timeout_, &alarm_executor_, endpoint_id,
                           endpoint_channel, std::move(listener));
   server_executor_.Execute("encryption-server", std::move(runnable));
 }
@@ -386,7 +403,10 @@ void EncryptionRunner::StartClient(
     ClientProxy* client, const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     EncryptionRunner::ResultListener listener) {
-  ClientRunnable runnable(client, &alarm_executor_, endpoint_id,
+  std::optional<std::int64_t> client_id =
+      client != nullptr ? std::make_optional(client->GetClientId())
+                        : std::nullopt;
+  ClientRunnable runnable(client_id, timeout_, &alarm_executor_, endpoint_id,
                           endpoint_channel, std::move(listener));
   client_executor_.Execute("encryption-client", std::move(runnable));
 }
