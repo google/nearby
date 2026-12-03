@@ -38,7 +38,6 @@
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/service_id_constants.h"
 #include "connections/medium_selector.h"
-#include "connections/strategy.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/expected.h"
@@ -832,17 +831,11 @@ void BwuManager::OnIncomingConnection(
         if (NearbyFlags::GetInstance().GetBoolFlag(
                 config_package_nearby::nearby_connections_feature::
                     kEnforceBwuIncomingEncryptionPolicy)) {
-          // Enforce encryption if either the local advertising or discovery
-          // strategy requires it (such as kP2pCluster or kP2pStar).
-          const Strategy advertising_strategy =
-              mapped_client->GetAdvertisingOptions().strategy;
-          const Strategy discovery_strategy =
-              mapped_client->GetDiscoveryOptions().strategy;
-          bool local_requires_encryption =
-              advertising_strategy.RequiresEncryption() ||
-              discovery_strategy.RequiresEncryption();
-          enable_encryption = local_requires_encryption ||
-                              !introduction.supports_disabling_encryption();
+          // Enforce encryption if the endpoint's connection strategy requires
+          // it (or fails closed when unregistered).
+          enable_encryption =
+              mapped_client->IsEncryptionRequired(endpoint_id) ||
+              !introduction.supports_disabling_encryption();
         }
         RunUpgradeProtocol(mapped_client, endpoint_id,
                            std::move(connection->channel), enable_encryption);
@@ -1033,10 +1026,11 @@ void BwuManager::ProcessBwuPathAvailableEvent(
       location::nearby::proto::connections::OUTGOING,
       client->GetConnectionToken(endpoint_id), is_role_switched);
 
+  const bool is_encryption_required = client->IsEncryptionRequired(endpoint_id);
   absl::Time connection_attempt_start_time = SystemClock::ElapsedRealtime();
   ErrorOr<std::unique_ptr<EndpointChannel>> result =
-      ProcessBwuPathAvailableEventInternal(client, endpoint_id,
-                                           upgrade_path_info);
+      ProcessBwuPathAvailableEventInternal(
+          client, endpoint_id, upgrade_path_info, is_encryption_required);
   std::unique_ptr<EndpointChannel> channel =
       result.has_value() ? std::move(result.value()) : nullptr;
   ConnectionAttemptResult connection_attempt_result;
@@ -1089,10 +1083,7 @@ void BwuManager::ProcessBwuPathAvailableEvent(
   }
 
   in_progress_upgrades_.emplace(endpoint_id, client);
-  bool local_requires_encryption =
-      client->GetAdvertisingOptions().strategy.RequiresEncryption() ||
-      client->GetDiscoveryOptions().strategy.RequiresEncryption();
-  bool enable_encryption = local_requires_encryption ||
+  bool enable_encryption = is_encryption_required ||
                            !upgrade_path_info.supports_disabling_encryption();
   RunUpgradeProtocol(client, endpoint_id, std::move(channel),
                      enable_encryption);
@@ -1101,8 +1092,8 @@ void BwuManager::ProcessBwuPathAvailableEvent(
 ErrorOr<std::unique_ptr<EndpointChannel>>
 BwuManager::ProcessBwuPathAvailableEventInternal(
     ClientProxy* client, const std::string& endpoint_id,
-    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo&
-        upgrade_path_info) {
+    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo& upgrade_path_info,
+    bool is_encryption_required) {
   Medium medium =
       parser::UpgradePathInfoMediumToMedium(upgrade_path_info.medium());
   if (medium != GetBwuMediumForEndpoint(endpoint_id)) {
@@ -1200,9 +1191,7 @@ BwuManager::ProcessBwuPathAvailableEventInternal(
             << (previous_channel != nullptr ? "endpoint channel"
                                             : "client proxy");
 
-  bool local_supports_disabling =
-      !client->GetAdvertisingOptions().strategy.RequiresEncryption() &&
-      !client->GetDiscoveryOptions().strategy.RequiresEncryption();
+  bool local_supports_disabling = !is_encryption_required;
   if (!new_channel
            ->Write(parser::ForBwuIntroduction(
                client->GetLocalEndpointId(), last_local_endpoint_id,
