@@ -140,6 +140,7 @@ cc_test(
         "@platforms//os:windows": [":awdl_stub"],
         "//conditions:default": [":awdl_internal"],
     }) + [
+        "//connections:core_types",
         "//connections/implementation:bwu_handler",
         "//connections/implementation:client_proxy",
         "//connections/implementation:service_id_constants",
