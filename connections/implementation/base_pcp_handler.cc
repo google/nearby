@@ -888,6 +888,7 @@ void BasePcpHandler::RegisterDeviceAfterEncryptionSuccess(
 
   ConnectionOptions connection_options =
       pending_connection_info.connection_options;
+  connection_options.strategy = GetStrategy();
   connection_options.allowed =
       ComputeIntersectionOfSupportedMediums(pending_connection_info);
 

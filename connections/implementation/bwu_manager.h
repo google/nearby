@@ -220,7 +220,8 @@ class BwuManager : public EndpointManager::FrameProcessor {
   ProcessBwuPathAvailableEventInternal(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
-          UpgradePathInfo& upgrade_path_info);
+          UpgradePathInfo& upgrade_path_info,
+      bool is_encryption_required);
   void ProcessLastWriteToPriorChannelEvent(ClientProxy* client,
                                            const std::string& endpoint_id);
   void ProcessSafeToClosePriorChannelEvent(ClientProxy* client,
