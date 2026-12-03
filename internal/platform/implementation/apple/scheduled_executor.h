@@ -43,6 +43,10 @@ class ScheduledExecutor : public api::ScheduledExecutor {
   std::shared_ptr<api::Cancelable> Schedule(Runnable&& runnable, absl::Duration duration) override;
   bool Execute(Runnable&& runnable) override;
 
+  // Returns `true` if the calling thread is currently executing a task on this
+  // executor, and `false` otherwise.
+  bool IsRunningOnExecutor() const;
+
  private:
   void Shutdown(std::int64_t timeout_millis);
 

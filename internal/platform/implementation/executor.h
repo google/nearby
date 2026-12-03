@@ -35,6 +35,10 @@ class Executor {
   // https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/Executor.html#execute-java.lang.Runnable-
   virtual bool Execute(Runnable&& runnable) = 0;
 
+  // Shuts down the executor, preventing further submissions and waiting for
+  // in-flight tasks to finish. Sequential calls (including from the
+  // destructor) are idempotent, but callers must not invoke `Shutdown()`
+  // concurrently from multiple threads.
   // https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/ExecutorService.html#shutdown--
   virtual void Shutdown() = 0;
 };
