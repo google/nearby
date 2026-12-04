@@ -32,9 +32,9 @@ namespace apple {
 
 Timer::~Timer() { Stop(); }
 
-bool Timer::Create(int delay, int interval, absl::AnyInvocable<void()> callback) {
-  if (delay < 0 || interval < 0) {
-    GNCLoggerError(@"Delay and interval must be positive or zero.");
+bool Timer::Create(int delay, int /*interval*/, absl::AnyInvocable<void()> callback) {
+  if (delay < 0) {
+    GNCLoggerError(@"Delay must be positive or zero.");
     return false;
   }
 
@@ -45,9 +45,6 @@ bool Timer::Create(int delay, int interval, absl::AnyInvocable<void()> callback)
   }
 
   uint64_t delayInNanoseconds = delay * NSEC_PER_MSEC;
-  // If `interval` is 0, it means we only want the timer to fire once. We map this to
-  // `DISPATCH_TIME_FOREVER` to have this effect.
-  uint64_t intervalInNanoseconds = interval == 0 ? DISPATCH_TIME_FOREVER : interval * NSEC_PER_MSEC;
   callback_ = std::move(callback);
 
   // Run the timer on a background queue to avoid deadlocking the main thread,
@@ -57,7 +54,6 @@ bool Timer::Create(int delay, int interval, absl::AnyInvocable<void()> callback)
 
   dispatch_source_set_event_handler(timer_, ^{
     absl::AnyInvocable<void()> callback_to_run = nullptr;
-    bool is_one_shot = (intervalInNanoseconds == DISPATCH_TIME_FOREVER);
     {
       absl::MutexLock lock(mutex_);
       // If Stop() was called concurrently, the callback will be null.
@@ -65,7 +61,7 @@ bool Timer::Create(int delay, int interval, absl::AnyInvocable<void()> callback)
         return;
       }
       callback_running_ = true;
-      if (is_one_shot && timer_ != nullptr) {
+      if (timer_ != nullptr) {
         dispatch_source_cancel(timer_);
         timer_ = nullptr;
       }
@@ -77,17 +73,13 @@ bool Timer::Create(int delay, int interval, absl::AnyInvocable<void()> callback)
     }
     {
       absl::MutexLock lock(mutex_);
-      if (!is_one_shot && callback_to_run) {
-        // For periodic timers, move the callback back for the next run.
-        callback_ = std::move(callback_to_run);
-      }
       callback_running_ = false;
       condvar_.SignalAll();
     }
   });
 
   dispatch_source_set_timer(timer_, dispatch_time(DISPATCH_TIME_NOW, delayInNanoseconds),
-                            intervalInNanoseconds, GNCTimerLeewayInNanoseconds);
+                            DISPATCH_TIME_FOREVER, GNCTimerLeewayInNanoseconds);
   dispatch_resume(timer_);
   return true;
 }
