@@ -41,6 +41,7 @@
 #include "internal/platform/clock.h"
 #include "internal/platform/implementation/device_info.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/thread_timer.h"
 #include "proto/sharing_enums.pb.h"
 #include "sharing/advertisement.h"
@@ -437,6 +438,7 @@ class NearbySharingServiceImpl
 
   // Used to run nearby sharing service APIs.
   const absl_nonnull std::unique_ptr<SingleThreadExecutor> service_thread_;
+  ThreadChecker thread_checker_;
   Context* const context_;
   nearby::api::DeviceInfo& device_info_;
   nearby::sharing::api::PreferenceManager& preference_manager_;
