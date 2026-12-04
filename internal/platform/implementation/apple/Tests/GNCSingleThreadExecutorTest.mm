@@ -19,12 +19,13 @@
 #include <utility>
 
 #include "absl/time/time.h"
-#include "internal/platform/implementation/apple/single_thread_executor.h"
 #include "internal/platform/implementation/executor.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/runnable.h"
 
 using ::nearby::Runnable;
+using ::nearby::api::ImplementationPlatform;
 using ::nearby::api::SingleThreadExecutor;
 
 @interface GNCSingleThreadExecutorTest : XCTestCase
@@ -35,7 +36,10 @@ using ::nearby::api::SingleThreadExecutor;
 
 // Creates a SingleThreadExecutor.
 - (std::unique_ptr<SingleThreadExecutor>)executor {
-  return std::make_unique<::nearby::apple::SingleThreadExecutor>();
+  std::unique_ptr<SingleThreadExecutor> executor =
+      ImplementationPlatform::CreateSingleThreadExecutor();
+  XCTAssert(executor != nullptr);
+  return executor;
 }
 
 // Tests that the executor executes runnables as expected.

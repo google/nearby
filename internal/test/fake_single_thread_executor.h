@@ -15,12 +15,10 @@
 #ifndef PLATFORM_PUBLIC_FAKE_SINGLE_THREAD_EXECUTOR_H_
 #define PLATFORM_PUBLIC_FAKE_SINGLE_THREAD_EXECUTOR_H_
 
-#include <string>
-#include <utility>
-#include <vector>
+#include <memory>
 
 #include "absl/base/thread_annotations.h"
-#include "internal/platform/runnable.h"
+#include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/single_thread_executor.h"
 
 namespace nearby {
@@ -33,19 +31,19 @@ class ABSL_LOCKABLE FakeSingleThreadExecutor final
   FakeSingleThreadExecutor& operator=(const FakeSingleThreadExecutor&) = delete;
   ~FakeSingleThreadExecutor() override;
 
-  bool Execute(const std::string& name, Runnable&& runnable) override;
-
-  void SetRunExecutablesImmediately(bool run_executables_immediately) {
-    run_executables_immediately_ = run_executables_immediately;
-  }
-
+  void SetRunExecutablesImmediately(bool run_executables_immediately);
   void RunAllExecutables();
 
  private:
-  void DoShutdown();
+  class Impl;
+  struct ImplPair {
+    Impl* raw;
+    std::unique_ptr<api::SingleThreadExecutor> owned;
+  };
+  static ImplPair MakeImpl();
+  explicit FakeSingleThreadExecutor(ImplPair impl_pair);
 
-  bool run_executables_immediately_ = false;
-  std::vector<std::pair<std::string, Runnable>> runnables_;
+  Impl* impl_;
 };
 
 }  // namespace nearby

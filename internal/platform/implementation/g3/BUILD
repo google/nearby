@@ -33,6 +33,7 @@ cc_library(
     srcs = [
         "preferences_manager.cc",
         "scheduled_executor.cc",
+        "single_thread_executor.cc",
         "system_clock.cc",
     ],
     hdrs = [
@@ -41,6 +42,7 @@ cc_library(
         "mutex.h",
         "preferences_manager.h",
         "scheduled_executor.h",
+        "single_thread_executor.h",
         "timer.h",
     ],
     visibility = ["//visibility:private"],
@@ -209,7 +211,6 @@ cc_library(
         "//internal/platform/implementation:webrtc_platform",
         "//internal/platform/implementation/shared:executor",
         "//internal/platform/implementation/shared:file",
-        "//third_party/gloop/thread",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -241,6 +242,21 @@ cc_test(
         "//internal/platform:test_util",
         "//internal/platform:types",
         "@com_github_protobuf_matchers//protobuf-matchers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "single_thread_executor_test",
+    srcs = ["single_thread_executor_test.cc"],
+    deps = [
+        ":g3",
+        ":types",
+        "//internal/platform:test_util",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
