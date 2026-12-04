@@ -23,21 +23,17 @@ class Timer {
  public:
   virtual ~Timer() = default;
 
-  // Creates a timer based on interval.
+  // Creates a one-shot timer.
   //
   // Single-use: `Create()` may succeed at most once and cannot be called after
   // `Stop()`.
   //
   // @param delay The amount of time in milliseconds relative to the current
-  //        time that must elapse before the timer is signaled for the first
-  //        time.
-  // @param interval The period of the timer, in milliseconds. If this parameter
-  //        is zero, the timer is signaled once.
+  //        time that must elapse before the timer is signaled.
   // @param callback it will be called when timer signaled.
   //
   // @return   return true if success, otherwise false
-  virtual bool Create(int delay, int interval,
-                      absl::AnyInvocable<void()> callback) = 0;
+  virtual bool Create(int delay, absl::AnyInvocable<void()> callback) = 0;
 
   // Stops timer. No timer signal is sent after the call.
   virtual bool Stop() = 0;

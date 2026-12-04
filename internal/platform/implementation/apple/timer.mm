@@ -32,7 +32,7 @@ namespace apple {
 
 Timer::~Timer() { Stop(); }
 
-bool Timer::Create(int delay, int /*interval*/, absl::AnyInvocable<void()> callback) {
+bool Timer::Create(int delay, absl::AnyInvocable<void()> callback) {
   if (delay < 0) {
     GNCLoggerError(@"Delay must be positive or zero.");
     return false;

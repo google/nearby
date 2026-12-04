@@ -31,8 +31,7 @@ class Timer : public api::Timer {
   Timer() = default;
   ~Timer() override ABSL_LOCKS_EXCLUDED(mutex_);
 
-  bool Create(int delay, int interval,
-              absl::AnyInvocable<void()> callback) override
+  bool Create(int delay, absl::AnyInvocable<void()> callback) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool Stop() override ABSL_LOCKS_EXCLUDED(mutex_);

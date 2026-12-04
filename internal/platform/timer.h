@@ -22,20 +22,15 @@ class Timer {
  public:
   virtual ~Timer() = default;
 
-  // Starts the timer.
+  // Starts a one-shot timer.
   //
   // @param delay  The amount of time in milliseconds relative to the current
-  //        time that must elapse before the timer is signaled for the first
-  //        time.  If delay is negative, it will be treated as 0.
-  // @param period The period of the timer, in milliseconds. If this parameter
-  //        is zero, the timer is signaled once. If this parameter is greater
-  //        than zero, the timer is periodic.  If period is negative, it will be
-  //        treated as 0.
+  //        time that must elapse before the timer is signaled.  If delay is
+  //        negative, it will be treated as 0.
   // @param callback The callback is called when timer is signaled
   //
   // @return Returns true if succeed, otherwise false is returned.
-  virtual bool Start(int delay, int period,
-                     absl::AnyInvocable<void()> callback) = 0;
+  virtual bool Start(int delay, absl::AnyInvocable<void()> callback) = 0;
   virtual void Stop() = 0;
   virtual bool IsRunning() = 0;
 };

@@ -67,8 +67,8 @@ TEST(TimerTest, InvalidArgumentsFail) {
   ScheduledExecutor executor;
   Timer timer(&executor);
 
-  EXPECT_FALSE(timer.Create(-1, 0, []() {}));
-  EXPECT_FALSE(timer.Create(0, 0, nullptr));
+  EXPECT_FALSE(timer.Create(-1, []() {}));
+  EXPECT_FALSE(timer.Create(0, nullptr));
   EXPECT_TRUE(timer.Stop());
 }
 
@@ -76,8 +76,8 @@ TEST(TimerTest, CreateWhileRunningFails) {
   ScheduledExecutor executor;
   Timer timer(&executor);
 
-  EXPECT_TRUE(timer.Create(10000, 0, []() {}));
-  EXPECT_FALSE(timer.Create(10000, 0, []() {}));
+  EXPECT_TRUE(timer.Create(10000, []() {}));
+  EXPECT_FALSE(timer.Create(10000, []() {}));
   EXPECT_TRUE(timer.Stop());
 }
 
@@ -85,23 +85,23 @@ TEST(TimerTest, CreateAfterStopFails) {
   ScheduledExecutor executor;
   Timer timer(&executor);
 
-  EXPECT_TRUE(timer.Create(10000, 0, []() {}));
+  EXPECT_TRUE(timer.Create(10000, []() {}));
   EXPECT_TRUE(timer.Stop());
-  EXPECT_FALSE(timer.Create(0, 0, []() {}));
+  EXPECT_FALSE(timer.Create(0, []() {}));
 
   Timer stopped_before_create(&executor);
   EXPECT_TRUE(stopped_before_create.Stop());
-  EXPECT_FALSE(stopped_before_create.Create(0, 0, []() {}));
+  EXPECT_FALSE(stopped_before_create.Create(0, []() {}));
 }
 
-TEST(TimerTest, IgnoresIntervalAndFiresOnceWithSimulatedClock) {
+TEST(TimerTest, FiresOnceWithSimulatedClock) {
   ScopedSimulatedClock simulated_clock;
   absl::Notification fired;
   std::atomic<int> call_count{0};
   ScheduledExecutor executor;
   Timer timer(&executor);
 
-  ASSERT_TRUE(timer.Create(200, 200, [&]() {
+  ASSERT_TRUE(timer.Create(200, [&]() {
     call_count.fetch_add(1, std::memory_order_seq_cst);
     fired.Notify();
   }));
@@ -128,7 +128,7 @@ TEST(TimerTest, StopCancelsPendingTimerAndDestroysCaptures) {
   Timer timer(&executor);
 
   DestroyTracker tracker(&capture_destroyed);
-  ASSERT_TRUE(timer.Create(200, 0, [&, tracker = std::move(tracker)]() {
+  ASSERT_TRUE(timer.Create(200, [&, tracker = std::move(tracker)]() {
     call_count.fetch_add(1, std::memory_order_seq_cst);
   }));
 
@@ -154,7 +154,7 @@ TEST(TimerTest, StopWaitsForInFlightCallbackAndCaptureDestruction) {
   Timer timer(&executor);
   DestroyTracker tracker(&capture_destroyed);
   ASSERT_TRUE(timer.Create(
-      0, 0,
+      0,
       [&, tracker = std::move(tracker)]() {
         callback_started.Notify();
         allow_finish.WaitForNotification();
@@ -193,7 +193,7 @@ TEST(TimerTest, ConcurrentStopCallsBothWaitForInFlightCallback) {
   ScheduledExecutor stopper2;
 
   Timer timer(&executor);
-  ASSERT_TRUE(timer.Create(0, 0, [&]() {
+  ASSERT_TRUE(timer.Create(0, [&]() {
     callback_started.Notify();
     allow_finish.WaitForNotification();
     completed.fetch_add(1, std::memory_order_seq_cst);
@@ -230,7 +230,7 @@ TEST(TimerTest, ReentrantStopFromCallbackDoesNotDeadlock) {
   ScheduledExecutor executor;
   Timer timer(&executor);
 
-  ASSERT_TRUE(timer.Create(0, 0, [&]() {
+  ASSERT_TRUE(timer.Create(0, [&]() {
     call_count.fetch_add(1, std::memory_order_seq_cst);
     EXPECT_FALSE(timer.Stop());
     stopped_in_callback.Notify();
@@ -254,7 +254,7 @@ TEST(TimerTest, ConcurrentStopWaitsForCallbackAfterReentrantStop) {
   Timer timer(&executor);
   DestroyTracker tracker(&capture_destroyed);
   ASSERT_TRUE(timer.Create(
-      0, 0,
+      0,
       [&, tracker = std::move(tracker)]() {
         EXPECT_FALSE(timer.Stop());
         reentrant_stop_done.Notify();
@@ -288,7 +288,7 @@ TEST(TimerTest, DestroyTimerFromCallbackDoesNotDeadlockOrUseAfterFree) {
   ScheduledExecutor executor;
   auto timer = std::make_unique<Timer>(&executor);
 
-  ASSERT_TRUE(timer->Create(0, 0, [&]() {
+  ASSERT_TRUE(timer->Create(0, [&]() {
     timer.reset();
     done.Notify();
   }));
@@ -328,7 +328,7 @@ TEST(TimerTest, ScheduledTaskAfterStopDoesNotInvokeCallback) {
   Timer timer(&executor);
   bool called = false;
 
-  ASSERT_TRUE(timer.Create(200, 0, [&]() { called = true; }));
+  ASSERT_TRUE(timer.Create(200, [&]() { called = true; }));
   EXPECT_FALSE(timer.Stop());
 
   executor.RunScheduledTask();
@@ -341,7 +341,7 @@ TEST(TimerTest, ScheduledTaskAfterDestroyDoesNotInvokeCallback) {
 
   {
     Timer timer(&executor);
-    ASSERT_TRUE(timer.Create(200, 0, [&]() { called = true; }));
+    ASSERT_TRUE(timer.Create(200, [&]() { called = true; }));
   }
 
   executor.RunScheduledTask();
@@ -362,7 +362,7 @@ TEST(TimerTest, ConcurrentDestroyAndCallbackStress) {
       timers.reserve(kTimersPerIteration);
       for (int i = 0; i < kTimersPerIteration; ++i) {
         auto timer = std::make_unique<Timer>(&executor);
-        ASSERT_TRUE(timer->Create(i % 3, 0, [&local_counter]() {
+        ASSERT_TRUE(timer->Create(i % 3, [&local_counter]() {
           // Only accessed from `executor`'s single worker thread while any
           // timer is live; `~Timer()` must wait before `local_counter` goes out
           // of scope.

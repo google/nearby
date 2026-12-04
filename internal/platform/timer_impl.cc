@@ -23,13 +23,9 @@
 
 namespace nearby {
 
-bool TimerImpl::Start(int delay, int period,
-                      absl::AnyInvocable<void()> callback) {
+bool TimerImpl::Start(int delay, absl::AnyInvocable<void()> callback) {
   if (delay < 0) {
     delay = 0;
-  }
-  if (period < 0) {
-    period = 0;
   }
   absl::MutexLock lock(mutex_);
   if (internal_timer_ != nullptr) {
@@ -38,7 +34,7 @@ bool TimerImpl::Start(int delay, int period,
   }
 
   internal_timer_ = api::ImplementationPlatform::CreateTimer();
-  if (!internal_timer_->Create(delay, period, std::move(callback))) {
+  if (!internal_timer_->Create(delay, std::move(callback))) {
     LOG(INFO) << "Failed to create timer.";
     internal_timer_ = nullptr;
     return false;
