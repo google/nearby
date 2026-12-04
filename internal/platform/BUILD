@@ -235,6 +235,7 @@ cc_library(
         "single_thread_executor.h",
         "system_clock.h",
         "thread_check_runnable.h",
+        "thread_checker.h",
         "timer.h",
         "timer_impl.h",
     ],
@@ -596,6 +597,22 @@ cc_test(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_absl//absl/types:variant",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "thread_checker_test",
+    srcs = ["thread_checker_test.cc"],
+    deps = [
+        ":base",
+        ":types",
+        "//internal/platform/implementation:platform_impl",
+        "//internal/platform/implementation:types",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
     ],
 )
