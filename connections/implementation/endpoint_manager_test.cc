@@ -24,6 +24,7 @@
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "testing/fuzzing/fuzztest.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -41,8 +42,8 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/runnable.h"
 #include "internal/platform/single_thread_executor.h"
-#include "internal/test/fake_single_thread_executor.h"
 
 namespace nearby::connections {
 namespace {
@@ -101,6 +102,74 @@ class TestEndpointManager : public EndpointManager {
   TestEndpointManager(EndpointChannelManager* manager,
                       std::unique_ptr<SingleThreadExecutor> serial_executor)
       : EndpointManager(manager, std::move(serial_executor)) {}
+};
+
+// A real SingleThreadExecutor whose worker thread can be paused until a named
+// task (such as "bring-down-endpoints" during ~EndpointManager) is posted.
+class PausableSingleThreadExecutor final : public SingleThreadExecutor {
+ public:
+  ~PausableSingleThreadExecutor() override {
+    Resume();
+    SingleThreadExecutor::Shutdown();
+  }
+
+  void Shutdown() override {
+    Resume();
+    SingleThreadExecutor::Shutdown();
+  }
+
+  void Pause() {
+    absl::Notification paused;
+    if (Execute("pause", [&paused, this]() {
+          paused.Notify();
+          resume_.WaitForNotification();
+        })) {
+      paused.WaitForNotification();
+    }
+  }
+
+  void ResumeOnTask(absl::string_view task_name) {
+    absl::MutexLock lock(mutex_);
+    resume_on_task_ = std::string(task_name);
+  }
+
+  using SingleThreadExecutor::Execute;
+  bool Execute(const std::string& name, Runnable&& runnable) override {
+    bool queued = SingleThreadExecutor::Execute(name, std::move(runnable));
+    bool should_resume = false;
+    {
+      absl::MutexLock lock(mutex_);
+      if (!resumed_ && !resume_on_task_.empty() && name == resume_on_task_) {
+        resumed_ = true;
+        resume_on_task_.clear();
+        should_resume = true;
+      }
+    }
+    if (should_resume) {
+      resume_.Notify();
+    }
+    return queued;
+  }
+
+ private:
+  void Resume() {
+    bool should_resume = false;
+    {
+      absl::MutexLock lock(mutex_);
+      if (!resumed_) {
+        resumed_ = true;
+        should_resume = true;
+      }
+    }
+    if (should_resume) {
+      resume_.Notify();
+    }
+  }
+
+  absl::Mutex mutex_;
+  bool resumed_ ABSL_GUARDED_BY(mutex_) = false;
+  std::string resume_on_task_ ABSL_GUARDED_BY(mutex_);
+  absl::Notification resume_;
 };
 
 class EndpointManagerTest : public ::testing::Test {
@@ -503,22 +572,15 @@ TEST_F(EndpointManagerTest,
 // means any pending tasks on the EndpointManager than use ClientProxy will
 // be using garbage memory, and cause crashes. This test enforces the fix.
 TEST_F(EndpointManagerTest, DisconnectEndpointDuringDestruction) {
-  // This test uses a `FakeSingleThreadExecutor` in order to control when
-  // tasks are executed in order to simulate the scenario where
-  // `DiscardEndpoint` is posted to the executor before the EndpointManager
-  // is destructed, and executed during it's destruction.
-  std::unique_ptr<SingleThreadExecutor> serial_executor =
-      std::make_unique<FakeSingleThreadExecutor>();
-  FakeSingleThreadExecutor* fake_serial_executor =
-      static_cast<FakeSingleThreadExecutor*>(serial_executor.get());
+  // Pause the serial executor so `DiscardEndpoint`'s queued task remains
+  // pending until `~EndpointManager()` sets `is_shutdown_` and posts
+  // `"bring-down-endpoints"`.
+  auto serial_executor = std::make_unique<PausableSingleThreadExecutor>();
+  PausableSingleThreadExecutor* pausable_executor = serial_executor.get();
   std::unique_ptr<EndpointManager> endpoint_manager =
       std::make_unique<TestEndpointManager>(&ecm_, std::move(serial_executor));
 
-  // DiscardEndpoint posts a task to the executor to run "discard-endpoint",
-  // however the `FakeSingleThreadExecutor` will not run this task
-  // immediately.
-  fake_serial_executor->SetRunExecutablesImmediately(
-      /*run_executables_immediately=*/false);
+  pausable_executor->Pause();
   endpoint_manager->DiscardEndpoint(client_.get(), endpoint_id_,
                                     DisconnectionReason::IO_ERROR);
 
@@ -526,28 +588,20 @@ TEST_F(EndpointManagerTest, DisconnectEndpointDuringDestruction) {
   client_.reset();
 
   // Simulate ServiceController destruction of EndpointManager by destroying
-  // `endpoint_manager`, and set the `FakeSingleThreadExecutor` to run
-  // executables on calls `Execute`. When `endpoint_manager` is destructed, it
-  // will block on calls to `Execute` to run all pending executables, notably
-  // "discard-endpoint" from above. However, "discard-endpoint" will have a
-  // reference to a destroyed ClientProxy.
+  // `endpoint_manager`, resuming the executor once `~EndpointManager()` posts
+  // "bring-down-endpoints" so the queued "discard-endpoint" task runs during
+  // destruction with a destroyed ClientProxy.
   //
-  // Expect no crash when "discard-endpoints" is executed during the
-  // destruction.
-  fake_serial_executor->SetRunExecutablesImmediately(
-      /*run_executables_immediately=*/true);
+  // Expect no crash when "discard-endpoint" is executed during the destruction.
+  pausable_executor->ResumeOnTask("bring-down-endpoints");
   endpoint_manager.reset();
 }
 
 TEST_F(EndpointManagerTest, ProcessDisconnectionFrameDuringDestruction) {
-  // This test uses a `FakeSingleThreadExecutor` in order to control when
-  // tasks are executed in order to simulate the scenario where
-  // "safe-to-disconnect" is posted to the executor before the EndpointManager
-  // is destructed, and executed during its destruction.
-  std::unique_ptr<SingleThreadExecutor> serial_executor =
-      std::make_unique<FakeSingleThreadExecutor>();
-  FakeSingleThreadExecutor* fake_serial_executor =
-      static_cast<FakeSingleThreadExecutor*>(serial_executor.get());
+  // Pause the serial executor after registration so "safe-to-disconnect" is
+  // queued before `EndpointManager` is destructed and runs during destruction.
+  auto serial_executor = std::make_unique<PausableSingleThreadExecutor>();
+  PausableSingleThreadExecutor* pausable_executor = serial_executor.get();
   std::unique_ptr<EndpointManager> endpoint_manager =
       std::make_unique<TestEndpointManager>(&ecm_, std::move(serial_executor));
 
@@ -593,30 +647,21 @@ TEST_F(EndpointManagerTest, ProcessDisconnectionFrameDuringDestruction) {
 
   SetSafeToDisconnect set_safe_to_disconnect_{true, 5};
 
-  fake_serial_executor->SetRunExecutablesImmediately(
-      /*run_executables_immediately=*/true);
   EXPECT_CALL(mock_listener_.initiated_cb, Call).Times(1);
-  ConnectionOptions connection_options{
-      .keep_alive_interval_millis = 0,
-      .keep_alive_timeout_millis = 0,
-  };
   endpoint_manager->RegisterEndpoint(
-      client_.get(), endpoint_id_, info_, connection_options,
+      client_.get(), endpoint_id_, info_, connection_options_,
       std::move(endpoint_channel), listener_, connection_token_);
 
   client_->SetRemoteSafeToDisconnectVersion(endpoint_id_, 5);
   ecm_.UpdateSafeToDisconnectForEndpoint(endpoint_id_, true);
 
-  // When ProcessDisconnectionFrame runs on the reader thread, it will post
-  // "safe-to-disconnect" to serial_executor. Because
-  // SetRunExecutablesImmediately is set to false after RegisterEndpoint
-  // completes, the task will remain queued on fake_serial_executor.
-  fake_serial_executor->SetRunExecutablesImmediately(
-      /*run_executables_immediately=*/false);
+  // Pause the serial executor so when ProcessDisconnectionFrame runs on the
+  // reader thread and posts "safe-to-disconnect", the task stays queued.
+  pausable_executor->Pause();
   read_latch.Notify();
 
   // Wait until ProcessDisconnectionFrame has processed the DISCONNECTION frame,
-  // posted "safe-to-disconnect" to fake_serial_executor, and written the ACK.
+  // posted "safe-to-disconnect" to serial_executor, and written the ACK.
   EXPECT_TRUE(
       write_latch.WaitForNotificationWithTimeout(absl::Milliseconds(1000)));
   EXPECT_TRUE(
@@ -627,16 +672,13 @@ TEST_F(EndpointManagerTest, ProcessDisconnectionFrameDuringDestruction) {
   client_.reset();
 
   // Simulate ServiceController destruction of EndpointManager by destroying
-  // `endpoint_manager`, and set the `FakeSingleThreadExecutor` to run
-  // executables on calls `Execute`. When `endpoint_manager` is destructed, it
-  // will block on calls to `Execute` to run all pending executables, notably
-  // "safe-to-disconnect" from above. However, "safe-to-disconnect" will have a
-  // reference to a destroyed ClientProxy.
+  // `endpoint_manager`, resuming the executor once `~EndpointManager()` posts
+  // "bring-down-endpoints" so the queued "safe-to-disconnect" task runs during
+  // destruction with a destroyed ClientProxy.
   //
   // Expect no crash when "safe-to-disconnect" is executed during the
   // destruction.
-  fake_serial_executor->SetRunExecutablesImmediately(
-      /*run_executables_immediately=*/true);
+  pausable_executor->ResumeOnTask("bring-down-endpoints");
   endpoint_manager.reset();
 }
 
