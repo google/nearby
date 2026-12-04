@@ -329,6 +329,7 @@ cc_library(
     hdrs = ["thread_timer.h"],
     visibility = [
         "//:__subpackages__",
+        "//location/nearby/cpp:__subpackages__",
     ],
     deps = [
         ":logging",
