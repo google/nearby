@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,8 +32,10 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "internal/base/file_path.h"
 #include "internal/base/files.h"
 #include "internal/network/url.h"
@@ -129,6 +132,12 @@ class OutgoingShareSessionTest : public ::testing::Test {
         .Build();
   }
 
+  template <typename Fn>
+  void RunOnServiceThread(Fn&& fn) {
+    fake_task_runner_.Execute(std::forward<Fn>(fn));
+    fake_task_runner_.Sync();
+  }
+
   bool InitSendAttachments(
       std::unique_ptr<AttachmentContainer> attachment_container) {
     InSequence seq;
@@ -140,7 +149,12 @@ class OutgoingShareSessionTest : public ::testing::Test {
                 Log(Matcher<const SharingLog&>(
                     AllOf((HasCategory(EventCategory::SENDING_EVENT),
                            HasEventType(EventType::DESCRIBE_ATTACHMENTS))))));
-    return session_.InitiateSendAttachments(std::move(attachment_container));
+    bool result = false;
+    RunOnServiceThread([&]() {
+      result =
+          session_.InitiateSendAttachments(std::move(attachment_container));
+    });
+    return result;
   }
 
   void ConnectionSuccess(NearbyConnection* connection) {
@@ -152,12 +166,102 @@ class OutgoingShareSessionTest : public ::testing::Test {
     EXPECT_CALL(transfer_metadata_callback_,
                 Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
                               Not(IsFinalStatus()))));
-    session_.Connect(/*endpoint_info=*/{}, proto::DataUsage::ONLINE_DATA_USAGE,
-                     /*disable_wifi_hotspot=*/false,
-                     [](absl::string_view endpoint_id,
-                        NearbyConnection* connection, Status status) {});
-    EXPECT_THAT(session_.OnConnectResult(connection, Status::kSuccess),
-                IsTrue());
+    RunOnServiceThread([&]() {
+      session_.Connect(/*endpoint_info=*/{},
+                       proto::DataUsage::ONLINE_DATA_USAGE,
+                       /*disable_wifi_hotspot=*/false,
+                       [](absl::string_view endpoint_id,
+                          NearbyConnection* connection, Status status) {});
+      EXPECT_THAT(session_.OnConnectResult(connection, Status::kSuccess),
+                  IsTrue());
+    });
+  }
+
+  void Connect(std::vector<uint8_t> endpoint_info,
+               nearby::sharing::proto::DataUsage data_usage,
+               bool disable_wifi_hotspot,
+               std::function<void(absl::string_view endpoint_id,
+                                  NearbyConnection* connection, Status status)>
+                   callback) {
+    RunOnServiceThread([&]() {
+      session_.Connect(std::move(endpoint_info), data_usage,
+                       disable_wifi_hotspot, std::move(callback));
+    });
+  }
+
+  bool OnConnectResult(NearbyConnection* connection, Status status) {
+    bool result = false;
+    RunOnServiceThread(
+        [&]() { result = session_.OnConnectResult(connection, status); });
+    return result;
+  }
+
+  bool SendIntroduction(std::function<void()> timeout_callback) {
+    bool result = false;
+    RunOnServiceThread([&]() {
+      result = session_.SendIntroduction(std::move(timeout_callback));
+    });
+    return result;
+  }
+
+  std::optional<TransferMetadata::Status> HandleConnectionResponse(
+      bool is_timeout, std::optional<ConnectionResponseFrame> response) {
+    std::optional<TransferMetadata::Status> result;
+    RunOnServiceThread([&]() {
+      result =
+          session_.HandleConnectionResponse(is_timeout, std::move(response));
+    });
+    return result;
+  }
+
+  bool AcceptTransfer(
+      std::function<void(bool is_timeout,
+                         std::optional<ConnectionResponseFrame>)>
+          response_callback) {
+    bool result = false;
+    RunOnServiceThread([&]() {
+      result = session_.AcceptTransfer(std::move(response_callback));
+    });
+    return result;
+  }
+
+  void SendPayloads(
+      std::function<void(bool is_timeout, std::optional<V1Frame> frame)>
+          frame_read_callback,
+      std::function<void()> payload_transfer_update_callback) {
+    RunOnServiceThread([&]() {
+      session_.SendPayloads(std::move(frame_read_callback),
+                            std::move(payload_transfer_update_callback));
+    });
+  }
+
+  std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>
+  payload_tracker() {
+    std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener> result;
+    RunOnServiceThread([&]() { result = session_.payload_tracker(); });
+    return result;
+  }
+
+  void SendNextPayload() {
+    RunOnServiceThread([&]() { session_.SendNextPayload(); });
+  }
+
+  void DelayComplete(const TransferMetadata& complete_metadata) {
+    RunOnServiceThread([&]() { session_.DelayComplete(complete_metadata); });
+  }
+
+  void StartPeerBinding(
+      std::string binding_id, BindingRequest::Type binding_type,
+      absl::Span<const std::string> cert_ids,
+      absl::AnyInvocable<void(const BindingResponse&)> callback) {
+    RunOnServiceThread([&]() {
+      session_.StartPeerBinding(std::move(binding_id), binding_type, cert_ids,
+                                std::move(callback));
+    });
+  }
+
+  void SendAttachmentsCompleted(const TransferMetadata& metadata) {
+    RunOnServiceThread([&]() { session_.SendAttachmentsCompleted(metadata); });
   }
 
  protected:
@@ -274,7 +378,7 @@ TEST_F(OutgoingShareSessionTest, ConnectNoDisableWifiHotspot) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
                             Not(IsFinalStatus()))));
-  session_.Connect(
+  Connect(
       endpoint_info, nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
       /*disable_wifi_hotspot=*/false,
       [&nearby_connection](absl::string_view endpoint_id,
@@ -305,7 +409,7 @@ TEST_F(OutgoingShareSessionTest, ConnectDisableWifiHotspot) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
                             Not(IsFinalStatus()))));
-  session_.Connect(
+  Connect(
       endpoint_info, nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
       /*disable_wifi_hotspot=*/true,
       [&nearby_connection](absl::string_view endpoint_id,
@@ -334,7 +438,7 @@ TEST_F(OutgoingShareSessionTest, OnConnectResultSuccessLogsSessionDuration) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
                             Not(IsFinalStatus()))));
-  session_.Connect(
+  Connect(
       endpoint_info, nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
       /*disable_wifi_hotspot=*/false,
       [&nearby_connection](absl::string_view endpoint_id,
@@ -353,7 +457,7 @@ TEST_F(OutgoingShareSessionTest, OnConnectResultSuccessLogsSessionDuration) {
                  ProtoField<"establish_connection", "status">(
                      EstablishConnectionStatus::CONNECTION_STATUS_SUCCESS))))));
 
-  EXPECT_THAT(session_.OnConnectResult(&nearby_connection, Status::kSuccess),
+  EXPECT_THAT(OnConnectResult(&nearby_connection, Status::kSuccess),
               IsTrue());
 }
 
@@ -365,7 +469,7 @@ TEST_F(OutgoingShareSessionTest, OnConnectResultFailureLogsSessionDuration) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
                             Not(IsFinalStatus()))));
-  session_.Connect(endpoint_info,
+  Connect(endpoint_info,
                    nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
                    /*disable_wifi_hotspot=*/false,
                    [](absl::string_view endpoint_id,
@@ -385,7 +489,7 @@ TEST_F(OutgoingShareSessionTest, OnConnectResultFailureLogsSessionDuration) {
                             IsFinalStatus())));
 
   EXPECT_THAT(
-      session_.OnConnectResult(/*connection=*/nullptr, Status::kTimeout),
+      OnConnectResult(/*connection=*/nullptr, Status::kTimeout),
       IsFalse());
 }
 
@@ -410,7 +514,7 @@ TEST_F(OutgoingShareSessionTest, SendIntroductionSuccess) {
         frame_data = std::move(payload->content.bytes_payload.bytes);
       });
 
-  EXPECT_THAT(session_.SendIntroduction([]() {}), IsTrue());
+  EXPECT_THAT(SendIntroduction([]() {}), IsTrue());
 
   Frame frame;
   ASSERT_THAT(frame.ParseFromArray(frame_data.data(), frame_data.size()),
@@ -479,7 +583,7 @@ TEST_F(OutgoingShareSessionTest, SendIntroductionTimeout) {
                              SharingUseCase::USE_CASE_NEARBY_SHARE))))));
 
   bool accept_timeout_called = false;
-  EXPECT_THAT(session_.SendIntroduction(
+  EXPECT_THAT(SendIntroduction(
                   [&accept_timeout_called]() { accept_timeout_called = true; }),
               IsTrue());
 
@@ -508,7 +612,7 @@ TEST_F(OutgoingShareSessionTest, SendIntroductionTimeoutCancelled) {
                              SharingUseCase::USE_CASE_NEARBY_SHARE))))));
 
   bool accept_timeout_called = false;
-  EXPECT_THAT(session_.SendIntroduction(
+  EXPECT_THAT(SendIntroduction(
                   [&accept_timeout_called]() { accept_timeout_called = true; }),
               IsTrue());
   ConnectionResponseFrame response;
@@ -517,7 +621,7 @@ TEST_F(OutgoingShareSessionTest, SendIntroductionTimeoutCancelled) {
               Call(_, HasStatus(TransferMetadata::Status::kInProgress)));
 
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/false, response);
+      HandleConnectionResponse(/*is_timeout=*/false, response);
   EXPECT_THAT(status.has_value(), IsFalse());
 
   fake_clock_.FastForward(absl::Seconds(60));
@@ -527,7 +631,7 @@ TEST_F(OutgoingShareSessionTest, SendIntroductionTimeoutCancelled) {
 }
 
 TEST_F(OutgoingShareSessionTest, AcceptTransferNotConnected) {
-  EXPECT_THAT(session_.AcceptTransfer(
+  EXPECT_THAT(AcceptTransfer(
                   [](bool, std::optional<ConnectionResponseFrame>) {}),
               IsFalse());
 }
@@ -537,7 +641,7 @@ TEST_F(OutgoingShareSessionTest, AcceptTransferNotReady) {
   session_.set_session_id(1234);
   ConnectionSuccess(&connection);
 
-  EXPECT_THAT(session_.AcceptTransfer(
+  EXPECT_THAT(AcceptTransfer(
                   [](bool, std::optional<ConnectionResponseFrame>) {}),
               IsFalse());
 }
@@ -560,13 +664,13 @@ TEST_F(OutgoingShareSessionTest, AcceptTransferSuccess) {
                          ProtoField<"event_metadata", "use_case">(
                              SharingUseCase::USE_CASE_NEARBY_SHARE))))));
 
-  EXPECT_THAT(session_.SendIntroduction([]() {}), IsTrue());
+  EXPECT_THAT(SendIntroduction([]() {}), IsTrue());
   EXPECT_CALL(
       transfer_metadata_callback_,
       Call(_, HasStatus(TransferMetadata::Status::kAwaitingRemoteAcceptance)));
 
   bool connection_response_received = false;
-  EXPECT_THAT(session_.AcceptTransfer(
+  EXPECT_THAT(AcceptTransfer(
                   [&connection_response_received](
                       bool, std::optional<ConnectionResponseFrame>) {
                     connection_response_received = true;
@@ -591,7 +695,7 @@ TEST_F(OutgoingShareSessionTest, AcceptTransferSuccess) {
 
 TEST_F(OutgoingShareSessionTest, HandleConnectionResponseEmptyResponseFailed) {
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/false, std::nullopt);
+      HandleConnectionResponse(/*is_timeout=*/false, std::nullopt);
 
   ASSERT_THAT(status.has_value(), IsTrue());
   EXPECT_THAT(status.value(), Eq(TransferMetadata::Status::kFailed));
@@ -600,7 +704,7 @@ TEST_F(OutgoingShareSessionTest, HandleConnectionResponseEmptyResponseFailed) {
 TEST_F(OutgoingShareSessionTest,
        HandleConnectionResponseEmptyResponseTimedOut) {
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/true, std::nullopt);
+      HandleConnectionResponse(/*is_timeout=*/true, std::nullopt);
 
   ASSERT_THAT(status.has_value(), IsTrue());
   EXPECT_THAT(status.value(), Eq(TransferMetadata::Status::kTimedOut));
@@ -610,7 +714,7 @@ TEST_F(OutgoingShareSessionTest, HandleConnectionResponseRejectResponse) {
   ConnectionResponseFrame response;
   response.set_status(ConnectionResponseFrame::REJECT);
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/false, response);
+      HandleConnectionResponse(/*is_timeout=*/false, response);
 
   ASSERT_THAT(status.has_value(), IsTrue());
   EXPECT_THAT(status.value(), Eq(TransferMetadata::Status::kRejected));
@@ -621,7 +725,7 @@ TEST_F(OutgoingShareSessionTest,
   ConnectionResponseFrame response;
   response.set_status(ConnectionResponseFrame::NOT_ENOUGH_SPACE);
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/false, response);
+      HandleConnectionResponse(/*is_timeout=*/false, response);
 
   ASSERT_THAT(status.has_value(), IsTrue());
   EXPECT_THAT(status.value(), Eq(TransferMetadata::Status::kNotEnoughSpace));
@@ -632,7 +736,7 @@ TEST_F(OutgoingShareSessionTest,
   ConnectionResponseFrame response;
   response.set_status(ConnectionResponseFrame::UNSUPPORTED_ATTACHMENT_TYPE);
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/false, response);
+      HandleConnectionResponse(/*is_timeout=*/false, response);
 
   ASSERT_THAT(status.has_value(), IsTrue());
   EXPECT_THAT(status.value(),
@@ -643,7 +747,7 @@ TEST_F(OutgoingShareSessionTest, HandleConnectionResponseTimeoutResponse) {
   ConnectionResponseFrame response;
   response.set_status(ConnectionResponseFrame::TIMED_OUT);
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/true, response);
+      HandleConnectionResponse(/*is_timeout=*/true, response);
 
   ASSERT_THAT(status.has_value(), IsTrue());
   EXPECT_THAT(status.value(), Eq(TransferMetadata::Status::kTimedOut));
@@ -659,7 +763,7 @@ TEST_F(OutgoingShareSessionTest, HandleConnectionResponseAcceptResponse) {
               Call(_, HasStatus(TransferMetadata::Status::kInProgress)));
 
   std::optional<TransferMetadata::Status> status =
-      session_.HandleConnectionResponse(/*is_timeout=*/false, response);
+      HandleConnectionResponse(/*is_timeout=*/false, response);
 
   ASSERT_THAT(status.has_value(), IsFalse());
 }
@@ -691,10 +795,10 @@ TEST_F(OutgoingShareSessionTest, SendPayloads) {
   NearbyConnectionImpl connection(device_info_);
   ConnectionSuccess(&connection);
 
-  session_.SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {},
+  SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {},
                         payload_transder_update_callback.AsStdFunction());
 
-  auto payload_listener = session_.payload_tracker().lock();
+  auto payload_listener = payload_tracker().lock();
   EXPECT_THAT(payload_listener, IsTrue());
 }
 
@@ -729,10 +833,10 @@ TEST_F(OutgoingShareSessionTest, SendPayloadsSetsAdvancedProtectionFlags) {
   ConnectionSuccess(&connection);
 
   session_.SetAdvancedProtectionStatus(/*advanced_protection_enabled=*/true);
-  session_.SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {},
+  SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {},
                         payload_transder_update_callback.AsStdFunction());
 
-  auto payload_listener = session_.payload_tracker().lock();
+  auto payload_listener = payload_tracker().lock();
   EXPECT_THAT(payload_listener, IsTrue());
 }
 
@@ -766,7 +870,7 @@ TEST_F(OutgoingShareSessionTest, SendNextPayload) {
   NearbyConnectionImpl connection(device_info_);
   ConnectionSuccess(&connection);
 
-  session_.SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {},
+  SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {},
                         payload_transder_update_callback.AsStdFunction());
 
   EXPECT_CALL(send_payload_callback, Call(_, _))
@@ -776,7 +880,7 @@ TEST_F(OutgoingShareSessionTest, SendNextPayload) {
               std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>) {
             payload->id = session_.attachment_payload_map().at(text1_.id());
           });
-  session_.SendNextPayload();
+  SendNextPayload();
 
   EXPECT_CALL(send_payload_callback, Call(_, _))
       .WillOnce(
@@ -785,7 +889,7 @@ TEST_F(OutgoingShareSessionTest, SendNextPayload) {
               std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>) {
             payload->id = session_.attachment_payload_map().at(text2_.id());
           });
-  session_.SendNextPayload();
+  SendNextPayload();
 
   EXPECT_CALL(send_payload_callback, Call(_, _))
       .WillOnce(
@@ -794,7 +898,7 @@ TEST_F(OutgoingShareSessionTest, SendNextPayload) {
               std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>) {
             payload->id = session_.attachment_payload_map().at(wifi1_.id());
           });
-  session_.SendNextPayload();
+  SendNextPayload();
 }
 
 TEST_F(OutgoingShareSessionTest, DelayCompleteReceiverDisconnect) {
@@ -808,7 +912,7 @@ TEST_F(OutgoingShareSessionTest, DelayCompleteReceiverDisconnect) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, HasStatus(TransferMetadata::Status::kInProgress)));
 
-  session_.DelayComplete(complete_metadata);
+  DelayComplete(complete_metadata);
 
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, HasStatus(TransferMetadata::Status::kComplete)));
@@ -831,7 +935,7 @@ TEST_F(OutgoingShareSessionTest, DelayCompleteDisconnectTimeout) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
                             Not(IsFinalStatus()))));
-  session_.Connect(endpoint_info,
+  Connect(endpoint_info,
                    nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
                    /*disable_wifi_hotspot=*/false,
                    [&](absl::string_view endpoint_id,
@@ -847,7 +951,7 @@ TEST_F(OutgoingShareSessionTest, DelayCompleteDisconnectTimeout) {
   EXPECT_CALL(transfer_metadata_callback_,
               Call(_, HasStatus(TransferMetadata::Status::kInProgress)));
 
-  session_.DelayComplete(complete_metadata);
+  DelayComplete(complete_metadata);
   // Fast forward to the disconnection timeout.
   fake_clock_.FastForward(absl::Seconds(60));
   fake_task_runner_.SyncWithTimeout(absl::Milliseconds(100));
@@ -868,9 +972,11 @@ TEST_F(OutgoingShareSessionTest, UpdateSessionForDedupWithCertificate) {
   share_target2.id = session_.share_target().id;
   EXPECT_THAT(session_.share_target(), Not(Eq(share_target2)));
 
-  session_.UpdateSessionForDedup(share_target2,
-                                 GetNearbyShareTestDecryptedPublicCertificate(),
-                                 "test_update_endpoint_id");
+  RunOnServiceThread([&]() {
+    session_.UpdateSessionForDedup(
+        share_target2, GetNearbyShareTestDecryptedPublicCertificate(),
+        "test_update_endpoint_id");
+  });
 
   EXPECT_THAT(session_.share_target(), Eq(share_target2));
   EXPECT_TRUE(session_.certificate().has_value());
@@ -889,8 +995,10 @@ TEST_F(OutgoingShareSessionTest, UpdateSessionForDedupWithoutCertificate) {
   share_target2.id = session_.share_target().id;
   EXPECT_THAT(session_.share_target(), Not(Eq(share_target2)));
 
-  session_.UpdateSessionForDedup(share_target2, std::nullopt,
-                                 "test_update_endpoint_id");
+  RunOnServiceThread([&]() {
+    session_.UpdateSessionForDedup(share_target2, std::nullopt,
+                                   "test_update_endpoint_id");
+  });
 
   EXPECT_THAT(session_.share_target(), Eq(share_target2));
   // Certificate is cleared.
@@ -915,8 +1023,10 @@ TEST_F(OutgoingShareSessionTest,
   share_target2.id = session_.share_target().id;
   EXPECT_THAT(session_.share_target(), Not(Eq(share_target2)));
 
-  session_.UpdateSessionForDedup(share_target2, std::nullopt,
-                                 "test_update_endpoint_id");
+  RunOnServiceThread([&]() {
+    session_.UpdateSessionForDedup(share_target2, std::nullopt,
+                                   "test_update_endpoint_id");
+  });
 
   EXPECT_THAT(session_.share_target(), Eq(share_target2));
   EXPECT_TRUE(session_.certificate().has_value());
@@ -958,7 +1068,7 @@ TEST_F(OutgoingShareSessionTest, StartPeerBindingSuccess) {
                  HasUsage(ShareSessionUsage::kPairing))));
 
   BindingResponse binding_response;
-  session_.StartPeerBinding(
+  StartPeerBinding(
       "test_binding_id", BindingRequest::FILESYNC, {"cert_id_1", "cert_id_2"},
       [&binding_response](const BindingResponse& response) {
         binding_response = response;
@@ -1027,7 +1137,7 @@ TEST_F(OutgoingShareSessionTest, StartPeerBindingTimeout) {
                  HasUsage(ShareSessionUsage::kPairing))));
 
   BindingResponse binding_response;
-  session_.StartPeerBinding(
+  StartPeerBinding(
       "test_binding_id", BindingRequest::FILESYNC, {},
       [&binding_response](const BindingResponse& response) {
         binding_response = response;
@@ -1075,7 +1185,7 @@ TEST_F(OutgoingShareSessionTest, StartPeerBindingFailure) {
                  HasUsage(ShareSessionUsage::kPairing))));
 
   BindingResponse binding_response;
-  session_.StartPeerBinding(
+  StartPeerBinding(
       "test_binding_id", BindingRequest::FILESYNC, {},
       [&binding_response](const BindingResponse& response) {
         binding_response = response;
@@ -1122,7 +1232,7 @@ TEST_F(OutgoingShareSessionTest,
       TransferMetadataBuilder()
           .set_status(TransferMetadata::Status::kFailed)
           .build();
-  session_.SendAttachmentsCompleted(failed_metadata);
+  SendAttachmentsCompleted(failed_metadata);
 }
 
 }  // namespace
