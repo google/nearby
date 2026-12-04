@@ -91,6 +91,7 @@ void MediumEnvironment::Stop() {
     Sync(false);
     ble_l2cap_available_.store(false, std::memory_order_relaxed);
     absl::MutexLock lock(mutex_);
+    fail_ble_start_scanning_ = false;
     if (config_.use_simulated_clock) {
       simulated_clock_.reset();
     }
@@ -112,6 +113,7 @@ void MediumEnvironment::Reset() {
       absl::MutexLock lock(mutex_);
       wifi_direct_mediums_.clear();
       wifi_hotspot_mediums_.clear();
+      fail_ble_start_scanning_ = false;
     }
     use_valid_peer_connection_ = true;
     peer_connection_latency_ = absl::ZeroDuration();
@@ -1438,6 +1440,16 @@ void MediumEnvironment::SetFailWifiDirectListenForService(bool fail) {
 
 bool MediumEnvironment::ShouldFailWifiDirectListenForService() const {
   return fail_wifi_direct_listen_for_service_;
+}
+
+void MediumEnvironment::SetFailBleStartScanning(bool fail) {
+  absl::MutexLock lock(mutex_);
+  fail_ble_start_scanning_ = fail;
+}
+
+bool MediumEnvironment::ShouldFailBleStartScanning() const {
+  absl::MutexLock lock(mutex_);
+  return fail_ble_start_scanning_;
 }
 
 }  // namespace nearby
