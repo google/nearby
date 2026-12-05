@@ -54,6 +54,7 @@
 #include "internal/platform/clock.h"
 #include "internal/platform/implementation/device_info.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/thread_timer.h"
 #include "proto/sharing_enums.pb.h"
 #include "sharing/advertisement.h"
@@ -275,6 +276,7 @@ NearbySharingServiceImpl::NearbySharingServiceImpl(
     std::unique_ptr<NearbyConnectionsManager> nearby_connections_manager,
     analytics::AnalyticsRecorder* analytics_recorder, bool supports_file_sync)
     : service_thread_(std::move(service_thread)),
+      thread_checker_(*service_thread_),
       context_(context),
       device_info_(sharing_platform.GetDeviceInfo()),
       preference_manager_(sharing_platform.GetPreferenceManager()),
@@ -331,6 +333,7 @@ NearbySharingServiceImpl::NearbySharingServiceImpl(
 }
 
 void NearbySharingServiceImpl::Start() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   certificate_manager_->AddObserver(this);
   context_->GetConnectivityManager()->RegisterLanListener(
       kConnectionListenerName, [this](bool is_lan_connected) {
@@ -378,6 +381,7 @@ void NearbySharingServiceImpl::Shutdown(
 }
 
 void NearbySharingServiceImpl::DoShutdown() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (IsShuttingDown()) {
     return;
   }
@@ -417,6 +421,7 @@ bool NearbySharingServiceImpl::IsShuttingDown() {
 }
 
 void NearbySharingServiceImpl::Cleanup() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   SetInHighVisibility(false);
 
   endpoint_discovery_events_ = {};
@@ -810,6 +815,7 @@ void NearbySharingServiceImpl::SendAttachments(
 NearbySharingService::StatusCodes
 NearbySharingServiceImpl::ConnectOutgoingSessionOnServiceThread(
     OutgoingShareSession& session) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   // Outgoing connections always announces with contacts visibility.
   std::optional<std::vector<uint8_t>> endpoint_info =
       CreateEndpointInfo(DeviceVisibility::DEVICE_VISIBILITY_ALL_CONTACTS,
@@ -835,6 +841,7 @@ NearbySharingServiceImpl::ConnectOutgoingSessionOnServiceThread(
 
 bool NearbySharingServiceImpl::OutgoingSessionAccept(
     OutgoingShareSession& session) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   return session.AcceptTransfer(
       [this,
        is_shutting_down = std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
@@ -949,6 +956,7 @@ void NearbySharingServiceImpl::DoCancel(
     int64_t share_target_id,
     std::function<void(StatusCodes status_codes)> status_codes_callback,
     bool is_initiator_of_cancellation) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   ShareSession* session = GetShareSession(share_target_id);
   if (session == nullptr) {
     LOG(WARNING) << __func__ << ": Cancel invoked for unknown share target";
@@ -1083,6 +1091,10 @@ void NearbySharingServiceImpl::OnIncomingConnection(
     absl::string_view endpoint_id, absl::Span<const uint8_t> endpoint_info,
     NearbyConnection* connection) {
   DCHECK(connection);
+  // TODO(ftsui): Dispatch onto service_thread_ via
+  // RunOnNearbySharingServiceThread so ThreadChecker can be enabled on
+  // CreateIncomingShareSession, OnIncomingAdvertisementDecoded, and
+  // IncomingShareSession::OnConnected.
 
   app_info_->SetActiveFlag();
 
@@ -1103,6 +1115,8 @@ void NearbySharingServiceImpl::OnIncomingConnection(
   session.set_session_id(analytics_recorder_.GenerateNextId());
   session.OnConnected(connection);
   connection->SetDisconnectionListener([this, placeholder_share_target_id]() {
+    // TODO(ftsui): Dispatch onto service_thread_ so ThreadChecker can be
+    // enabled on OnConnectionDisconnected.
     OnConnectionDisconnected(placeholder_share_target_id);
   });
 
@@ -1115,6 +1129,7 @@ void NearbySharingServiceImpl::OnIncomingConnection(
 NearbySharingService::StatusCodes
 NearbySharingServiceImpl::InternalUnregisterSendSurface(
     TransferUpdateCallback* transfer_callback) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   DCHECK(transfer_callback);
   LOG(INFO) << __func__ << ": UnregisterSendSurface is called"
             << ", transfer_callback: " << transfer_callback;
@@ -1178,6 +1193,7 @@ NearbySharingServiceImpl::InternalUnregisterSendSurface(
 NearbySharingService::StatusCodes
 NearbySharingServiceImpl::InternalUnregisterReceiveSurface(
     TransferUpdateCallback* transfer_callback) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   DCHECK(transfer_callback);
 
   LOG(INFO) << __func__ << ": UnregisterReceiveSurface is called"
@@ -1506,6 +1522,7 @@ void NearbySharingServiceImpl::HardwareErrorReported(
 }
 
 BlockedVendorId NearbySharingServiceImpl::GetReceivingVendorId() const {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   // Prefer a vendor ID provided by a foreground surface.
   auto fg_vendor_it =
       std::find_if(foreground_receive_callbacks_map_.begin(),
@@ -1530,6 +1547,7 @@ BlockedVendorId NearbySharingServiceImpl::GetReceivingVendorId() const {
 }
 
 BlockedVendorId NearbySharingServiceImpl::GetSendingVendorId() const {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   // Prefer a vendor ID provided by a foreground surface.
   auto fg_vendor_it = std::find_if(
       foreground_send_surface_map_.begin(), foreground_send_surface_map_.end(),
@@ -1552,6 +1570,7 @@ BlockedVendorId NearbySharingServiceImpl::GetSendingVendorId() const {
 }
 
 bool NearbySharingServiceImpl::GetDisableWifiHotspotState() const {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   for (const auto& it : foreground_send_surface_map_) {
     if (it.second.disable_wifi_hotspot()) {
       return true;
@@ -1563,6 +1582,7 @@ bool NearbySharingServiceImpl::GetDisableWifiHotspotState() const {
 absl::flat_hash_map<TransferUpdateCallback*, BlockedVendorId>&
 NearbySharingServiceImpl::GetReceiveCallbacksMapFromState(
     ReceiveSurfaceState state) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   switch (state) {
     case ReceiveSurfaceState::kForeground:
       return foreground_receive_callbacks_map_;
@@ -1575,6 +1595,7 @@ NearbySharingServiceImpl::GetReceiveCallbacksMapFromState(
 
 bool NearbySharingServiceImpl::IsVisibleInBackground(
     DeviceVisibility visibility) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   return visibility != DeviceVisibility::DEVICE_VISIBILITY_HIDDEN &&
          visibility != DeviceVisibility::DEVICE_VISIBILITY_UNSPECIFIED;
 }
@@ -1583,6 +1604,7 @@ std::optional<std::vector<uint8_t>>
 NearbySharingServiceImpl::CreateEndpointInfo(
     DeviceVisibility visibility,
     const std::optional<std::string>& device_name) const {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   std::vector<uint8_t> salt;
   std::vector<uint8_t> encrypted_key;
 
@@ -1625,6 +1647,7 @@ NearbySharingServiceImpl::CreateEndpointInfo(
 }
 
 void NearbySharingServiceImpl::StartFastInitiationAdvertising() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": Starting fast initiation advertising.";
 
   if (nearby_fast_initiation_->IsAdvertising()) {
@@ -1642,14 +1665,17 @@ void NearbySharingServiceImpl::StartFastInitiationAdvertising() {
 }
 
 void NearbySharingServiceImpl::OnStartFastInitiationAdvertising() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": Started fast initiation advertising.";
 }
 
 void NearbySharingServiceImpl::OnStartFastInitiationAdvertisingError() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   LOG(ERROR) << __func__ << ": Failed to start fast initiation advertising.";
 }
 
 void NearbySharingServiceImpl::StopFastInitiationAdvertising() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": Stopping fast initiation advertising.";
 
   if (!nearby_fast_initiation_->IsAdvertising()) {
@@ -1661,6 +1687,7 @@ void NearbySharingServiceImpl::StopFastInitiationAdvertising() {
 }
 
 void NearbySharingServiceImpl::OnStopFastInitiationAdvertising() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": Stopped fast initiation advertising";
 }
 
@@ -1672,6 +1699,7 @@ void NearbySharingServiceImpl::OnStopFastInitiationAdvertising() {
 // endpoint-discovered event.
 void NearbySharingServiceImpl::AddEndpointDiscoveryEvent(
     std::function<void()> event) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   endpoint_discovery_events_.push(std::move(event));
   if (endpoint_discovery_events_.size() == 1u) {
     auto discovery_event = std::move(endpoint_discovery_events_.front());
@@ -1682,6 +1710,7 @@ void NearbySharingServiceImpl::AddEndpointDiscoveryEvent(
 void NearbySharingServiceImpl::HandleEndpointDiscovered(
     absl::Time start_time, absl::string_view endpoint_id,
     absl::Span<const uint8_t> endpoint_info) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": endpoint_id=" << endpoint_id
           << ", endpoint_info=" << nearby::utils::HexEncode(endpoint_info)
           << " time: " << start_time;
@@ -1736,6 +1765,7 @@ void NearbySharingServiceImpl::HandleEndpointDiscovered(
 
 void NearbySharingServiceImpl::HandleEndpointLost(
     absl::string_view endpoint_id) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": endpoint_id=" << endpoint_id
           << " time: " << context_->GetClock()->Now();
 
@@ -1757,6 +1787,7 @@ void NearbySharingServiceImpl::HandleEndpointLost(
 }
 
 void NearbySharingServiceImpl::FinishEndpointDiscoveryEvent() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   DCHECK(!endpoint_discovery_events_.empty());
   DCHECK(endpoint_discovery_events_.front() == nullptr);
   endpoint_discovery_events_.pop();
@@ -1771,6 +1802,7 @@ void NearbySharingServiceImpl::FinishEndpointDiscoveryEvent() {
 
 void NearbySharingServiceImpl::LogShareTargetDiscovered(
     const ShareTarget& share_target) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   analytics_recorder_.NewDiscoverShareTarget(
       share_target, scanning_session_id_,
       absl::ToInt64Milliseconds(context_->GetClock()->Now() -
@@ -1784,6 +1816,7 @@ void NearbySharingServiceImpl::LogShareTargetDiscovered(
 
 void NearbySharingServiceImpl::NotifyShareTargetDiscovered(
     const ShareTarget& share_target) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   for (auto& entry : foreground_send_surface_map_) {
     entry.second.OnShareTargetDiscovered(share_target);
   }
@@ -1794,6 +1827,7 @@ void NearbySharingServiceImpl::NotifyShareTargetDiscovered(
 
 void NearbySharingServiceImpl::NotifyShareTargetUpdated(
     const ShareTarget& share_target) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   for (auto& entry : foreground_send_surface_map_) {
     entry.second.OnShareTargetUpdated(share_target);
   }
@@ -1804,6 +1838,7 @@ void NearbySharingServiceImpl::NotifyShareTargetUpdated(
 
 void NearbySharingServiceImpl::NotifyShareTargetLost(
     const ShareTarget& share_target) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   for (auto& entry : foreground_send_surface_map_) {
     entry.second.OnShareTargetLost(share_target);
   }
@@ -1816,6 +1851,7 @@ void NearbySharingServiceImpl::OnOutgoingDecryptedCertificate(
     absl::string_view endpoint_id, absl::Span<const uint8_t> endpoint_info,
     const Advertisement& advertisement,
     std::optional<NearbyShareDecryptedPublicCertificate> certificate) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   // The certificate provides the device name, in order to create a ShareTarget
   // to represent this remote device.
   std::optional<ShareTarget> share_target =
@@ -1850,6 +1886,8 @@ void NearbySharingServiceImpl::OnOutgoingDecryptedCertificate(
 
 void NearbySharingServiceImpl::ScheduleCertificateDownloadDuringDiscovery(
     size_t attempt_count) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnStartDiscoveryResult runs on service_thread_.
   if (attempt_count >= kMaxCertificateDownloadsDuringDiscovery) {
     return;
   }
@@ -1863,6 +1901,7 @@ void NearbySharingServiceImpl::ScheduleCertificateDownloadDuringDiscovery(
 
 void NearbySharingServiceImpl::OnCertificateDownloadDuringDiscoveryTimerFired(
     size_t attempt_count) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (!is_scanning_) {
     return;
   }
@@ -1896,6 +1935,7 @@ bool NearbySharingServiceImpl::IsLanConnected() const {
 }
 
 bool NearbySharingServiceImpl::HasAvailableConnectionMediums() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   // Check if Wi-Fi or Ethernet LAN is off.  Advertisements won't work, so
   // disable them, unless bluetooth is known to be enabled. Not all platforms
   // have bluetooth, so Wi-Fi LAN is a platform-agnostic check.
@@ -1908,16 +1948,19 @@ bool NearbySharingServiceImpl::HasAvailableConnectionMediums() {
 }
 
 void NearbySharingServiceImpl::InvalidateSurfaceState() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   InvalidateSendSurfaceState();
   InvalidateAdvertisingState();
 }
 
 void NearbySharingServiceImpl::InvalidateSendSurfaceState() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   InvalidateScanningState();
   InvalidateFastInitiationAdvertising();
 }
 
 void NearbySharingServiceImpl::InvalidateScanningState() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (suspended_) {
     StopScanning();
     VLOG(1) << __func__
@@ -1962,6 +2005,7 @@ void NearbySharingServiceImpl::InvalidateScanningState() {
 }
 
 void NearbySharingServiceImpl::InvalidateFastInitiationAdvertising() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (suspended_) {
     StopFastInitiationAdvertising();
     VLOG(1) << __func__
@@ -2009,6 +2053,7 @@ void NearbySharingServiceImpl::InvalidateFastInitiationAdvertising() {
 }
 
 void NearbySharingServiceImpl::InvalidateAdvertisingState() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (suspended_) {
     StopAdvertising();
     VLOG(1) << __func__
@@ -2139,6 +2184,8 @@ void NearbySharingServiceImpl::InvalidateAdvertisingState() {
       /*listener=*/this, power_level, data_usage,
       visibility == DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
       force_new_endpoint_id_, [this, visibility, data_usage](Status status) {
+        // TODO(ftsui): Dispatch onto service_thread_ so ThreadChecker can be
+        // enabled on OnStartAdvertisingResult and SetInHighVisibility.
         // Log analytics event of advertising start.
         analytics_recorder_.NewAdvertiseDevicePresenceStart(
             advertising_session_id_, visibility,
@@ -2166,12 +2213,15 @@ void NearbySharingServiceImpl::InvalidateAdvertisingState() {
 }
 
 void NearbySharingServiceImpl::StopAdvertising() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (advertising_power_level_ == PowerLevel::kUnknown) {
     VLOG(1) << __func__ << ": Not currently advertising, ignoring.";
     return;
   }
 
   nearby_connections_manager_->StopAdvertising([this](Status status) {
+    // TODO(ftsui): Dispatch onto service_thread_ so ThreadChecker can be
+    // enabled on OnStopAdvertisingResult and SetInHighVisibility.
     // Log analytics event of advertising end.
     analytics_recorder_.NewAdvertiseDevicePresenceEnd(advertising_session_id_);
     OnStopAdvertisingResult(status);
@@ -2188,6 +2238,7 @@ void NearbySharingServiceImpl::StopAdvertising() {
 }
 
 void NearbySharingServiceImpl::StartScanning() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   DCHECK(!is_screen_locked_);
   DCHECK(HasAvailableConnectionMediums());
   DCHECK(!foreground_send_surface_map_.empty());
@@ -2214,6 +2265,9 @@ void NearbySharingServiceImpl::StartScanning() {
   nearby_connections_manager_->StartDiscovery(
       /*listener=*/this, settings_->GetDataUsage(), alternate_service_uuid_,
       [this](Status status) {
+        // TODO(ftsui): Dispatch onto service_thread_ so ThreadChecker can be
+        // enabled on OnStartDiscoveryResult and
+        // ScheduleCertificateDownloadDuringDiscovery.
         // Log analytics event of starting discovery.
         analytics::AnalyticsInformation analytics_information;
         analytics_information.send_surface_state =
@@ -2233,6 +2287,7 @@ void NearbySharingServiceImpl::StartScanning() {
 }
 
 NearbySharingService::StatusCodes NearbySharingServiceImpl::StopScanning() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (!is_scanning_) {
     VLOG(1) << __func__ << ": Not currently scanning, ignoring.";
     return StatusCodes::kStatusAlreadyStopped;
@@ -2261,11 +2316,13 @@ NearbySharingService::StatusCodes NearbySharingServiceImpl::StopScanning() {
 }
 
 void NearbySharingServiceImpl::StopAdvertisingAndInvalidateSurfaceState() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (advertising_power_level_ != PowerLevel::kUnknown) StopAdvertising();
   InvalidateSurfaceState();
 }
 
 void NearbySharingServiceImpl::ScheduleRotateBackgroundAdvertisementTimer() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   absl::BitGen bitgen;
   uint64_t delayMilliseconds = absl::Uniform(
       bitgen,
@@ -2278,6 +2335,7 @@ void NearbySharingServiceImpl::ScheduleRotateBackgroundAdvertisementTimer() {
 }
 
 void NearbySharingServiceImpl::OnRotateBackgroundAdvertisementTimerFired() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   LOG(INFO) << __func__ << ": Rotate background advertisement timer fired.";
 
   if (!foreground_receive_callbacks_map_.empty()) {
@@ -2289,6 +2347,9 @@ void NearbySharingServiceImpl::OnRotateBackgroundAdvertisementTimerFired() {
 }
 
 void NearbySharingServiceImpl::OnTransferComplete() {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnIncomingTransferUpdate and OnOutgoingTransferUpdate run on
+  // service_thread_.
   bool was_sending_files = is_sending_files_;
   is_receiving_files_ = false;
   is_transferring_ = false;
@@ -2306,6 +2367,7 @@ void NearbySharingServiceImpl::OnTransferComplete() {
 }
 
 void NearbySharingServiceImpl::OnTransferStarted(bool is_incoming) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   is_transferring_ = true;
   if (is_incoming) {
     is_receiving_files_ = true;
@@ -2318,6 +2380,7 @@ void NearbySharingServiceImpl::OnTransferStarted(bool is_incoming) {
 void NearbySharingServiceImpl::OnOutgoingConnection(
     int64_t share_target_id, absl::string_view endpoint_id,
     NearbyConnection* connection, Status status) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   OutgoingShareSession* session =
       outgoing_targets_manager_.GetOutgoingShareSession(share_target_id);
   if (session == nullptr) {
@@ -2328,6 +2391,8 @@ void NearbySharingServiceImpl::OnOutgoingConnection(
   }
   if (connection != nullptr) {
     connection->SetDisconnectionListener([this, share_target_id]() {
+      // TODO(ftsui): Dispatch onto service_thread_ so ThreadChecker can be
+      // enabled on OnConnectionDisconnected.
       OnConnectionDisconnected(share_target_id);
     });
   }
@@ -2350,6 +2415,7 @@ void NearbySharingServiceImpl::OnOutgoingConnection(
 
 void NearbySharingServiceImpl::Fail(IncomingShareSession& session,
                                     TransferMetadata::Status status) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   RunOnNearbySharingServiceThreadDelayed(
       "incoming_rejection_delay", kIncomingRejectionDelay,
       absl::bind_front(&NearbySharingServiceImpl::CloseConnection, this,
@@ -2361,6 +2427,8 @@ void NearbySharingServiceImpl::Fail(IncomingShareSession& session,
 void NearbySharingServiceImpl::OnIncomingAdvertisementDecoded(
     absl::string_view endpoint_id, IncomingShareSession& session,
     std::unique_ptr<Advertisement> advertisement) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnIncomingConnection runs on service_thread_.
   int64_t placeholder_share_target_id = session.share_target().id;
 
   if (!advertisement) {
@@ -2398,6 +2466,9 @@ void NearbySharingServiceImpl::OnIncomingAdvertisementDecoded(
 
 void NearbySharingServiceImpl::OnIncomingTransferUpdate(
     const IncomingShareSession& session, const TransferMetadata& metadata) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnIncomingAdvertisementDecoded and OnConnectionDisconnected run on
+  // service_thread_.
   // kInProgress status is logged extensively elsewhere so avoid the spam.
   if (metadata.status() != TransferMetadata::Status::kInProgress) {
     VLOG(1) << __func__ << ": Nearby Share service: "
@@ -2471,6 +2542,8 @@ void NearbySharingServiceImpl::OnIncomingTransferUpdate(
 
 void NearbySharingServiceImpl::OnOutgoingTransferUpdate(
     OutgoingShareSession& session, const TransferMetadata& metadata) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnConnectionDisconnected runs on service_thread_.
   // kInProgress status is logged extensively elsewhere so avoid the spam.
   if (metadata.status() != TransferMetadata::Status::kInProgress) {
     VLOG(1) << __func__ << ": Nearby Share service: "
@@ -2528,6 +2601,7 @@ void NearbySharingServiceImpl::OnOutgoingTransferUpdate(
 }
 
 void NearbySharingServiceImpl::CloseConnection(absl::string_view endpoint_id) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   nearby_connections_manager_->Disconnect(endpoint_id);
 }
 
@@ -2535,6 +2609,7 @@ void NearbySharingServiceImpl::OnIncomingDecryptedCertificate(
     absl::string_view endpoint_id, const Advertisement& advertisement,
     int64_t placeholder_share_target_id,
     std::optional<NearbyShareDecryptedPublicCertificate> certificate) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   auto it = incoming_share_session_map_.find(placeholder_share_target_id);
   if (it == incoming_share_session_map_.end()) {
     VLOG(1) << __func__ << ": Invalid connection for endpoint id - "
@@ -2574,8 +2649,11 @@ void NearbySharingServiceImpl::OnIncomingDecryptedCertificate(
   session.set_session_id(session_id);
   session.OnConnected(connection);
   // Need to rebind the disconnect listener to the new share target id.
-  connection->SetDisconnectionListener(
-      [this, share_target_id]() { OnConnectionDisconnected(share_target_id); });
+  connection->SetDisconnectionListener([this, share_target_id]() {
+    // TODO(ftsui): Dispatch onto service_thread_ so ThreadChecker can be
+    // enabled on OnConnectionDisconnected.
+    OnConnectionDisconnected(share_target_id);
+  });
 
   session.RunPairedKeyVerification(
       ToProtoOsType(device_info_.GetOsType()),
@@ -2595,6 +2673,7 @@ std::function<void(bool is_timeout,
                    std::optional<nearby::sharing::service::proto::V1Frame>)>
 NearbySharingServiceImpl::CreateIncomingFrameReadCallback(
     int64_t share_target_id) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   return [this,
           is_shutting_down =
               std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
@@ -2614,6 +2693,7 @@ std::function<void(bool is_timeout,
                    std::optional<nearby::sharing::service::proto::V1Frame>)>
 NearbySharingServiceImpl::CreateOutgoingFrameReadCallback(
     int64_t share_target_id) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   return [this,
           is_shutting_down =
               std::weak_ptr<std::atomic<bool>>(is_shutting_down_),
@@ -2632,6 +2712,7 @@ NearbySharingServiceImpl::CreateOutgoingFrameReadCallback(
 void NearbySharingServiceImpl::OnIncomingSessionFrameRead(
     int64_t share_target_id, bool is_timeout,
     std::optional<nearby::sharing::service::proto::V1Frame> frame) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   IncomingShareSession* session = GetIncomingShareSession(share_target_id);
   if (session == nullptr || !session->IsConnected()) {
     LOG(WARNING) << __func__
@@ -2681,6 +2762,7 @@ void NearbySharingServiceImpl::OnIncomingConnectionKeyVerificationDone(
     int64_t share_target_id,
     PairedKeyVerificationRunner::PairedKeyVerificationResult result,
     OSType share_target_os_type) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   IncomingShareSession* session = GetIncomingShareSession(share_target_id);
   if (!session || !session->IsConnected()) {
     VLOG(1) << __func__ << ": Invalid connection or endpoint id";
@@ -2702,6 +2784,7 @@ void NearbySharingServiceImpl::OnOutgoingConnectionKeyVerificationDone(
     int64_t share_target_id,
     PairedKeyVerificationRunner::PairedKeyVerificationResult result,
     OSType share_target_os_type) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   OutgoingShareSession* session =
       outgoing_targets_manager_.GetOutgoingShareSession(share_target_id);
   if (!session || !session->IsConnected()) {
@@ -2724,6 +2807,7 @@ void NearbySharingServiceImpl::OnOutgoingConnectionKeyVerificationDone(
 
 void NearbySharingServiceImpl::BeginOutgoingTransfer(
     OutgoingShareSession& session) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": Preparing to send introduction to "
           << session.share_target().id;
   if (!session.SendIntroduction([this, share_target_id =
@@ -2763,6 +2847,7 @@ void NearbySharingServiceImpl::BeginOutgoingTransfer(
 
 void NearbySharingServiceImpl::BeginOutgoingPairing(
     OutgoingShareSession& session) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   VLOG(1) << __func__ << ": Preparing to initiate pairing with "
           << session.share_target().id;
   session.set_session_usage(ShareSessionUsage::kPairing);
@@ -2790,6 +2875,7 @@ void NearbySharingServiceImpl::BeginOutgoingPairing(
 }
 
 std::vector<std::string> NearbySharingServiceImpl::GetCertIdsForSyncBinding() {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   std::vector<std::string> cert_ids;
   cert_ids.reserve(2);
   if (auto id = certificate_manager_->GetPrivateCertificateId(
@@ -2845,6 +2931,7 @@ void NearbySharingServiceImpl::OnInitiateSyncBindingResponse(
 void NearbySharingServiceImpl::OnPeerSyncBindingComplete(
     int64_t share_target_id, absl::string_view binding_id,
     const BindingResponse& binding_response) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   OutgoingShareSession* session =
       outgoing_targets_manager_.GetOutgoingShareSession(share_target_id);
   if (!session || !session->IsConnected()) {
@@ -2909,6 +2996,7 @@ void NearbySharingServiceImpl::OnPeerSyncBindingComplete(
 
 void NearbySharingServiceImpl::OnReceivedIntroduction(
     IncomingShareSession& session, const IntroductionFrame& frame) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   LOG(INFO) << __func__ << ": Successfully read the introduction frame.";
 
   FilePath save_path{settings_->GetCustomSavePath()};
@@ -2924,6 +3012,7 @@ void NearbySharingServiceImpl::OnReceivedIntroduction(
 void NearbySharingServiceImpl::OnReceiveConnectionResponse(
     int64_t share_target_id, bool is_timeout,
     std::optional<ConnectionResponseFrame> frame) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   OutgoingShareSession* session =
       outgoing_targets_manager_.GetOutgoingShareSession(share_target_id);
   if (!session || !session->IsConnected()) {
@@ -2948,6 +3037,7 @@ void NearbySharingServiceImpl::OnReceiveConnectionResponse(
 
 void NearbySharingServiceImpl::OnStorageCheckCompleted(
     IncomingShareSession& session) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (!session.ReadyForTransfer(
           [this, share_target_id = session.share_target().id]() {
             VLOG(1) << "Incoming mutual acceptance timed out, closing "
@@ -2973,6 +3063,7 @@ void NearbySharingServiceImpl::OnStorageCheckCompleted(
 void NearbySharingServiceImpl::OnOutgoingSessionFrameRead(
     int64_t share_target_id, bool is_timeout,
     std::optional<nearby::sharing::service::proto::V1Frame> frame) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   if (!frame.has_value()) {
     // This is the case when the connection has been closed since we wait
     // indefinitely for incoming frames.
@@ -3010,6 +3101,8 @@ void NearbySharingServiceImpl::OnOutgoingSessionFrameRead(
 
 void NearbySharingServiceImpl::OnConnectionDisconnected(
     int64_t share_target_id) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // SetDisconnectionListener callbacks dispatch onto service_thread_.
   if (IsShuttingDown()) {
     return;
   }
@@ -3024,6 +3117,9 @@ std::optional<ShareTarget> NearbySharingServiceImpl::CreateShareTarget(
     absl::string_view endpoint_id, const Advertisement& advertisement,
     const std::optional<NearbyShareDecryptedPublicCertificate>& certificate,
     bool is_incoming) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // NearbySharingServiceImplTest.CreateShareTarget invokes this on
+  // service_thread_.
   if (!advertisement.device_name() && !certificate.has_value()) {
     VLOG(1) << __func__
             << ": Failed to retrieve public certificate for contact "
@@ -3072,6 +3168,7 @@ std::optional<ShareTarget> NearbySharingServiceImpl::CreateShareTarget(
 
 void NearbySharingServiceImpl::OnIncomingPayloadTransferUpdates(
     int64_t share_target_id) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   IncomingShareSession* incoming_session =
       GetIncomingShareSession(share_target_id);
   if (incoming_session == nullptr) {
@@ -3100,6 +3197,7 @@ void NearbySharingServiceImpl::OnIncomingPayloadTransferUpdates(
 
 void NearbySharingServiceImpl::OnOutgoingPayloadTransferUpdates(
     int64_t share_target_id) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   OutgoingShareSession* session =
       outgoing_targets_manager_.GetOutgoingShareSession(share_target_id);
   if (!session) {
@@ -3144,6 +3242,9 @@ void NearbySharingServiceImpl::OnOutgoingPayloadTransferUpdates(
 
 void NearbySharingServiceImpl::RemoveIncomingPayloads(
     const IncomingShareSession& session) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnIncomingTransferUpdate and
+  // NearbySharingServiceImplTest.RemoveIncomingPayloads run on service_thread_.
   LOG(INFO) << __func__ << ": Cleaning up payloads due to transfer failure";
   std::vector<FilePath> files_for_deletion = session.GetPayloadFilePaths();
   nearby_connections_manager_->ClearIncomingPayloads();
@@ -3160,6 +3261,8 @@ void NearbySharingServiceImpl::RemoveIncomingPayloads(
 IncomingShareSession& NearbySharingServiceImpl::CreateIncomingShareSession(
     const ShareTarget& share_target, absl::string_view endpoint_id,
     std::optional<NearbyShareDecryptedPublicCertificate> certificate) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnIncomingConnection runs on service_thread_.
   DCHECK(share_target.is_incoming);
   auto [it, inserted] = incoming_share_session_map_.try_emplace(
       share_target.id, context_->GetClock(), *service_thread_,
@@ -3179,6 +3282,8 @@ IncomingShareSession& NearbySharingServiceImpl::CreateIncomingShareSession(
 
 ShareSession* NearbySharingServiceImpl::GetShareSession(
     int64_t share_target_id) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnConnectionDisconnected runs on service_thread_.
   ShareSession* result = GetIncomingShareSession(share_target_id);
   if (result != nullptr) {
     return result;
@@ -3188,6 +3293,8 @@ ShareSession* NearbySharingServiceImpl::GetShareSession(
 
 IncomingShareSession* NearbySharingServiceImpl::GetIncomingShareSession(
     int64_t share_target_id) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // GetShareSession runs on service_thread_.
   auto it = incoming_share_session_map_.find(share_target_id);
   if (it == incoming_share_session_map_.end()) {
     return nullptr;
@@ -3197,6 +3304,8 @@ IncomingShareSession* NearbySharingServiceImpl::GetIncomingShareSession(
 }
 
 void NearbySharingServiceImpl::UnregisterShareTarget(int64_t share_target_id) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnConnectionDisconnected runs on service_thread_.
   LOG(INFO) << __func__ << ": Unregister share target " << share_target_id;
 
   // If share target ID is found in incoming_share_session_map_, then it's an
@@ -3245,6 +3354,8 @@ void NearbySharingServiceImpl::UnregisterShareTarget(int64_t share_target_id) {
 
 void NearbySharingServiceImpl::OnStartAdvertisingResult(bool used_device_name,
                                                         Status status) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // StartAdvertising result callback dispatches onto service_thread_.
   if (status == Status::kSuccess) {
     VLOG(1) << __func__
             << ": StartAdvertising over Nearby Connections was successful.";
@@ -3259,6 +3370,8 @@ void NearbySharingServiceImpl::OnStartAdvertisingResult(bool used_device_name,
 }
 
 void NearbySharingServiceImpl::OnStopAdvertisingResult(Status status) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // StopAdvertising result callback dispatches onto service_thread_.
   if (status == Status::kSuccess) {
     VLOG(1) << __func__
             << ": StopAdvertising over Nearby Connections was successful.";
@@ -3279,6 +3392,8 @@ void NearbySharingServiceImpl::OnStopAdvertisingResult(Status status) {
 }
 
 void NearbySharingServiceImpl::OnStartDiscoveryResult(Status status) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // StartDiscovery result callback dispatches onto service_thread_.
   bool success = status == Status::kSuccess;
   if (success) {
     VLOG(1) << __func__
@@ -3298,6 +3413,9 @@ void NearbySharingServiceImpl::OnStartDiscoveryResult(Status status) {
 
 void NearbySharingServiceImpl::SetInHighVisibility(
     bool new_in_high_visibility) {
+  // TODO(ftsui): Add NEARBY_DCHECK_ON_THREAD(thread_checker_) once
+  // OnStartAdvertisingResult and OnStopAdvertisingResult run on
+  // service_thread_.
   if (in_high_visibility_ == new_in_high_visibility) {
     return;
   }
@@ -3324,6 +3442,7 @@ void NearbySharingServiceImpl::OnLanConnectedChanged(bool connected) {
 }
 
 void NearbySharingServiceImpl::ResetAllSettings(bool logout) {
+  NEARBY_DCHECK_ON_THREAD(thread_checker_);
   LOG(INFO) << __func__ << ": Reset all settings!";
 
   // Stop all services.
