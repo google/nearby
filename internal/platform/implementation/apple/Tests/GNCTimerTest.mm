@@ -34,7 +34,7 @@
   auto timer = std::make_unique<nearby::apple::Timer>();
 
   bool fired = false;
-  XCTAssertTrue(timer->Create(10, 0, [&]() {
+  XCTAssertTrue(timer->Create(10, [&]() {
     dispatch_async(dispatch_get_main_queue(), ^{ 
       if (!fired) {
         fired = true;
@@ -51,7 +51,7 @@
   auto timer = std::make_unique<nearby::apple::Timer>();
 
   bool fired = false;
-  XCTAssertTrue(timer->Create(1000, 0, [&]() { fired = true; }));
+  XCTAssertTrue(timer->Create(1000, [&]() { fired = true; }));
 
   XCTAssertTrue(timer->Stop());
 
@@ -60,12 +60,12 @@
   XCTAssertFalse(fired);
 }
 
-- (void)testIgnoresIntervalAndFiresOnce {
+- (void)testFiresOnce {
   XCTestExpectation* expectation = [self expectationWithDescription:@"Timer fired once"];
   auto timer = std::make_unique<nearby::apple::Timer>();
 
   std::atomic<int> fireCount = 0;
-  XCTAssertTrue(timer->Create(10, 10, [&]() {
+  XCTAssertTrue(timer->Create(10, [&]() {
     if (fireCount.fetch_add(1, std::memory_order_seq_cst) == 0) {
       dispatch_async(dispatch_get_main_queue(), ^{
         [expectation fulfill];
@@ -84,12 +84,12 @@
   auto timer = std::make_unique<nearby::apple::Timer>();
 
   bool firstFired = false;
-  XCTAssertTrue(timer->Create(1000, 0, [&]() { firstFired = true; }));
+  XCTAssertTrue(timer->Create(1000, [&]() { firstFired = true; }));
 
   XCTAssertTrue(timer->Stop());
 
   bool secondFired = false;
-  XCTAssertTrue(timer->Create(10, 0, [&]() {
+  XCTAssertTrue(timer->Create(10, [&]() {
     secondFired = true;
     [expectation fulfill];
   }));

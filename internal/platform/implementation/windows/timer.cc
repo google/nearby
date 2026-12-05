@@ -28,8 +28,7 @@ namespace windows {
 
 Timer::~Timer() { Stop(); }
 
-bool Timer::Create(int delay, int /*interval*/,
-                   absl::AnyInvocable<void()> callback) {
+bool Timer::Create(int delay, absl::AnyInvocable<void()> callback) {
   absl::MutexLock lock(mutex_);
   if (delay < 0) {
     LOG(WARNING) << "Delay shouldn't be negative value.";

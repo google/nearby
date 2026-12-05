@@ -31,18 +31,18 @@ TEST(TimerTest, TestCreateTimer) {
   std::unique_ptr<nearby::api::Timer> timer = std::make_unique<Timer>();
 
   ASSERT_TRUE(timer != nullptr);
-  EXPECT_FALSE(timer->Create(-100, 0, [&]() { ++count; }));
+  EXPECT_FALSE(timer->Create(-100, [&]() { ++count; }));
   EXPECT_TRUE(timer->Stop());
 }
 
 // This test case cannot run on Google3
-TEST(TimerTest, TestIgnoresIntervalAndFiresOnce) {
+TEST(TimerTest, TestFiresOnce) {
   absl::Mutex mutex;
   int count = 0;
   std::unique_ptr<nearby::api::Timer> timer = std::make_unique<Timer>();
 
   ASSERT_TRUE(timer != nullptr);
-  EXPECT_TRUE(timer->Create(100, 100, [&]() {
+  EXPECT_TRUE(timer->Create(100, [&]() {
     absl::MutexLock lock(mutex);
     ++count;
   }));
