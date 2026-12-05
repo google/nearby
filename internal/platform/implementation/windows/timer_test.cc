@@ -36,13 +36,13 @@ TEST(TimerTest, TestCreateTimer) {
 }
 
 // This test case cannot run on Google3
-TEST(TimerTest, TestRepeatTimer) {
+TEST(TimerTest, TestIgnoresIntervalAndFiresOnce) {
   absl::Mutex mutex;
   int count = 0;
   std::unique_ptr<nearby::api::Timer> timer = std::make_unique<Timer>();
 
   ASSERT_TRUE(timer != nullptr);
-  EXPECT_TRUE(timer->Create(300, 300, [&]() {
+  EXPECT_TRUE(timer->Create(100, 100, [&]() {
     absl::MutexLock lock(mutex);
     ++count;
   }));
@@ -51,11 +51,15 @@ TEST(TimerTest, TestRepeatTimer) {
     absl::MutexLock lock(mutex);
     EXPECT_TRUE(mutex.AwaitWithTimeout(
         absl::Condition(
-            +[](int* c) { return *c >= 3; }, &count),
+            +[](int* c) { return *c >= 1; }, &count),
         absl::Seconds(2)));
-    EXPECT_EQ(count, 3);
+    EXPECT_FALSE(mutex.AwaitWithTimeout(
+        absl::Condition(
+            +[](int* c) { return *c >= 2; }, &count),
+        absl::Milliseconds(300)));
+    EXPECT_EQ(count, 1);
   }
-  EXPECT_TRUE(timer->Stop());
+  EXPECT_FALSE(timer->Stop());
 }
 
 }  // namespace

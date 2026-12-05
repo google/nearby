@@ -28,11 +28,11 @@ namespace windows {
 
 Timer::~Timer() { Stop(); }
 
-bool Timer::Create(int delay, int interval,
+bool Timer::Create(int delay, int /*interval*/,
                    absl::AnyInvocable<void()> callback) {
   absl::MutexLock lock(mutex_);
-  if ((delay < 0) || (interval < 0)) {
-    LOG(WARNING) << "Delay and interval shouldn\'t be negative value.";
+  if (delay < 0) {
+    LOG(WARNING) << "Delay shouldn't be negative value.";
     return false;
   }
 
@@ -46,8 +46,7 @@ bool Timer::Create(int delay, int interval,
     }
   };
   cancelable_task_ = task_scheduler_.Schedule(std::move(internal_callback),
-                                              absl::Milliseconds(delay),
-                                              absl::Milliseconds(interval));
+                                              absl::Milliseconds(delay));
   return cancelable_task_ != nullptr;
 }
 

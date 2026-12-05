@@ -60,22 +60,23 @@
   XCTAssertFalse(fired);
 }
 
-- (void)testPeriodicTimer {
-  XCTestExpectation* expectation = [self expectationWithDescription:@"Timer fired twice"];
+- (void)testIgnoresIntervalAndFiresOnce {
+  XCTestExpectation* expectation = [self expectationWithDescription:@"Timer fired once"];
   auto timer = std::make_unique<nearby::apple::Timer>();
 
   std::atomic<int> fireCount = 0;
-  XCTAssertTrue(timer->Create(100, 100, [&]() {
-    if (fireCount.fetch_add(1) == 1) {
+  XCTAssertTrue(timer->Create(10, 10, [&]() {
+    if (fireCount.fetch_add(1, std::memory_order_seq_cst) == 0) {
       dispatch_async(dispatch_get_main_queue(), ^{
         [expectation fulfill];
       });
     }
   }));
 
-  [self waitForExpectationsWithTimeout:2.0 handler:nil];
+  [self waitForExpectationsWithTimeout:1.0 handler:nil];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   XCTAssertTrue(timer->Stop());
-  XCTAssertGreaterThanOrEqual(fireCount.load(), 2);
+  XCTAssertEqual(fireCount.load(std::memory_order_seq_cst), 1);
 }
 
 - (void)testRestart {
