@@ -113,6 +113,10 @@ class PcpManager {
   AtomicBoolean shutdown_{false};
   absl::flat_hash_map<Pcp, std::unique_ptr<BasePcpHandler>> handlers_;
   PcpHandler* current_ = nullptr;
+  // Maps an active discovering ClientProxy to the PcpHandler that started its
+  // discovery so StopDiscovery routes to the originating handler even if
+  // `current_` switches strategies.
+  absl::flat_hash_map<ClientProxy*, PcpHandler*> discovering_handler_by_client_;
 };
 
 }  // namespace connections

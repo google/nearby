@@ -228,11 +228,28 @@ class BasePcpHandler : public PcpHandler,
   };
 
   struct BluetoothEndpoint : public DiscoveredEndpoint {
-    BluetoothEndpoint(DiscoveredEndpoint endpoint, BluetoothDevice device)
+    BluetoothEndpoint(DiscoveredEndpoint endpoint, BluetoothDevice device,
+                      MacAddress mac_address, std::uintptr_t device_identity)
         : DiscoveredEndpoint(std::move(endpoint)),
-          bluetooth_device(std::move(device)) {}
+          bluetooth_device(std::move(device)),
+          mac_address(mac_address),
+          device_identity(device_identity) {}
+
+    // Returns a non-dereferenced identity for `device`'s underlying
+    // api::BluetoothDevice, or 0 if `device` is invalid. Must be called while
+    // `device` is still valid.
+    static std::uintptr_t GetDeviceIdentity(BluetoothDevice device) {
+      return device.IsValid()
+                 ? reinterpret_cast<std::uintptr_t>(&device.GetImpl())
+                 : 0;
+    }
 
     BluetoothDevice bluetooth_device;
+    MacAddress mac_address;
+    // Non-dereferenced identity of the underlying api::BluetoothDevice,
+    // snapshotted while valid so endpoint retirement can match entries without
+    // touching a potentially destroyed BluetoothDevice.
+    std::uintptr_t device_identity;
   };
 
   struct BleEndpoint : public BasePcpHandler::DiscoveredEndpoint {

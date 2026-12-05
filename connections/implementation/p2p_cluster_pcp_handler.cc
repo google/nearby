@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/bind_front.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
@@ -411,15 +412,20 @@ bool P2pClusterPcpHandler::IsRecognizedBluetoothEndpoint(
 void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
     ClientProxy* client, const std::string& service_id,
     BluetoothDevice device) {
+  if (!device.IsValid()) {
+    LOG(WARNING) << "BluetoothDeviceDiscoveredHandler: "
+                    "Skipping the invalid Bluetooth device";
+    return;
+  }
+
+  const std::string device_name_string = device.GetName();
+  const MacAddress mac_address = device.GetAddress();
+  const std::uintptr_t device_identity =
+      BluetoothEndpoint::GetDeviceIdentity(device);
   RunOnPcpHandlerThread(
       "p2p-bt-device-discovered",
-      [this, client, service_id, device]() RUN_ON_PCP_HANDLER_THREAD() {
-        if (!device.IsValid()) {
-          LOG(WARNING) << "BluetoothDeviceDiscoveredHandler: "
-                          "Skipping the invalid Bluetooth device";
-          return;
-        }
-
+      [this, client, service_id, device, device_name_string, mac_address,
+       device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
         if (!bluetooth_medium_.IsDiscovering(service_id) &&
             !client->GetDiscoveryOptions().is_out_of_band_connection) {
@@ -429,7 +435,6 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
         }
 
         // Parse the Bluetooth device name.
-        const std::string device_name_string = device.GetName();
         BluetoothDeviceName device_name(device_name_string);
 
         // Make sure the Bluetooth device name points to a valid
@@ -453,6 +458,8 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
                 {device_name.GetEndpointId(), device_name.GetEndpointInfo(),
                  service_id, BLUETOOTH, device_name.GetWebRtcState()},
                 device,
+                mac_address,
+                device_identity,
             }));
       });
 }
@@ -460,16 +467,21 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
 void P2pClusterPcpHandler::BluetoothNameChangedHandler(
     ClientProxy* client, const std::string& service_id,
     BluetoothDevice device) {
+  if (!device.IsValid()) {
+    LOG(WARNING) << "BluetoothNameChangedHandler: Skipping the "
+                    "invalid Bluetooth device";
+    return;
+  }
+
+  const std::string device_name_string = device.GetName();
+  const MacAddress mac_address = device.GetAddress();
+  const std::uintptr_t device_identity =
+      BluetoothEndpoint::GetDeviceIdentity(device);
   RunOnPcpHandlerThread(
       "p2p-bt-name-changed",
-      [this, client, service_id, device]() RUN_ON_PCP_HANDLER_THREAD() {
+      [this, client, service_id, device, device_name_string, mac_address,
+       device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!device.IsValid()) {
-          LOG(WARNING) << "BluetoothNameChangedHandler: Skipping the "
-                          "invalid Bluetooth device";
-          return;
-        }
-
         if (!bluetooth_medium_.IsDiscovering(service_id) &&
             !client->GetDiscoveryOptions().is_out_of_band_connection) {
           LOG(WARNING) << "Ignoring name changed Bluetooth device due to no "
@@ -477,12 +489,21 @@ void P2pClusterPcpHandler::BluetoothNameChangedHandler(
           return;
         }
 
-        // Parse the Bluetooth device name.
-        const std::string device_name_string = device.GetName();
-        BluetoothDeviceName device_name(device_name_string);
         LOG(INFO) << "BT discovery handler (CHANGED) [client_id="
                   << client->GetClientId() << ", service_id=" << service_id
-                  << "]: processing new name " << device_name_string;
+                  << "]: processing device name change.";
+
+        // Retire any previously discovered BluetoothEndpoints for this service
+        // sharing this MAC address or device identity before validating the new
+        // name, since a device may rename out of Nearby Connections format,
+        // have an unset MAC address, or have multiple aliased endpoint IDs.
+        RetireBluetoothEndpoints(
+            client, service_id, mac_address, device_identity,
+            BluetoothEndpointRetirementScope::kServiceOnly,
+            "device name change");
+
+        // Parse the Bluetooth device name.
+        BluetoothDeviceName device_name(device_name_string);
 
         // Make sure the Bluetooth device name points to a valid
         // endpoint we're discovering.
@@ -491,35 +512,6 @@ void P2pClusterPcpHandler::BluetoothNameChangedHandler(
           LOG(INFO) << "Found unrecognized BluetoothDeviceName "
                     << device_name_string;
           return;
-        }
-
-        // By this point, the BluetoothDevice passed to us has a different
-        // name than what we may have discovered before. We need to iterate
-        // over the found BluetoothEndpoints and compare their addresses to
-        // see the devices are the same. We are not guaranteed to discover a
-        // match, since the old name may not have been formatted for Nearby
-        // Connections.
-        for (auto endpoint : GetDiscoveredEndpoints(Medium::BLUETOOTH)) {
-          BluetoothEndpoint* bluetoothEndpoint =
-              static_cast<BluetoothEndpoint*>(endpoint);
-          LOG(INFO)
-              << "BT discovery handler (CHANGED) [client_id="
-              << client->GetClientId() << ", service_id=" << service_id
-              << "]: comparing MAC addresses with existing endpoint "
-              << bluetoothEndpoint->bluetooth_device.GetName()
-              << ". They have MAC address "
-              << bluetoothEndpoint->bluetooth_device.GetAddress().ToString()
-              << " and the new endpoint has MAC address "
-              << device.GetAddress().ToString();
-          if (bluetoothEndpoint->bluetooth_device.GetAddress() ==
-              device.GetAddress()) {
-            // Report the BluetoothEndpoint as lost to the client.
-            VLOG(1) << "Reporting lost BluetoothDevice "
-                    << bluetoothEndpoint->bluetooth_device.GetName()
-                    << ", due to device name change.";
-            OnEndpointLost(client, *endpoint);
-            break;
-          }
         }
 
         // Report the discovered endpoint to the client.
@@ -534,8 +526,56 @@ void P2pClusterPcpHandler::BluetoothNameChangedHandler(
                 {device_name.GetEndpointId(), device_name.GetEndpointInfo(),
                  service_id, Medium::BLUETOOTH, device_name.GetWebRtcState()},
                 device,
+                mac_address,
+                device_identity,
             }));
       });
+}
+
+bool P2pClusterPcpHandler::RetireBluetoothEndpoints(
+    ClientProxy* client, absl::string_view service_id, MacAddress mac_address,
+    std::uintptr_t device_identity, BluetoothEndpointRetirementScope scope,
+    absl::string_view reason) {
+  if (!mac_address.IsSet() && device_identity == 0) {
+    return false;
+  }
+  std::vector<DiscoveredEndpoint> stale_endpoints;
+  for (DiscoveredEndpoint* endpoint :
+       GetDiscoveredEndpoints(Medium::BLUETOOTH)) {
+    auto* bluetooth_endpoint = static_cast<BluetoothEndpoint*>(endpoint);
+    const bool same_service = bluetooth_endpoint->service_id == service_id;
+    const bool matches_mac =
+        mac_address.IsSet() && bluetooth_endpoint->mac_address == mac_address;
+    const bool has_compatible_mac =
+        !mac_address.IsSet() || !bluetooth_endpoint->mac_address.IsSet() ||
+        bluetooth_endpoint->mac_address == mac_address;
+    const bool matches_device =
+        device_identity != 0 &&
+        bluetooth_endpoint->device_identity == device_identity &&
+        has_compatible_mac;
+    const bool should_retire =
+        (same_service && (matches_mac || matches_device)) ||
+        (scope == BluetoothEndpointRetirementScope::kDeviceLostAcrossServices &&
+         matches_device);
+    if (should_retire) {
+      stale_endpoints.push_back(*endpoint);
+    }
+  }
+  for (const DiscoveredEndpoint& stale_endpoint : stale_endpoints) {
+    ClientProxy* owning_client = client;
+    if (stale_endpoint.service_id != service_id) {
+      auto it =
+          discovering_clients_by_service_id_.find(stale_endpoint.service_id);
+      if (it != discovering_clients_by_service_id_.end()) {
+        owning_client = it->second;
+      }
+    }
+    VLOG(1) << "Reporting lost BluetoothEndpoint " << stale_endpoint.endpoint_id
+            << " for service_id=" << stale_endpoint.service_id << " due to "
+            << reason << ".";
+    OnEndpointLost(owning_client, stale_endpoint);
+  }
+  return !stale_endpoints.empty();
 }
 
 void P2pClusterPcpHandler::BluetoothDeviceLostHandler(
@@ -547,10 +587,16 @@ void P2pClusterPcpHandler::BluetoothDeviceLostHandler(
     return;
   }
 
-  const std::string& device_name_string = device.GetName();
+  const MacAddress mac_address = device.GetAddress();
+  const std::uintptr_t device_identity =
+      BluetoothEndpoint::GetDeviceIdentity(device);
+  std::string device_name_string =
+      mac_address.IsSet() ? std::string() : device.GetName();
   RunOnPcpHandlerThread(
-      "p2p-bt-device-lost", [this, client, service_id,
-                             device_name_string]() RUN_ON_PCP_HANDLER_THREAD() {
+      "p2p-bt-device-lost",
+      [this, client, service_id,
+       device_name_string = std::move(device_name_string), mac_address,
+       device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
         if (!bluetooth_medium_.IsDiscovering(service_id) &&
             !client->GetDiscoveryOptions().is_out_of_band_connection) {
@@ -559,7 +605,16 @@ void P2pClusterPcpHandler::BluetoothDeviceLostHandler(
           return;
         }
 
-        // Parse the Bluetooth device name.
+        const bool retired = RetireBluetoothEndpoints(
+            client, service_id, mac_address, device_identity,
+            BluetoothEndpointRetirementScope::kDeviceLostAcrossServices,
+            "device lost");
+        if (mac_address.IsSet() || retired) {
+          return;
+        }
+
+        // Fall back to parsing the Bluetooth device name when MAC address is
+        // unset and no endpoint matched by device identity.
         BluetoothDeviceName device_name(device_name_string);
 
         // Make sure the Bluetooth device name points to a valid
@@ -699,17 +754,20 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
         found_endpoints_in_ble_discover_cb_[peripheral_id] = ble_endpoint_state;
         StopEndpointLostByMediumAlarm(advertisement.GetEndpointId(), BLUETOOTH);
 
-        OnEndpointFound(client,
-                        std::make_shared<BluetoothEndpoint>(BluetoothEndpoint{
-                            {
-                                advertisement.GetEndpointId(),
-                                advertisement.GetEndpointInfo(),
-                                service_id,
-                                BLUETOOTH,
-                                advertisement.GetWebRtcState(),
-                            },
-                            remote_bluetooth_device,
-                        }));
+        OnEndpointFound(
+            client,
+            std::make_shared<BluetoothEndpoint>(BluetoothEndpoint{
+                {
+                    advertisement.GetEndpointId(),
+                    advertisement.GetEndpointInfo(),
+                    service_id,
+                    BLUETOOTH,
+                    advertisement.GetWebRtcState(),
+                },
+                remote_bluetooth_device,
+                remote_bluetooth_mac_address,
+                BluetoothEndpoint::GetDeviceIdentity(remote_bluetooth_device),
+            }));
       });
 }
 
@@ -1085,6 +1143,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
   // If this is an out-of-band connection, do not start actual discovery, since
   // this connection is intended to be completed via InjectEndpointImpl().
   if (discovery_options.is_out_of_band_connection) {
+    discovering_clients_by_service_id_.insert_or_assign(service_id, client);
     return {.status = {Status::kSuccess},
             .mediums = discovery_options.allowed.GetMediums(true)};
   }
@@ -1196,6 +1255,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
     };
   }
 
+  discovering_clients_by_service_id_.insert_or_assign(service_id, client);
   return {
       .status = {Status::kSuccess},
       .mediums = std::move(mediums_started_successfully),
@@ -1229,6 +1289,9 @@ Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
   ble_medium_.StopScanning(client->GetDiscoveryServiceId());
 
   paused_bluetooth_clients_discoveries_.erase(client->GetDiscoveryServiceId());
+  absl::erase_if(
+      discovering_clients_by_service_id_,
+      [client](const auto& entry) { return entry.second == client; });
   return {Status::kSuccess};
 }
 

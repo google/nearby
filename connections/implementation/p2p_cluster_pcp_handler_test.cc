@@ -15,9 +15,17 @@
 #include "connections/implementation/p2p_cluster_pcp_handler.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -34,6 +42,9 @@
 #include "connections/implementation/injected_bluetooth_device_store.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/mediums/mediums.h"
+#include "connections/implementation/mediums/utils.h"
+#include "connections/implementation/pcp.h"
+#include "connections/implementation/webrtc_state.h"
 #include "connections/listeners.h"
 #include "connections/medium_selector.h"
 #include "connections/out_of_band_connection_metadata.h"
@@ -41,10 +52,13 @@
 #include "connections/strategy.h"
 #include "connections/v3/connection_listening_options.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/implementation/bluetooth_classic.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
+#include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
 namespace {
@@ -84,6 +98,17 @@ constexpr BooleanMediumSelector kTestCases[] = {
 
 class P2pClusterPcpHandlerTest : public testing::Test {
  protected:
+  struct TestPeer {
+    Mediums mediums;
+    EndpointChannelManager ecm;
+    EndpointManager em{&ecm};
+    BwuManager bwu{mediums, em, ecm, {}, {}};
+    InjectedBluetoothDeviceStore ibds;
+    P2pClusterPcpHandler handler{&mediums, &em, &ecm, &bwu, ibds};
+
+    ~TestPeer() { bwu.Shutdown(); }
+  };
+
   void SetUp() override {
     LOG(INFO) << "SetUp: begin";
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
@@ -143,6 +168,31 @@ class P2pClusterPcpHandlerTest : public testing::Test {
     uint8_t bytes[6];
     address.ToBytes(bytes);
     return ByteArray(reinterpret_cast<char*>(bytes), 6);
+  }
+
+  std::string EncodeBluetoothDeviceName(absl::string_view endpoint_id,
+                                        const ByteArray& endpoint_info) const {
+    return std::string(BluetoothDeviceName(
+        BluetoothDeviceName::Version::kV1, Pcp::kP2pCluster, endpoint_id,
+        Utils::Sha256Hash(service_id_,
+                          BluetoothDeviceName::kServiceIdHashLength),
+        endpoint_info, ByteArray{}, WebRtcState::kUnconnectable));
+  }
+
+  void NotifyBluetoothDeviceState(BluetoothAdapter& adapter,
+                                  api::BluetoothDevice& device, bool enabled,
+                                  BluetoothAdapter::ScanMode scan_mode) {
+    env_.OnBluetoothAdapterChangedState(adapter.GetImpl(), device,
+                                        device.GetName(), enabled, scan_mode);
+  }
+
+  Status RequestConnection(TestPeer& peer, ClientProxy* client,
+                           const std::string& endpoint_id,
+                           const ByteArray& endpoint_info,
+                           const ConnectionOptions& options = {}) {
+    client->AddCancellationFlag(endpoint_id);
+    return peer.handler.RequestConnection(
+        client, endpoint_id, {.endpoint_info = endpoint_info}, options);
   }
 
   void RunCanConnectHelper(BooleanMediumSelector selector);
@@ -2037,6 +2087,903 @@ TEST_F(P2pClusterPcpHandlerTest,
       config_package_nearby::nearby_connections_feature::
           kFixWifiLanServiceInfoSerialization,
       true);
+}
+
+class DiscoveryRecorder {
+ public:
+  DiscoveryListener MakeListener() {
+    return {
+        .endpoint_found_cb =
+            [this](const std::string& endpoint_id,
+                   const ByteArray& endpoint_info,
+                   const std::string& service_id) {
+              absl::MutexLock lock(mutex_);
+              found_ids_by_info_.try_emplace(endpoint_info, endpoint_id);
+              found_ids_.insert(endpoint_id);
+            },
+        .endpoint_lost_cb =
+            [this](const std::string& endpoint_id) {
+              absl::MutexLock lock(mutex_);
+              lost_ids_.insert(endpoint_id);
+            },
+    };
+  }
+
+  std::optional<std::string> WaitForFound(
+      const ByteArray& endpoint_info,
+      absl::Duration timeout = absl::Seconds(1)) {
+    absl::MutexLock lock(mutex_);
+    auto is_found = [this,
+                     &endpoint_info]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+      return found_ids_by_info_.contains(endpoint_info);
+    };
+    if (!mutex_.AwaitWithTimeout(absl::Condition(&is_found), timeout)) {
+      return std::nullopt;
+    }
+    return found_ids_by_info_.at(endpoint_info);
+  }
+
+  bool WaitForFoundId(absl::string_view endpoint_id,
+                      absl::Duration timeout = absl::Seconds(1)) {
+    absl::MutexLock lock(mutex_);
+    auto is_found = [this,
+                     endpoint_id]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+      return found_ids_.contains(endpoint_id);
+    };
+    return mutex_.AwaitWithTimeout(absl::Condition(&is_found), timeout);
+  }
+
+  bool WaitForLost(absl::string_view endpoint_id,
+                   absl::Duration timeout = absl::Seconds(1)) {
+    absl::MutexLock lock(mutex_);
+    auto is_lost = [this, endpoint_id]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+      return lost_ids_.contains(endpoint_id);
+    };
+    return mutex_.AwaitWithTimeout(absl::Condition(&is_lost), timeout);
+  }
+
+  bool WasLost(absl::string_view endpoint_id) const {
+    absl::MutexLock lock(mutex_);
+    return lost_ids_.contains(endpoint_id);
+  }
+
+ private:
+  mutable absl::Mutex mutex_;
+  absl::flat_hash_map<ByteArray, std::string> found_ids_by_info_
+      ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_set<std::string> found_ids_ ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_set<std::string> lost_ids_ ABSL_GUARDED_BY(mutex_);
+};
+
+class FakeBluetoothDevice : public api::BluetoothDevice {
+ public:
+  explicit FakeBluetoothDevice(std::string name,
+                               MacAddress mac_address = MacAddress())
+      : name_(std::move(name)), mac_address_(mac_address) {}
+  std::string GetName() const override { return name_; }
+  void SetName(std::string name) { name_ = std::move(name); }
+  MacAddress GetMacAddress() const override { return mac_address_; }
+  void SetMacAddress(MacAddress mac_address) { mac_address_ = mac_address; }
+
+ private:
+  std::string name_;
+  MacAddress mac_address_;
+};
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothNameChangedToUnrecognizedNameRetiresDiscoveredEndpoint) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ByteArray info_a{"endpoint_a"};
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> discovered_id_a;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.mediums.GetBluetoothRadio().Disable();
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_a_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = info_a}),
+              Status{Status::kSuccess});
+    discovered_id_a = recorder_b.WaitForFound(info_a);
+    ASSERT_TRUE(discovered_id_a.has_value());
+
+    // Rename the still-discoverable Bluetooth adapter to a non-Nearby name.
+    peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter().SetName(
+        "Unrecognized Device Name");
+    EXPECT_TRUE(recorder_b.WaitForLost(*discovered_id_a));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *discovered_id_a, info_a),
+            Status{Status::kEndpointUnknown});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostWithUnrecognizedNameRetiresDiscoveredEndpoint) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ByteArray info_a{"endpoint_a"};
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> discovered_id_a;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_a_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = info_a}),
+              Status{Status::kSuccess});
+    discovered_id_a = recorder_b.WaitForFound(info_a);
+    ASSERT_TRUE(discovered_id_a.has_value());
+
+    // Switch out of discoverable mode before renaming so device_name_changed_cb
+    // does not fire; disabling the radio then fires device_lost_cb with an
+    // unrecognized adapter name.
+    BluetoothAdapter& adapter_a =
+        peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter();
+    adapter_a.SetScanMode(BluetoothAdapter::ScanMode::kConnectable);
+    adapter_a.SetName("Unrecognized Device Name");
+    peer_a.mediums.GetBluetoothRadio().Disable();
+
+    EXPECT_TRUE(recorder_b.WaitForLost(*discovered_id_a));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *discovered_id_a, info_a),
+            Status{Status::kEndpointUnknown});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostRetiresAllAliasedEndpointsSharingMacAddress) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ByteArray ble_info{"ble_endpoint"};
+  ByteArray bt_info{"bt_endpoint"};
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothAndBleDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> ble_endpoint_id;
+  std::optional<std::string> bt_endpoint_id;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.handler.StopAdvertising(&client_c_);
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    // Advertise endpoint 1 over BLE (which embeds peer_a's Classic MAC address
+    // and synthesizes a BluetoothEndpoint on peer_b).
+    AdvertisingOptions ble_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.ble = true}}};
+    ASSERT_EQ(peer_a.handler.StartAdvertising(&client_a_, service_id_,
+                                              ble_only_options,
+                                              {.endpoint_info = ble_info}),
+              Status{Status::kSuccess});
+    ble_endpoint_id = recorder_b.WaitForFound(ble_info);
+    ASSERT_TRUE(ble_endpoint_id.has_value());
+
+    // Switch to advertising a distinct endpoint ID over Bluetooth Classic on
+    // the same adapter MAC address, creating two BluetoothEndpoints aliasing
+    // peer_a's BluetoothDevice.
+    peer_a.handler.StopAdvertising(&client_a_);
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_c_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    bt_endpoint_id = recorder_b.WaitForFound(bt_info);
+    ASSERT_TRUE(bt_endpoint_id.has_value());
+
+    // Disabling peer_a's Bluetooth radio fires device_lost_cb while the adapter
+    // name only carries client_c_'s endpoint ID; both aliased
+    // BluetoothEndpoints for peer_a's MAC must be retired.
+    peer_a.mediums.GetBluetoothRadio().Disable();
+    EXPECT_TRUE(recorder_b.WaitForLost(*bt_endpoint_id));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *bt_endpoint_id, bt_info),
+            Status{Status::kEndpointUnknown});
+
+  // Verify the BLE-synthesized BluetoothEndpoint was also retired while
+  // peer_a is already destroyed (only the BleEndpoint remains).
+  ConnectionOptions bluetooth_only_connection_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true}}};
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *ble_endpoint_id, ble_info,
+                              bluetooth_only_connection_options),
+            Status{Status::kError});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothNameChangedRetiresAllAliasedEndpointsSharingMacAddress) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ByteArray ble_info{"ble_endpoint"};
+  ByteArray bt_info{"bt_endpoint"};
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothAndBleDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> ble_endpoint_id;
+  std::optional<std::string> bt_endpoint_id;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.mediums.GetBluetoothRadio().Disable();
+      peer_a.handler.StopAdvertising(&client_c_);
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    AdvertisingOptions ble_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.ble = true}}};
+    ASSERT_EQ(peer_a.handler.StartAdvertising(&client_a_, service_id_,
+                                              ble_only_options,
+                                              {.endpoint_info = ble_info}),
+              Status{Status::kSuccess});
+    ble_endpoint_id = recorder_b.WaitForFound(ble_info);
+    ASSERT_TRUE(ble_endpoint_id.has_value());
+
+    peer_a.handler.StopAdvertising(&client_a_);
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_c_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    bt_endpoint_id = recorder_b.WaitForFound(bt_info);
+    ASSERT_TRUE(bt_endpoint_id.has_value());
+
+    // Renaming the still-discoverable adapter fires BluetoothNameChangedHandler
+    // and must retire both aliased BluetoothEndpoints sharing peer_a's MAC.
+    peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter().SetName(
+        "Unrecognized Device Name");
+    EXPECT_TRUE(recorder_b.WaitForLost(*bt_endpoint_id));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *bt_endpoint_id, bt_info),
+            Status{Status::kEndpointUnknown});
+
+  ConnectionOptions bluetooth_only_connection_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true}}};
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *ble_endpoint_id, ble_info,
+                              bluetooth_only_connection_options),
+            Status{Status::kError});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostDoesNotRetireEndpointsForOtherServiceIds) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ByteArray info_a{"endpoint_a"};
+  ByteArray other_info{"other_endpoint"};
+  static constexpr char kOtherEndpointId[] = "OTHR";
+  static constexpr char kOtherServiceId[] = "other_service";
+  DiscoveryRecorder recorder_b;
+  DiscoveryRecorder oob_recorder;
+  ClientProxy client_oob;
+
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  DiscoveryOptions oob_options = GetBluetoothOnlyDiscoveryOptions();
+  oob_options.is_out_of_band_connection = true;
+  client_oob.StartedDiscovery(kOtherServiceId, Strategy::kP2pCluster,
+                              oob_recorder.MakeListener(), {}, {}, oob_options);
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> discovered_id_a;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_a_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = info_a}),
+              Status{Status::kSuccess});
+    discovered_id_a = recorder_b.WaitForFound(info_a);
+    ASSERT_TRUE(discovered_id_a.has_value());
+
+    MacAddress mac_a =
+        peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter().GetAddress();
+    peer_b.handler.InjectEndpoint(
+        &client_oob, kOtherServiceId,
+        OutOfBandConnectionMetadata{
+            .medium = location::nearby::proto::connections::Medium::BLUETOOTH,
+            .endpoint_id = kOtherEndpointId,
+            .endpoint_info = other_info,
+            .remote_bluetooth_mac_address = GetSixBytesMacAddress(mac_a),
+        });
+    ASSERT_TRUE(oob_recorder.WaitForFoundId(kOtherEndpointId));
+
+    peer_a.mediums.GetBluetoothRadio().Disable();
+    EXPECT_TRUE(recorder_b.WaitForLost(*discovered_id_a));
+  }
+
+  EXPECT_FALSE(oob_recorder.WasLost(kOtherEndpointId));
+  EXPECT_FALSE(recorder_b.WasLost(kOtherEndpointId));
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *discovered_id_a, info_a),
+            Status{Status::kEndpointUnknown});
+
+  // The endpoint on kOtherServiceId must still be cached (failing at connect
+  // rather than kEndpointUnknown).
+  EXPECT_EQ(
+      RequestConnection(peer_b, &client_oob, kOtherEndpointId, other_info),
+      Status{Status::kBluetoothError});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostRetiresCrossServiceAliasedBluetoothEndpoint) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kOtherServiceId[] = "other_service";
+  ByteArray ble_info{"ble_endpoint"};
+  ByteArray bt_info{"bt_endpoint"};
+  DiscoveryRecorder bt_recorder;
+  DiscoveryRecorder ble_recorder;
+  ClientProxy client_ble_scanner;
+
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() {
+    peer_b.handler.StopDiscovery(&client_ble_scanner);
+    peer_b.handler.StopDiscovery(&client_b_);
+  };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          bt_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  DiscoveryOptions ble_only_discovery_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.ble = true}}};
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_ble_scanner, kOtherServiceId,
+                                          ble_only_discovery_options,
+                                          ble_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> ble_endpoint_id;
+  std::optional<std::string> bt_endpoint_id;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.handler.StopAdvertising(&client_c_);
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    // Advertise over BLE on kOtherServiceId so client_ble_scanner caches a
+    // BluetoothEndpoint referencing peer_a's active BluetoothDevice.
+    AdvertisingOptions ble_only_advertising_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.ble = true}}};
+    ASSERT_EQ(peer_a.handler.StartAdvertising(&client_a_, kOtherServiceId,
+                                              ble_only_advertising_options,
+                                              {.endpoint_info = ble_info}),
+              Status{Status::kSuccess});
+    ble_endpoint_id = ble_recorder.WaitForFound(ble_info);
+    ASSERT_TRUE(ble_endpoint_id.has_value());
+
+    peer_a.handler.StopAdvertising(&client_a_);
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_c_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    bt_endpoint_id = bt_recorder.WaitForFound(bt_info);
+    ASSERT_TRUE(bt_endpoint_id.has_value());
+
+    // Losing peer_a on service_id_ must also retire the cross-service
+    // BluetoothEndpoint sharing the same underlying api::BluetoothDevice.
+    peer_a.mediums.GetBluetoothRadio().Disable();
+    EXPECT_TRUE(bt_recorder.WaitForLost(*bt_endpoint_id));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *bt_endpoint_id, bt_info),
+            Status{Status::kEndpointUnknown});
+
+  // Verify kOtherServiceId's BLE-synthesized BluetoothEndpoint was retired
+  // while peer_a is already destroyed (only the BleEndpoint remains).
+  ConnectionOptions bluetooth_only_connection_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true}}};
+  EXPECT_EQ(RequestConnection(peer_b, &client_ble_scanner, *ble_endpoint_id,
+                              ble_info, bluetooth_only_connection_options),
+            Status{Status::kError});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothNameChangedDoesNotRetireEndpointsForOtherServiceIds) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kOtherServiceId[] = "other_service";
+  ByteArray ble_info{"ble_endpoint"};
+  ByteArray bt_info{"bt_endpoint"};
+  DiscoveryRecorder bt_recorder;
+  DiscoveryRecorder ble_recorder;
+  ClientProxy client_ble_scanner;
+
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() {
+    peer_b.handler.StopDiscovery(&client_ble_scanner);
+    peer_b.handler.StopDiscovery(&client_b_);
+  };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          bt_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  DiscoveryOptions ble_only_discovery_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.ble = true}}};
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_ble_scanner, kOtherServiceId,
+                                          ble_only_discovery_options,
+                                          ble_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> ble_endpoint_id;
+  std::optional<std::string> bt_endpoint_id;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.mediums.GetBluetoothRadio().Disable();
+      peer_a.handler.StopAdvertising(&client_c_);
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    AdvertisingOptions ble_only_advertising_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.ble = true}}};
+    ASSERT_EQ(peer_a.handler.StartAdvertising(&client_a_, kOtherServiceId,
+                                              ble_only_advertising_options,
+                                              {.endpoint_info = ble_info}),
+              Status{Status::kSuccess});
+    ble_endpoint_id = ble_recorder.WaitForFound(ble_info);
+    ASSERT_TRUE(ble_endpoint_id.has_value());
+
+    peer_a.handler.StopAdvertising(&client_a_);
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_c_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    bt_endpoint_id = bt_recorder.WaitForFound(bt_info);
+    ASSERT_TRUE(bt_endpoint_id.has_value());
+
+    // Renaming on service_id_ uses kServiceOnly and must retire service_id_'s
+    // BluetoothEndpoint without retiring kOtherServiceId's BluetoothEndpoint.
+    peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter().SetName(
+        "Unrecognized Device Name");
+    EXPECT_TRUE(bt_recorder.WaitForLost(*bt_endpoint_id));
+    EXPECT_EQ(RequestConnection(peer_b, &client_b_, *bt_endpoint_id, bt_info),
+              Status{Status::kEndpointUnknown});
+    EXPECT_FALSE(ble_recorder.WasLost(*ble_endpoint_id));
+
+    // Confirm kOtherServiceId's BluetoothEndpoint is still cached (attempting a
+    // Bluetooth connect fails with kBluetoothError rather than kError).
+    ConnectionOptions bluetooth_only_connection_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true}}};
+    EXPECT_EQ(RequestConnection(peer_b, &client_ble_scanner, *ble_endpoint_id,
+                                ble_info, bluetooth_only_connection_options),
+              Status{Status::kBluetoothError});
+  }
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostNotifiesOwningClientForCrossServiceEndpoint) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kOtherServiceId[] = "other_service";
+  ByteArray wifi_info{"wifi_endpoint"};
+  ByteArray bt_info{"bt_endpoint"};
+  DiscoveryRecorder bt_recorder;
+  DiscoveryRecorder other_service_recorder;
+  ClientProxy client_other_service;
+
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() {
+    peer_b.handler.StopDiscovery(&client_other_service);
+    peer_b.handler.StopDiscovery(&client_b_);
+  };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          bt_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  DiscoveryOptions other_service_discovery_options{
+      {Strategy::kP2pCluster,
+       BooleanMediumSelector{.bluetooth = true, .wifi_lan = true}}};
+  ASSERT_EQ(peer_b.handler.StartDiscovery(
+                &client_other_service, kOtherServiceId,
+                other_service_discovery_options,
+                other_service_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> wifi_endpoint_id;
+  std::optional<std::string> bt_endpoint_id;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.handler.StopAdvertising(&client_c_);
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    AdvertisingOptions wifi_lan_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.wifi_lan = true}}};
+    ASSERT_EQ(peer_a.handler.StartAdvertising(&client_a_, kOtherServiceId,
+                                              wifi_lan_only_options,
+                                              {.endpoint_info = wifi_info}),
+              Status{Status::kSuccess});
+    wifi_endpoint_id = other_service_recorder.WaitForFound(wifi_info);
+    ASSERT_TRUE(wifi_endpoint_id.has_value());
+
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_c_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    bt_endpoint_id = bt_recorder.WaitForFound(bt_info);
+    ASSERT_TRUE(bt_endpoint_id.has_value());
+
+    // Append a BluetoothEndpoint on kOtherServiceId referencing peer_a's active
+    // api::BluetoothDevice without initiating a transport connection.
+    ConnectionOptions append_bt_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{}}};
+    append_bt_only_options.remote_bluetooth_mac_address =
+        peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter().GetAddress();
+    EXPECT_EQ(RequestConnection(peer_b, &client_other_service,
+                                *wifi_endpoint_id, wifi_info,
+                                append_bt_only_options),
+              Status{Status::kError});
+
+    // Remove the WifiLanEndpoint so the cross-service BluetoothEndpoint is the
+    // sole remaining medium for wifi_endpoint_id on kOtherServiceId.
+    peer_a.handler.StopAdvertising(&client_a_);
+    env_.Sync();
+
+    // Flush peer_b's PCP handler thread and verify wifi_endpoint_id is still
+    // cached (via BluetoothEndpoint) and has not been reported lost yet.
+    ConnectionOptions no_medium_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{}}};
+    EXPECT_EQ(RequestConnection(peer_b, &client_other_service,
+                                *wifi_endpoint_id, wifi_info,
+                                no_medium_options),
+              Status{Status::kError});
+    EXPECT_FALSE(other_service_recorder.WasLost(*wifi_endpoint_id));
+
+    // Losing peer_a on service_id_ must retire kOtherServiceId's sole remaining
+    // BluetoothEndpoint and notify client_other_service.
+    peer_a.mediums.GetBluetoothRadio().Disable();
+    EXPECT_TRUE(bt_recorder.WaitForLost(*bt_endpoint_id));
+    EXPECT_TRUE(other_service_recorder.WaitForLost(*wifi_endpoint_id));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *bt_endpoint_id, bt_info),
+            Status{Status::kEndpointUnknown});
+  EXPECT_EQ(RequestConnection(peer_b, &client_other_service, *wifi_endpoint_id,
+                              wifi_info),
+            Status{Status::kEndpointUnknown});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostRetiresCrossServiceEndpointAfterStopDiscovery) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kOtherServiceId[] = "other_service";
+  ByteArray wifi_info{"wifi_endpoint"};
+  ByteArray bt_info{"bt_endpoint"};
+  DiscoveryRecorder bt_recorder;
+  DiscoveryRecorder other_service_recorder;
+  std::optional<ClientProxy> client_other_service;
+  client_other_service.emplace();
+
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() {
+    if (client_other_service.has_value()) {
+      peer_b.handler.StopDiscovery(&*client_other_service);
+    }
+    peer_b.handler.StopDiscovery(&client_b_);
+  };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          bt_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  DiscoveryOptions other_service_discovery_options{
+      {Strategy::kP2pCluster,
+       BooleanMediumSelector{.bluetooth = true, .wifi_lan = true}}};
+  ASSERT_EQ(peer_b.handler.StartDiscovery(
+                &*client_other_service, kOtherServiceId,
+                other_service_discovery_options,
+                other_service_recorder.MakeListener()),
+            Status{Status::kSuccess});
+
+  std::optional<std::string> wifi_endpoint_id;
+  std::optional<std::string> bt_endpoint_id;
+  {
+    TestPeer peer_a;
+    absl::Cleanup stop_a = [&]() {
+      peer_a.handler.StopAdvertising(&client_c_);
+      peer_a.handler.StopAdvertising(&client_a_);
+    };
+
+    AdvertisingOptions wifi_lan_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.wifi_lan = true}}};
+    ASSERT_EQ(peer_a.handler.StartAdvertising(&client_a_, kOtherServiceId,
+                                              wifi_lan_only_options,
+                                              {.endpoint_info = wifi_info}),
+              Status{Status::kSuccess});
+    wifi_endpoint_id = other_service_recorder.WaitForFound(wifi_info);
+    ASSERT_TRUE(wifi_endpoint_id.has_value());
+
+    ASSERT_EQ(peer_a.handler.StartAdvertising(
+                  &client_c_, service_id_, GetBluetoothOnlyAdvertisingOptions(),
+                  {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    bt_endpoint_id = bt_recorder.WaitForFound(bt_info);
+    ASSERT_TRUE(bt_endpoint_id.has_value());
+
+    ConnectionOptions append_bt_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{}}};
+    append_bt_only_options.remote_bluetooth_mac_address =
+        peer_a.mediums.GetBluetoothRadio().GetBluetoothAdapter().GetAddress();
+    EXPECT_EQ(RequestConnection(peer_b, &*client_other_service,
+                                *wifi_endpoint_id, wifi_info,
+                                append_bt_only_options),
+              Status{Status::kError});
+
+    peer_a.handler.StopAdvertising(&client_a_);
+    env_.Sync();
+
+    // Stop discovery on kOtherServiceId and destroy its ClientProxy before
+    // losing peer_a so RetireBluetoothEndpoints must fall back to client_b_
+    // without touching the destroyed client or notifying client_b_.
+    peer_b.handler.StopDiscovery(&*client_other_service);
+    client_other_service.reset();
+
+    peer_a.mediums.GetBluetoothRadio().Disable();
+    EXPECT_TRUE(bt_recorder.WaitForLost(*bt_endpoint_id));
+  }
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *bt_endpoint_id, bt_info),
+            Status{Status::kEndpointUnknown});
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, *wifi_endpoint_id, wifi_info),
+            Status{Status::kEndpointUnknown});
+  EXPECT_FALSE(bt_recorder.WasLost(*wifi_endpoint_id));
+  EXPECT_FALSE(other_service_recorder.WasLost(*wifi_endpoint_id));
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostRetiresUnsetMacEndpointByDeviceIdentity) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kEndpointId[] = "EP01";
+  ByteArray info_a{"endpoint_a"};
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  BluetoothAdapter peer_adapter;
+  FakeBluetoothDevice unset_mac_device(
+      EncodeBluetoothDeviceName(kEndpointId, info_a));
+  NotifyBluetoothDeviceState(
+      peer_adapter, unset_mac_device, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  ASSERT_TRUE(recorder_b.WaitForFoundId(kEndpointId));
+
+  // Change the name to an unrecognized value before loss so the name-parsing
+  // fallback cannot succeed and retirement must happen via device_identity.
+  unset_mac_device.SetName("Unrecognized Device Name");
+  NotifyBluetoothDeviceState(peer_adapter, unset_mac_device, /*enabled=*/false,
+                             BluetoothAdapter::ScanMode::kNone);
+  EXPECT_TRUE(recorder_b.WaitForLost(kEndpointId));
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, kEndpointId, info_a),
+            Status{Status::kEndpointUnknown});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostFallsBackToDeviceNameWhenMacAddressUnset) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kEndpointId[] = "EP01";
+  ByteArray info_a{"endpoint_a"};
+  std::string encoded_name = EncodeBluetoothDeviceName(kEndpointId, info_a);
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  BluetoothAdapter peer_adapter;
+  FakeBluetoothDevice discovered_device(encoded_name);
+  NotifyBluetoothDeviceState(
+      peer_adapter, discovered_device, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  ASSERT_TRUE(recorder_b.WaitForFoundId(kEndpointId));
+
+  // Register a distinct FakeBluetoothDevice instance with an unrecognized name
+  // so MediumEnvironment tracks it without caching an endpoint, then fire loss
+  // with `encoded_name` to exercise the device-name parsing fallback.
+  BluetoothAdapter fallback_adapter;
+  FakeBluetoothDevice fallback_lost_device("Unrecognized Device Name");
+  NotifyBluetoothDeviceState(
+      fallback_adapter, fallback_lost_device, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  fallback_lost_device.SetName(encoded_name);
+  NotifyBluetoothDeviceState(fallback_adapter, fallback_lost_device,
+                             /*enabled=*/false,
+                             BluetoothAdapter::ScanMode::kNone);
+  EXPECT_TRUE(recorder_b.WaitForLost(kEndpointId));
+
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, kEndpointId, info_a),
+            Status{Status::kEndpointUnknown});
+
+  NotifyBluetoothDeviceState(peer_adapter, discovered_device, /*enabled=*/false,
+                             BluetoothAdapter::ScanMode::kNone);
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothNameChangedDoesNotRetireOtherUnsetMacEndpoints) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kEndpointIdA[] = "EPA1";
+  static constexpr char kEndpointIdB1[] = "EPB1";
+  static constexpr char kEndpointIdB2[] = "EPB2";
+  ByteArray info_a{"endpoint_a"};
+  ByteArray info_b1{"endpoint_b1"};
+  ByteArray info_b2{"endpoint_b2"};
+
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  BluetoothAdapter peer_adapter_a;
+  FakeBluetoothDevice unset_mac_device_a(
+      EncodeBluetoothDeviceName(kEndpointIdA, info_a));
+  NotifyBluetoothDeviceState(
+      peer_adapter_a, unset_mac_device_a, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  ASSERT_TRUE(recorder_b.WaitForFoundId(kEndpointIdA));
+
+  BluetoothAdapter peer_adapter_b;
+  FakeBluetoothDevice unset_mac_device_b(
+      EncodeBluetoothDeviceName(kEndpointIdB1, info_b1));
+  NotifyBluetoothDeviceState(
+      peer_adapter_b, unset_mac_device_b, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  ASSERT_TRUE(recorder_b.WaitForFoundId(kEndpointIdB1));
+
+  // Renaming unset_mac_device_b triggers BluetoothNameChangedHandler with an
+  // unset MacAddress; it must retire unset_mac_device_b's prior endpoint
+  // without retiring unset_mac_device_a's endpoint.
+  unset_mac_device_b.SetName(EncodeBluetoothDeviceName(kEndpointIdB2, info_b2));
+  NotifyBluetoothDeviceState(
+      peer_adapter_b, unset_mac_device_b, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  EXPECT_TRUE(recorder_b.WaitForLost(kEndpointIdB1));
+  ASSERT_TRUE(recorder_b.WaitForFoundId(kEndpointIdB2));
+  EXPECT_FALSE(recorder_b.WasLost(kEndpointIdA));
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, kEndpointIdB1, info_b1),
+            Status{Status::kEndpointUnknown});
+
+  // Renaming unset_mac_device_b to an unrecognized name must retire its own
+  // endpoint while leaving unset_mac_device_a intact.
+  unset_mac_device_b.SetName("Unrecognized Device Name");
+  NotifyBluetoothDeviceState(
+      peer_adapter_b, unset_mac_device_b, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  EXPECT_TRUE(recorder_b.WaitForLost(kEndpointIdB2));
+  EXPECT_FALSE(recorder_b.WasLost(kEndpointIdA));
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, kEndpointIdB2, info_b2),
+            Status{Status::kEndpointUnknown});
+
+  // Confirm unset_mac_device_a is still tracked and retires when lost.
+  NotifyBluetoothDeviceState(peer_adapter_a, unset_mac_device_a,
+                             /*enabled=*/false,
+                             BluetoothAdapter::ScanMode::kNone);
+  EXPECT_TRUE(recorder_b.WaitForLost(kEndpointIdA));
+
+  NotifyBluetoothDeviceState(peer_adapter_b, unset_mac_device_b,
+                             /*enabled=*/false,
+                             BluetoothAdapter::ScanMode::kNone);
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       BluetoothDeviceLostWithMismatchedMacDoesNotRetireReusedDeviceIdentity) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kEndpointId[] = "EP01";
+  ByteArray info_a{"endpoint_a"};
+  MacAddress mac_a;
+  ASSERT_TRUE(MacAddress::FromString("11:22:33:44:55:66", mac_a));
+  MacAddress mac_b;
+  ASSERT_TRUE(MacAddress::FromString("AA:BB:CC:DD:EE:FF", mac_b));
+
+  DiscoveryRecorder recorder_b;
+  TestPeer peer_b;
+  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
+                                          GetBluetoothOnlyDiscoveryOptions(),
+                                          recorder_b.MakeListener()),
+            Status{Status::kSuccess});
+
+  BluetoothAdapter peer_adapter;
+  FakeBluetoothDevice fake_device(
+      EncodeBluetoothDeviceName(kEndpointId, info_a), mac_a);
+  NotifyBluetoothDeviceState(
+      peer_adapter, fake_device, /*enabled=*/true,
+      BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  ASSERT_TRUE(recorder_b.WaitForFoundId(kEndpointId));
+
+  // Simulate ABA pointer reuse: the lost event carries the same device_identity
+  // address as the cached endpoint, but a distinct set MAC address.
+  fake_device.SetMacAddress(mac_b);
+  fake_device.SetName("Unrecognized Device Name");
+  NotifyBluetoothDeviceState(peer_adapter, fake_device, /*enabled=*/false,
+                             BluetoothAdapter::ScanMode::kNone);
+
+  // Flush peer_b's PCP handler thread and confirm the endpoint was not retired.
+  ConnectionOptions no_medium_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{}}};
+  EXPECT_EQ(RequestConnection(peer_b, &client_b_, kEndpointId, info_a,
+                              no_medium_options),
+            Status{Status::kError});
+  EXPECT_FALSE(recorder_b.WasLost(kEndpointId));
 }
 
 }  // namespace

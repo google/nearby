@@ -15,15 +15,26 @@
 #include "connections/implementation/pcp_manager.h"
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "connections/advertising_options.h"
+#include "connections/connection_options.h"
+#include "connections/discovery_options.h"
+#include "connections/implementation/bwu_manager.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel_manager.h"
+#include "connections/implementation/endpoint_manager.h"
+#include "connections/implementation/injected_bluetooth_device_store.h"
+#include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mock_device.h"
 #include "connections/implementation/simulation_user.h"
 #include "connections/medium_selector.h"
@@ -286,6 +297,166 @@ TEST_F(PcpManagerTest, TestUpdateDiscoveryFailsWithoutPcpHandler) {
   EXPECT_EQ(user_a.UpdateDiscoveryOptions(kServiceId).value,
             Status::Value::kOutOfOrderApiCall);
   env_.Stop();
+}
+
+TEST_F(PcpManagerTest,
+       StopDiscoveryAfterStrategySwitchCleansUpOriginatingHandler) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  static constexpr char kBluetoothServiceId[] = "bt_service";
+  static constexpr char kOtherServiceId[] = "other_service";
+  static constexpr char kStarServiceId[] = "star_service";
+  ByteArray bt_info{"bt_endpoint"};
+  ByteArray wifi_info{"wifi_endpoint"};
+  absl::Notification bt_found_latch;
+  absl::Notification bt_lost_latch;
+  absl::Notification wifi_found_latch;
+  std::string bt_endpoint_id;
+  std::string wifi_endpoint_id;
+  std::string bt_lost_id;
+  std::atomic<bool> other_lost{false};
+  ClientProxy client_bt;
+  auto client_other = std::make_unique<ClientProxy>();
+  ClientProxy client_star;
+
+  Mediums mediums_b;
+  EndpointChannelManager ecm_b;
+  EndpointManager em_b(&ecm_b);
+  BwuManager bwu_b(mediums_b, em_b, ecm_b, {}, {});
+  InjectedBluetoothDeviceStore ibds_b;
+  PcpManager pcp_manager_b(mediums_b, ecm_b, em_b, bwu_b, ibds_b);
+  absl::Cleanup stop_b = [&]() {
+    pcp_manager_b.StopDiscovery(&client_star);
+    if (client_other != nullptr) {
+      pcp_manager_b.StopDiscovery(client_other.get());
+    }
+    pcp_manager_b.StopDiscovery(&client_bt);
+    pcp_manager_b.DisconnectFromEndpointManager();
+    bwu_b.Shutdown();
+  };
+
+  DiscoveryOptions bt_cluster_options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true}}};
+  ASSERT_EQ(pcp_manager_b.StartDiscovery(
+                &client_bt, kBluetoothServiceId, bt_cluster_options,
+                {
+                    .endpoint_found_cb =
+                        [&](const std::string& endpoint_id,
+                            const ByteArray& endpoint_info,
+                            const std::string&) {
+                          if (endpoint_info == bt_info &&
+                              !bt_found_latch.HasBeenNotified()) {
+                            bt_endpoint_id = endpoint_id;
+                            bt_found_latch.Notify();
+                          }
+                        },
+                    .endpoint_lost_cb =
+                        [&](const std::string& endpoint_id) {
+                          if (endpoint_id == bt_endpoint_id &&
+                              !bt_lost_latch.HasBeenNotified()) {
+                            bt_lost_id = endpoint_id;
+                            bt_lost_latch.Notify();
+                          }
+                        },
+                }),
+            Status{Status::kSuccess});
+
+  DiscoveryOptions other_cluster_options{
+      {Strategy::kP2pCluster,
+       BooleanMediumSelector{.bluetooth = true, .wifi_lan = true}}};
+  ASSERT_EQ(pcp_manager_b.StartDiscovery(
+                client_other.get(), kOtherServiceId, other_cluster_options,
+                {
+                    .endpoint_found_cb =
+                        [&](const std::string& endpoint_id,
+                            const ByteArray& endpoint_info,
+                            const std::string&) {
+                          if (endpoint_info == wifi_info &&
+                              !wifi_found_latch.HasBeenNotified()) {
+                            wifi_endpoint_id = endpoint_id;
+                            wifi_found_latch.Notify();
+                          }
+                        },
+                    .endpoint_lost_cb =
+                        [&](const std::string&) {
+                          other_lost.store(true, std::memory_order_relaxed);
+                        },
+                }),
+            Status{Status::kSuccess});
+
+  {
+    ClientProxy client_a_wifi;
+    ClientProxy client_a_bt;
+    Mediums mediums_a;
+    EndpointChannelManager ecm_a;
+    EndpointManager em_a(&ecm_a);
+    BwuManager bwu_a(mediums_a, em_a, ecm_a, {}, {});
+    InjectedBluetoothDeviceStore ibds_a;
+    PcpManager pcp_manager_a(mediums_a, ecm_a, em_a, bwu_a, ibds_a);
+    absl::Cleanup stop_a = [&]() {
+      pcp_manager_a.StopAdvertising(&client_a_bt);
+      pcp_manager_a.StopAdvertising(&client_a_wifi);
+      pcp_manager_a.DisconnectFromEndpointManager();
+      bwu_a.Shutdown();
+    };
+
+    AdvertisingOptions wifi_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.wifi_lan = true}}};
+    ASSERT_EQ(pcp_manager_a.StartAdvertising(&client_a_wifi, kOtherServiceId,
+                                             wifi_only_options,
+                                             {.endpoint_info = wifi_info}),
+              Status{Status::kSuccess});
+    ASSERT_TRUE(wifi_found_latch.WaitForNotificationWithTimeout(
+        absl::Seconds(1)));
+
+    AdvertisingOptions bt_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true}}};
+    ASSERT_EQ(pcp_manager_a.StartAdvertising(&client_a_bt, kBluetoothServiceId,
+                                             bt_only_options,
+                                             {.endpoint_info = bt_info}),
+              Status{Status::kSuccess});
+    ASSERT_TRUE(bt_found_latch.WaitForNotificationWithTimeout(
+        absl::Seconds(1)));
+
+    // Append a cross-service BluetoothEndpoint on kOtherServiceId sharing
+    // peer_a's api::BluetoothDevice, then stop WifiLan advertising so the
+    // BluetoothEndpoint is the sole remaining medium for wifi_endpoint_id.
+    ConnectionOptions append_bt_only_options{
+        {Strategy::kP2pCluster, BooleanMediumSelector{}}};
+    append_bt_only_options.remote_bluetooth_mac_address =
+        mediums_a.GetBluetoothRadio().GetBluetoothAdapter().GetAddress();
+    EXPECT_EQ(pcp_manager_b.RequestConnection(
+                  client_other.get(), wifi_endpoint_id,
+                  {.endpoint_info = wifi_info}, append_bt_only_options),
+              Status{Status::kError});
+
+    pcp_manager_a.StopAdvertising(&client_a_wifi);
+    env_.Sync();
+
+    // Switch PcpManager::current_ to P2pStar before stopping and destroying
+    // client_other.
+    DiscoveryOptions star_wifi_options{
+        {Strategy::kP2pStar, BooleanMediumSelector{.wifi_lan = true}}};
+    ASSERT_EQ(pcp_manager_b.StartDiscovery(&client_star, kStarServiceId,
+                                           star_wifi_options, {}),
+              Status{Status::kSuccess});
+
+    pcp_manager_b.StopDiscovery(client_other.get());
+    client_other.reset();
+
+    // Losing peer_a's Bluetooth device retires wifi_endpoint_id on the
+    // P2pCluster handler and must not dereference the destroyed client_other.
+    mediums_a.GetBluetoothRadio().Disable();
+    EXPECT_TRUE(bt_lost_latch.WaitForNotificationWithTimeout(absl::Seconds(1)));
+  }
+
+  pcp_manager_b.StopDiscovery(&client_bt);
+  EXPECT_EQ(bt_lost_id, bt_endpoint_id);
+  EXPECT_FALSE(other_lost.load(std::memory_order_relaxed));
+  EXPECT_FALSE(client_bt.IsDiscovering());
+  EXPECT_FALSE(
+      mediums_b.GetBluetoothClassic().IsDiscovering(kBluetoothServiceId));
 }
 
 }  // namespace

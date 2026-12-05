@@ -2451,6 +2451,8 @@ bool BasePcpHandler::AppendRemoteBluetoothMacAddressEndpoint(
            location::nearby::proto::connections::Medium::BLUETOOTH,
            WebRtcState::kUnconnectable},
           remote_bluetooth_device,
+          remote_bluetooth_mac_address,
+          BluetoothEndpoint::GetDeviceIdentity(remote_bluetooth_device),
       });
 
   discovered_endpoints_.emplace(endpoint_id, std::move(bluetooth_endpoint));

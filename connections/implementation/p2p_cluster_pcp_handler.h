@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "connections/advertising_options.h"
@@ -57,6 +58,7 @@
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/expected.h"
+#include "internal/platform/mac_address.h"
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/wifi_aware_service_info.h"
 #include "internal/platform/wifi_lan.h"
@@ -99,10 +101,12 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   // @PCPHandlerThread
   BasePcpHandler::StartOperationResult StartDiscoveryImpl(
       ClientProxy* client, const std::string& service_id,
-      const DiscoveryOptions& discovery_options) override;
+      const DiscoveryOptions& discovery_options)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
-  Status StopDiscoveryImpl(ClientProxy* client) override;
+  Status StopDiscoveryImpl(ClientProxy* client)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
   Status InjectEndpointImpl(
@@ -159,6 +163,11 @@ class P2pClusterPcpHandler : public BasePcpHandler {
     bool bt = false;
   };
 
+  enum class BluetoothEndpointRetirementScope {
+    kServiceOnly,
+    kDeviceLostAcrossServices,
+  };
+
   using BluetoothDiscoveredDeviceCallback =
       BluetoothClassicInterface::DiscoveredDeviceCallback;
   using BleDiscoveredPeripheralCallback = Ble::DiscoveredPeripheralCallback;
@@ -182,6 +191,21 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   bool IsRecognizedBluetoothEndpoint(const std::string& name_string,
                                      const std::string& service_id,
                                      const BluetoothDeviceName& name) const;
+  // Retires cached BluetoothEndpoints matching `mac_address` or
+  // `device_identity` and returns true if at least one endpoint was retired.
+  // `kServiceOnly` restricts both `mac_address` and `device_identity` matches
+  // to `service_id`. `kDeviceLostAcrossServices` also retires
+  // `device_identity` matches on other services while keeping MAC-only
+  // matching scoped to `service_id`, routing `OnEndpointLost` to the owning
+  // discovering client for each retired endpoint's service_id (falling back to
+  // `client` if that service is no longer discovering).
+  bool RetireBluetoothEndpoints(ClientProxy* client,
+                                absl::string_view service_id,
+                                MacAddress mac_address,
+                                std::uintptr_t device_identity,
+                                BluetoothEndpointRetirementScope scope,
+                                absl::string_view reason)
+      RUN_ON_PCP_HANDLER_THREAD();
   void BluetoothDeviceDiscoveredHandler(ClientProxy* client,
                                         const std::string& service_id,
                                         BluetoothDevice device);
@@ -347,6 +371,10 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   // Maps service id to its client.
   absl::flat_hash_map<std::string, ClientProxy*>
       paused_bluetooth_clients_discoveries_;
+
+  // Maps an active discovering service_id to its owning ClientProxy.
+  absl::flat_hash_map<std::string, ClientProxy*>
+      discovering_clients_by_service_id_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 };
 
 }  // namespace connections

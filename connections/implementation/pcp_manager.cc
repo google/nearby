@@ -107,13 +107,24 @@ Status PcpManager::StartDiscovery(ClientProxy* client,
     return {Status::kError};
   }
 
-  return current_->StartDiscovery(client, service_id, discovery_options,
-                                  std::move(listener));
+  PcpHandler* handler = current_;
+  Status status = handler->StartDiscovery(client, service_id, discovery_options,
+                                          std::move(listener));
+  if (status.Ok()) {
+    discovering_handler_by_client_.insert_or_assign(client, handler);
+  }
+  return status;
 }
 
 void PcpManager::StopDiscovery(ClientProxy* client) {
-  if (current_) {
-    current_->StopDiscovery(client);
+  PcpHandler* handler = current_;
+  if (auto it = discovering_handler_by_client_.find(client);
+      it != discovering_handler_by_client_.end()) {
+    handler = it->second;
+    discovering_handler_by_client_.erase(it);
+  }
+  if (handler) {
+    handler->StopDiscovery(client);
   }
 }
 
