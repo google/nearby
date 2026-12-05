@@ -17,14 +17,16 @@
 
 #include "absl/functional/any_invocable.h"
 
-namespace nearby {
-namespace api {
+namespace nearby::api {
 
 class Timer {
  public:
   virtual ~Timer() = default;
 
   // Creates a timer based on interval.
+  //
+  // Single-use: `Create()` may succeed at most once and cannot be called after
+  // `Stop()`.
   //
   // @param delay The amount of time in milliseconds relative to the current
   //        time that must elapse before the timer is signaled for the first
@@ -41,7 +43,6 @@ class Timer {
   virtual bool Stop() = 0;
 };
 
-}  // namespace api
-}  // namespace nearby
+}  // namespace nearby::api
 
 #endif  // PLATFORM_API_TIMER_H_

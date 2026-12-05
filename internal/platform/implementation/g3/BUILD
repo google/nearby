@@ -35,6 +35,7 @@ cc_library(
         "scheduled_executor.cc",
         "single_thread_executor.cc",
         "system_clock.cc",
+        "timer.cc",
     ],
     hdrs = [
         "atomic_boolean.h",
@@ -257,6 +258,22 @@ cc_test(
         "//internal/platform:test_util",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "timer_test",
+    srcs = ["timer_test.cc"],
+    deps = [
+        ":g3",
+        ":types",
+        "//internal/platform:base",
+        "//internal/platform:test_util",
+        "//internal/platform/implementation:types",
+        "@com_github_protobuf_matchers//protobuf-matchers",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
