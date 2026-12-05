@@ -26,7 +26,6 @@
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/wifi_direct/wifi_direct.h"
 #include "connections/implementation/offline_frames.h"
-#include "connections/strategy.h"
 #include "internal/base/masker.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -114,8 +113,7 @@ std::string WifiDirectBwuHandler::HandleInitializeUpgradedMediumForEndpoint(
               << ", Frequency: " << freq;
   }
 
-  bool disabling_encryption =
-      !client->GetAdvertisingOptions().strategy.RequiresEncryption();
+  bool disabling_encryption = !client->IsEncryptionRequired(endpoint_id);
   return parser::ForBwuWifiDirectPathAvailable(
       ssid, password, port, freq,
       /* supports_disabling_encryption */ disabling_encryption, gateway,

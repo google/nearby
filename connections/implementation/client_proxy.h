@@ -303,6 +303,11 @@ class ClientProxy final {
   DiscoveryOptions GetDiscoveryOptions() const ABSL_LOCKS_EXCLUDED(mutex_);
   v3::ConnectionListeningOptions GetListeningOptions() const
       ABSL_LOCKS_EXCLUDED(mutex_);
+  // Returns true if encryption must be enforced for `endpoint_id`, failing
+  // closed when the endpoint is unknown or its registered connection strategy
+  // is not Strategy::kP2pPointToPoint.
+  bool IsEncryptionRequired(absl::string_view endpoint_id) const
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Enters stable endpoint ID mode.
   void EnterStableEndpointIdMode() ABSL_LOCKS_EXCLUDED(mutex_);

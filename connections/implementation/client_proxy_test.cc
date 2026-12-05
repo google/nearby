@@ -2678,6 +2678,106 @@ TEST_F(ClientProxyTest, ReusedEndpointGetsFreshCancellationFlag) {
   EXPECT_NE(fresh_flag.get(), readded_flag.get());
   EXPECT_FALSE(fresh_flag->Cancelled());
 }
+
+TEST_F(ClientProxyTest, IsEncryptionRequiredDefaultsToTrueForUnknownEndpoint) {
+  EXPECT_TRUE(client1()->IsEncryptionRequired("UNKNOWN_EP"));
+}
+
+TEST_F(ClientProxyTest, IsEncryptionRequiredHonorsConnectionStrategy) {
+  client1()->OnConnectionInitiated(
+      "EP_NONE", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kNone}}, {}, "tok0");
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP_NONE"));
+
+  client1()->OnConnectionInitiated(
+      "EP_CLUSTER", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pCluster}}, {}, "tok1");
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP_CLUSTER"));
+
+  client1()->OnConnectionInitiated(
+      "EP_STAR", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pStar}}, {}, "tok2");
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP_STAR"));
+
+  client1()->OnConnectionInitiated(
+      "EP_P2P", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "tok3");
+  EXPECT_FALSE(client1()->IsEncryptionRequired("EP_P2P"));
+}
+
+TEST_F(ClientProxyTest,
+       IsEncryptionRequiredIsolatesConcurrentEndpointStrategies) {
+  client1()->OnConnectionInitiated(
+      "EP1", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pCluster}}, {}, "tok1");
+  client1()->OnConnectionInitiated(
+      "EP2", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "tok2");
+
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP1"));
+  EXPECT_FALSE(client1()->IsEncryptionRequired("EP2"));
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP3"));
+}
+
+TEST_F(ClientProxyTest,
+       IsEncryptionRequiredIgnoresAdvertisingAndDiscoveryOptionUpdates) {
+  client1()->StartedAdvertising(
+      service_id_, Strategy::kP2pPointToPoint, advertising_connection_listener_,
+      absl::MakeSpan(mediums_), /*operation_result_with_mediums=*/{},
+      AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
+  client1()->StartedDiscovery(
+      service_id_, Strategy::kP2pPointToPoint, {}, absl::MakeSpan(mediums_),
+      /*operation_result_with_medium=*/{},
+      DiscoveryOptions{{.strategy = Strategy::kP2pPointToPoint}});
+  client1()->StartedListeningForIncomingConnections(
+      service_id_, Strategy::kP2pPointToPoint, {},
+      {.strategy = Strategy::kP2pPointToPoint});
+
+  client1()->OnConnectionInitiated(
+      "EP_CLUSTER", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pCluster}}, {}, "tok1");
+  client1()->OnConnectionInitiated(
+      "EP_P2P", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "tok2");
+
+  client1()->UpdateAdvertisingOptions(
+      AdvertisingOptions{{.strategy = Strategy::kP2pCluster}});
+  client1()->UpdateDiscoveryOptions(
+      DiscoveryOptions{{.strategy = Strategy::kP2pCluster}});
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP_CLUSTER"));
+  EXPECT_FALSE(client1()->IsEncryptionRequired("EP_P2P"));
+
+  client1()->UpdateAdvertisingOptions(
+      AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
+  client1()->UpdateDiscoveryOptions(
+      DiscoveryOptions{{.strategy = Strategy::kP2pPointToPoint}});
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP_CLUSTER"));
+  EXPECT_FALSE(client1()->IsEncryptionRequired("EP_P2P"));
+}
+
+TEST_F(ClientProxyTest,
+       IsEncryptionRequiredRevertsToTrueOnDisconnectedAndReset) {
+  client1()->StartedAdvertising(
+      service_id_, Strategy::kP2pPointToPoint, advertising_connection_listener_,
+      absl::MakeSpan(mediums_), /*operation_result_with_mediums=*/{},
+      AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
+  client1()->OnConnectionInitiated(
+      "EP1", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "tok1");
+  client1()->OnConnectionInitiated(
+      "EP2", discovery_connection_info_,
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "tok2");
+  ASSERT_FALSE(client1()->IsEncryptionRequired("EP1"));
+  ASSERT_FALSE(client1()->IsEncryptionRequired("EP2"));
+
+  client1()->OnDisconnected("EP1", /*notify=*/false);
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP1"));
+  EXPECT_FALSE(client1()->IsEncryptionRequired("EP2"));
+
+  client1()->Reset();
+  EXPECT_TRUE(client1()->IsEncryptionRequired("EP2"));
+}
+
 }  // namespace
 }  // namespace connections
 }  // namespace nearby
