@@ -36,7 +36,6 @@
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/proto/offline_wire_formats.pb.h"
 #include "connections/listeners.h"
-#include "connections/strategy.h"
 #include "internal/base/masker.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -150,8 +149,7 @@ std::string WifiHotspotBwuHandler::HandleInitializeUpgradedMediumForEndpoint(
                     last_service_address.address.end())));
     credentials.set_port(last_service_address.port);
   }
-  bool disabling_encryption =
-      !client->GetAdvertisingOptions().strategy.RequiresEncryption();
+  bool disabling_encryption = !client->IsEncryptionRequired(endpoint_id);
   return parser::ForBwuWifiHotspotPathAvailable(
       std::move(credentials),
       /* supports_disabling_encryption */ disabling_encryption);

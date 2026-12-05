@@ -15,6 +15,7 @@
 #include "connections/implementation/mediums/mediums.h"
 
 #include <memory>
+#include <utility>
 
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/ble.h"
@@ -29,6 +30,7 @@
 #include "connections/implementation/mediums/wifi_direct/wifi_direct_interface.h"
 #include "connections/implementation/mediums/wifi_hotspot/wifi_hotspot.h"
 #include "connections/implementation/mediums/wifi_lan.h"
+#include "internal/platform/logging.h"
 
 namespace nearby {
 namespace connections {
@@ -66,6 +68,11 @@ WifiDirectInterface& Mediums::GetWifiDirect() { return *wifi_direct_; }
 mediums::WebRtc& Mediums::GetWebRtc() { return *webrtc_; }
 
 AwdlInterface& Mediums::GetAwdl() { return *awdl_; }
+
+void Mediums::SetAwdlForTesting(std::unique_ptr<AwdlInterface> awdl) {
+  CHECK(awdl != nullptr);
+  awdl_ = std::move(awdl);
+}
 
 }  // namespace connections
 }  // namespace nearby

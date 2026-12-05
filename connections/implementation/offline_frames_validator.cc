@@ -47,6 +47,7 @@ using WifiLanSocket = UpgradePathInfo::WifiLanSocket;
 using WifiAwareCredentials = UpgradePathInfo::WifiAwareCredentials;
 using WifiAwareR4Credentials = UpgradePathInfo::WifiAwareR4Credentials;
 using WifiDirectCredentials = UpgradePathInfo::WifiDirectCredentials;
+using AwdlCredentials = UpgradePathInfo::AwdlCredentials;
 using BluetoothCredentials = UpgradePathInfo::BluetoothCredentials;
 using WebRtcCredentials = UpgradePathInfo::WebRtcCredentials;
 using Medium = ::nearby::connections::Medium;
@@ -398,6 +399,24 @@ Exception EnsureValidBandwidthUpgradeWebRtcPathAvailableFrame(
   return {Exception::kSuccess};
 }
 
+Exception EnsureValidBandwidthUpgradeAwdlPathAvailableFrame(
+    const AwdlCredentials& awdl_credentials) {
+  if (awdl_credentials.service_name().empty() ||
+      !nearby::utils::IsStringUtf8(awdl_credentials.service_name())) {
+    return {Exception::kInvalidProtocolBuffer};
+  }
+  if (awdl_credentials.service_type().empty() ||
+      !nearby::utils::IsStringUtf8(awdl_credentials.service_type())) {
+    return {Exception::kInvalidProtocolBuffer};
+  }
+  if (awdl_credentials.password().empty() ||
+      !nearby::utils::IsStringUtf8(awdl_credentials.password())) {
+    return {Exception::kInvalidProtocolBuffer};
+  }
+
+  return {Exception::kSuccess};
+}
+
 Exception EnsureValidBandwidthUpgradePathAvailableFrame(
     const UpgradePathInfo& upgrade_path_info) {
   if (!upgrade_path_info.has_medium())
@@ -449,6 +468,13 @@ Exception EnsureValidBandwidthUpgradePathAvailableFrame(
       if (upgrade_path_info.has_web_rtc_credentials()) {
         return EnsureValidBandwidthUpgradeWebRtcPathAvailableFrame(
             upgrade_path_info.web_rtc_credentials());
+      }
+      return {Exception::kInvalidProtocolBuffer};
+
+    case Medium::AWDL:
+      if (upgrade_path_info.has_awdl_credentials()) {
+        return EnsureValidBandwidthUpgradeAwdlPathAvailableFrame(
+            upgrade_path_info.awdl_credentials());
       }
       return {Exception::kInvalidProtocolBuffer};
 

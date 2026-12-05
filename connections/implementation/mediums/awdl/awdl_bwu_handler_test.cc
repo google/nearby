@@ -15,6 +15,8 @@
 #if !defined(_WIN32)
 #include "connections/implementation/mediums/awdl/awdl_bwu_handler.h"
 
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -24,16 +26,21 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "connections/advertising_options.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/awdl/awdl.h"
 #include "connections/implementation/mediums/awdl/awdl_endpoint_channel.h"
 #include "connections/implementation/mediums/mediums.h"
+#include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/service_id_constants.h"
+#include "connections/strategy.h"
 #include "internal/platform/awdl.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
@@ -114,9 +121,34 @@ using ::testing::StrictMock;
 constexpr absl::string_view kServiceId{"service_id"};
 constexpr absl::string_view kEndpointId{"endpoint_id"};
 constexpr absl::string_view kServiceName{"awdl_srv"};
-constexpr absl::string_view kServiceType{"_awdl._tcp"};
 constexpr absl::string_view kPassword{"password123"};
 constexpr absl::string_view kChannelName{"channel_name"};
+
+std::string ExpectedUpgradeServiceType() {
+  return Utils::GenerateServiceType(
+      absl::StrCat(WrapInitiatorUpgradeServiceId(kServiceId), "_AWDL"));
+}
+
+bool IsUppercaseHexOfLength(absl::string_view value, size_t expected_length) {
+  if (value.size() != expected_length) {
+    return false;
+  }
+  for (unsigned char ch : value) {
+    if (!std::isdigit(ch) && (ch < 'A' || ch > 'F')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::unique_ptr<MockAwdlServerSocket> CreateStubAwdlServerSocket() {
+  auto awdl_server_socket = std::make_unique<MockAwdlServerSocket>();
+  EXPECT_CALL(*awdl_server_socket, GetPort()).WillRepeatedly(Return(8080));
+  EXPECT_CALL(*awdl_server_socket, Accept()).WillOnce(Return(ByMove(nullptr)));
+  EXPECT_CALL(*awdl_server_socket, Close())
+      .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+  return awdl_server_socket;
+}
 
 class AwdlBwuHandlerTest : public ::testing::Test {
  protected:
@@ -186,7 +218,7 @@ TEST_F(AwdlBwuHandlerTest, CreateUpgradedEndpointChannel_Success) {
   BandwidthUpgradeNegotiationFrame::UpgradePathInfo path_info;
   auto* credentials = path_info.mutable_awdl_credentials();
   credentials->set_service_name(kServiceName);
-  credentials->set_service_type(kServiceType);
+  credentials->set_service_type(ExpectedUpgradeServiceType());
   credentials->set_password(kPassword);
 
   auto result =
@@ -198,6 +230,122 @@ TEST_F(AwdlBwuHandlerTest, CreateUpgradedEndpointChannel_Success) {
   EXPECT_FALSE(mediums_.GetAwdl().IsDiscovering(
       WrapInitiatorUpgradeServiceId(kServiceId)));
 }
+
+class AwdlBwuHandlerNormalizedServiceTypeTest
+    : public AwdlBwuHandlerTest,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(AwdlBwuHandlerNormalizedServiceTypeTest,
+       CreateUpgradedEndpointChannel_NormalizedServiceType_UsesDiscoveredType) {
+  ClientProxy client;
+  client.AddCancellationFlag(std::string(kEndpointId));
+  std::string local_service_type = ExpectedUpgradeServiceType();
+  std::string remote_service_type =
+      absl::StrCat(absl::StripSuffix(local_service_type, "."), GetParam());
+  MockInputStream input_stream;
+  MockOutputStream output_stream;
+  auto awdl_socket = std::make_unique<MockAwdlSocket>();
+  EXPECT_CALL(*awdl_socket, GetInputStream())
+      .WillRepeatedly(ReturnRef(input_stream));
+  EXPECT_CALL(*awdl_socket, GetOutputStream())
+      .WillRepeatedly(ReturnRef(output_stream));
+
+  EXPECT_CALL(*awdl_medium_mock, StartDiscovery(_, _))
+      .WillOnce([](const std::string& service_type,
+                   api::AwdlMedium::DiscoveredServiceCallback callback) {
+        NsdServiceInfo service_info;
+        service_info.SetServiceName(std::string(kServiceName));
+        service_info.SetServiceType(service_type);
+        if (callback.service_discovered_cb) {
+          callback.service_discovered_cb(service_info);
+        }
+        return true;
+      });
+  EXPECT_CALL(*awdl_medium_mock, StopDiscovery(_))
+      .Times(1)
+      .WillRepeatedly(Return(true));
+  std::string connected_service_type;
+  EXPECT_CALL(*awdl_medium_mock, ConnectToService(_, _, _))
+      .WillOnce([&](const NsdServiceInfo& remote_service_info,
+                    const api::PskInfo&, CancellationFlag*) {
+        connected_service_type = remote_service_info.GetServiceType();
+        return std::move(awdl_socket);
+      });
+
+  BandwidthUpgradeNegotiationFrame::UpgradePathInfo path_info;
+  auto* credentials = path_info.mutable_awdl_credentials();
+  credentials->set_service_name(kServiceName);
+  credentials->set_service_type(remote_service_type);
+  credentials->set_password(kPassword);
+
+  auto result =
+      static_cast<BwuHandler*>(&handler_)->CreateUpgradedEndpointChannel(
+          &client, std::string(kServiceId), std::string(kEndpointId),
+          path_info);
+
+  EXPECT_TRUE(result.has_value());
+  EXPECT_EQ(connected_service_type, local_service_type);
+}
+
+INSTANTIATE_TEST_SUITE_P(Suffixes, AwdlBwuHandlerNormalizedServiceTypeTest,
+                         ::testing::Values<absl::string_view>(".LOCAL.",
+                                                              ".local", ""));
+
+struct InvalidCredentialTestCase {
+  absl::string_view service_name;
+  std::optional<absl::string_view> service_type;
+  absl::string_view password;
+};
+
+class AwdlBwuHandlerInvalidCredentialTest
+    : public AwdlBwuHandlerTest,
+      public ::testing::WithParamInterface<InvalidCredentialTestCase> {};
+
+TEST_P(
+    AwdlBwuHandlerInvalidCredentialTest,
+    CreateUpgradedEndpointChannel_InvalidCredentialsOrType_FailsImmediately) {
+  const InvalidCredentialTestCase& test_case = GetParam();
+  ClientProxy client;
+  client.AddCancellationFlag(std::string(kEndpointId));
+
+  EXPECT_CALL(*awdl_medium_mock, StartDiscovery(_, _)).Times(0);
+  EXPECT_CALL(*awdl_medium_mock, ConnectToService(_, _, _)).Times(0);
+
+  BandwidthUpgradeNegotiationFrame::UpgradePathInfo path_info;
+  auto* credentials = path_info.mutable_awdl_credentials();
+  credentials->set_service_name(test_case.service_name);
+  credentials->set_service_type(
+      test_case.service_type.value_or(ExpectedUpgradeServiceType()));
+  credentials->set_password(test_case.password);
+
+  auto result =
+      static_cast<BwuHandler*>(&handler_)->CreateUpgradedEndpointChannel(
+          &client, std::string(kServiceId), std::string(kEndpointId),
+          path_info);
+
+  ASSERT_TRUE(result.has_error());
+  EXPECT_EQ(result.error().operation_result_code().value(),
+            OperationResultCode::CONNECTIVITY_AWDL_INVALID_CREDENTIAL);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidCases, AwdlBwuHandlerInvalidCredentialTest,
+    ::testing::Values(
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = "_MISMATCH123._tcp.",
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = ".local.",
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = "",
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = "",
+                                  .service_type = std::nullopt,
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = std::nullopt,
+                                  .password = ""}));
 
 TEST_F(AwdlBwuHandlerTest,
        InitializeUpgradedMediumForEndpoint_StartAcceptingConnectionsFails) {
@@ -226,6 +374,10 @@ TEST_F(AwdlBwuHandlerTest, InitializeUpgradedMediumForEndpoint_Success) {
   {
     ClientProxy client;
     client.AddCancellationFlag(std::string(kEndpointId));
+    client.StartedAdvertising(
+        std::string(kServiceId), Strategy::kP2pPointToPoint, {}, /*mediums=*/{},
+        /*operation_result_with_mediums=*/{},
+        AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
 
     auto awdl_server_socket = std::make_unique<MockAwdlServerSocket>();
     auto* awdl_server_socket_ptr = awdl_server_socket.get();
@@ -264,7 +416,7 @@ TEST_F(AwdlBwuHandlerTest, InitializeUpgradedMediumForEndpoint_Success) {
     upgrade_path_info->set_medium(
         BandwidthUpgradeNegotiationFrame::UpgradePathInfo::AWDL);
     upgrade_path_info->set_supports_client_introduction_ack(true);
-    upgrade_path_info->set_supports_disabling_encryption(true);
+    upgrade_path_info->set_supports_disabling_encryption(false);
     auto* awdl_credentials = upgrade_path_info->mutable_awdl_credentials();
     awdl_credentials->set_service_name(captured_service_name);
     awdl_credentials->set_service_type(captured_service_type);
@@ -286,6 +438,52 @@ TEST_F(AwdlBwuHandlerTest, InitializeUpgradedMediumForEndpoint_Success) {
     EXPECT_THAT(result_frame, EqualsProto(expected_frame));
 
     handler_.RevertInitiatorState();
+  }
+  MediumEnvironment::Instance().Stop();
+}
+
+TEST_F(AwdlBwuHandlerTest,
+       InitializeUpgradedMediumForEndpoint_GeneratesDistinctHexCredentials) {
+  MediumEnvironment::Instance().Start({.use_simulated_clock = true});
+  {
+    ClientProxy client;
+    client.AddCancellationFlag(std::string(kEndpointId));
+
+    EXPECT_CALL(*awdl_medium_mock, ListenForService(_, 0))
+        .WillOnce(Return(ByMove(CreateStubAwdlServerSocket())))
+        .WillOnce(Return(ByMove(CreateStubAwdlServerSocket())));
+    EXPECT_CALL(*awdl_medium_mock, StartAdvertising(_))
+        .Times(2)
+        .WillRepeatedly(Return(true));
+    EXPECT_CALL(*awdl_medium_mock, StopAdvertising(_))
+        .Times(2)
+        .WillRepeatedly(Return(true));
+
+    std::string first_bytes = handler_.InitializeUpgradedMediumForEndpoint(
+        &client, std::string(kServiceId), std::string(kEndpointId));
+    handler_.RevertInitiatorState();
+    std::string second_bytes = handler_.InitializeUpgradedMediumForEndpoint(
+        &client, std::string(kServiceId), std::string(kEndpointId));
+    handler_.RevertInitiatorState();
+
+    OfflineFrame first_frame;
+    OfflineFrame second_frame;
+    ASSERT_TRUE(first_frame.ParseFromString(first_bytes));
+    ASSERT_TRUE(second_frame.ParseFromString(second_bytes));
+    const auto& first_creds = first_frame.v1()
+                                  .bandwidth_upgrade_negotiation()
+                                  .upgrade_path_info()
+                                  .awdl_credentials();
+    const auto& second_creds = second_frame.v1()
+                                   .bandwidth_upgrade_negotiation()
+                                   .upgrade_path_info()
+                                   .awdl_credentials();
+    EXPECT_TRUE(IsUppercaseHexOfLength(first_creds.service_name(), 16));
+    EXPECT_TRUE(IsUppercaseHexOfLength(second_creds.service_name(), 16));
+    EXPECT_TRUE(IsUppercaseHexOfLength(first_creds.password(), 32));
+    EXPECT_TRUE(IsUppercaseHexOfLength(second_creds.password(), 32));
+    EXPECT_NE(first_creds.service_name(), second_creds.service_name());
+    EXPECT_NE(first_creds.password(), second_creds.password());
   }
   MediumEnvironment::Instance().Stop();
 }
