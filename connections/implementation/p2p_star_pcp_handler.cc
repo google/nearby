@@ -22,10 +22,12 @@
 #include "connections/implementation/endpoint_manager.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/injected_bluetooth_device_store.h"
+#include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/p2p_cluster_pcp_handler.h"
 #include "connections/implementation/pcp.h"
 #include "internal/flags/nearby_flags.h"
+#include "proto/connections_enums.pb.h"
 
 namespace nearby {
 namespace connections {
@@ -41,6 +43,12 @@ P2pStarPcpHandler::P2pStarPcpHandler(
 std::vector<location::nearby::proto::connections::Medium>
 P2pStarPcpHandler::GetConnectionMediumsByPriority() {
   std::vector<location::nearby::proto::connections::Medium> mediums;
+  if (NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
+    if (mediums_->GetAwdl().IsAvailable()) {
+      mediums.push_back(location::nearby::proto::connections::AWDL);
+    }
+  }
   if (mediums_->GetWifiLan().IsAvailable()) {
     mediums.push_back(location::nearby::proto::connections::WIFI_LAN);
   }

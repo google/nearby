@@ -20,6 +20,8 @@
 #include <string>
 #include <tuple>
 
+#include "gmock/gmock.h"
+#include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -34,6 +36,7 @@
 #include "connections/implementation/injected_bluetooth_device_store.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/mediums/mediums.h"
+#include "connections/implementation/p2p_awdl_support_test_helper.h"
 #include "connections/listeners.h"
 #include "connections/medium_selector.h"
 #include "connections/status.h"
@@ -42,9 +45,16 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/medium_environment.h"
+#include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
 namespace {
+
+using ::location::nearby::proto::connections::Medium;
+using ::testing::Contains;
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using ::testing::Not;
 
 constexpr BooleanMediumSelector kTestCases[] = {
     BooleanMediumSelector{
@@ -55,6 +65,9 @@ constexpr BooleanMediumSelector kTestCases[] = {
     },
     BooleanMediumSelector{
         .wifi_lan = true,
+    },
+    BooleanMediumSelector{
+        .awdl = true,
     },
     BooleanMediumSelector{
         .bluetooth = true,
@@ -88,6 +101,8 @@ class P2pStarPcpHandlerTest
  protected:
   void SetUp() override {
     LOG(INFO) << "SetUp: begin";
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
     if (advertising_options_.allowed.ble) {
       LOG(INFO) << "SetUp: BLE enabled";
     }
@@ -106,7 +121,14 @@ class P2pStarPcpHandlerTest
     if (advertising_options_.allowed.web_rtc) {
       LOG(INFO) << "SetUp: WebRTC enabled";
     }
+    if (advertising_options_.allowed.awdl) {
+      LOG(INFO) << "SetUp: AWDL enabled";
+    }
     LOG(INFO) << "SetUp: end";
+  }
+
+  void TearDown() override {
+    NearbyFlags::GetInstance().ResetOverridedValues();
   }
 
   ClientProxy client_a_;
@@ -278,6 +300,48 @@ TEST_P(P2pStarPcpHandlerTest, CanConnect) {
 
 INSTANTIATE_TEST_SUITE_P(ParametrisedPcpHandlerTest, P2pStarPcpHandlerTest,
                          ::testing::Combine(::testing::ValuesIn(kTestCases)));
+
+class P2pStarAwdlSupportTest
+    : public testing::TestWithParam<P2pAwdlSupportTestCase> {
+ protected:
+  void SetUp() override { MediumEnvironment::Instance().Start(); }
+
+  void TearDown() override {
+    MediumEnvironment::Instance().Stop();
+    NearbyFlags::GetInstance().ResetOverridedValues();
+  }
+
+  ClientProxy client_a_;
+  std::string service_id_{"star_service"};
+};
+
+TEST_P(P2pStarAwdlSupportTest, ComputesAwdlPriorityAndPreference) {
+  const P2pAwdlSupportTestCase& test_case = GetParam();
+  P2pAwdlSupportResult result = ObserveP2pAwdlSupport<P2pStarPcpHandler>(
+      Strategy::kP2pStar, client_a_, service_id_, test_case);
+
+  EXPECT_EQ(result.awdl_available, !test_case.use_unavailable_awdl);
+  EXPECT_TRUE(result.wifi_lan_available);
+  ASSERT_THAT(result.priority_mediums, Not(IsEmpty()));
+  ASSERT_THAT(result.supported_mediums, Not(IsEmpty()));
+  if (test_case.expect_awdl) {
+    EXPECT_EQ(result.priority_mediums.front(), Medium::AWDL);
+    EXPECT_THAT(result.priority_mediums, Contains(Medium::WIFI_LAN));
+    EXPECT_EQ(result.supported_mediums.front(), Medium::AWDL);
+    EXPECT_THAT(result.supported_mediums, Contains(Medium::WIFI_LAN));
+    EXPECT_THAT(result.discovered_mediums,
+                ElementsAre(Medium::AWDL, Medium::WIFI_LAN));
+  } else {
+    EXPECT_THAT(result.priority_mediums, Not(Contains(Medium::AWDL)));
+    EXPECT_EQ(result.priority_mediums.front(), Medium::WIFI_LAN);
+    EXPECT_THAT(result.supported_mediums, Not(Contains(Medium::AWDL)));
+    EXPECT_EQ(result.supported_mediums.front(), Medium::WIFI_LAN);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(P2pStarAwdlSupportTests, P2pStarAwdlSupportTest,
+                         testing::ValuesIn(kP2pAwdlSupportTestCases),
+                         P2pAwdlSupportTestName);
 
 }  // namespace
 }  // namespace nearby::connections

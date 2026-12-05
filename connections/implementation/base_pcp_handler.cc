@@ -888,6 +888,7 @@ void BasePcpHandler::RegisterDeviceAfterEncryptionSuccess(
 
   ConnectionOptions connection_options =
       pending_connection_info.connection_options;
+  connection_options.strategy = GetStrategy();
   connection_options.allowed =
       ComputeIntersectionOfSupportedMediums(pending_connection_info);
 
@@ -1374,7 +1375,10 @@ void BasePcpHandler::StripOutUnavailableMediums(
     allowed.wifi_direct = mediums_->GetWifiDirect().IsGOAvailable();
   }
   if (allowed.awdl) {
-    allowed.awdl = mediums_->GetAwdl().IsAvailable();
+    allowed.awdl =
+        NearbyFlags::GetInstance().GetBoolFlag(
+            config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
+        mediums_->GetAwdl().IsAvailable();
   }
   // Legacy Wi-Fi Aware is promoted to Wi-Fi Aware R4.
   if (allowed.wifi_aware || allowed.wifi_aware_r4) {
@@ -1425,6 +1429,12 @@ void BasePcpHandler::StripOutUnavailableMediums(
   if (allowed.wifi_direct) {
     allowed.wifi_direct = mediums_->GetWifi().IsAvailable() &&
                           mediums_->GetWifiDirect().IsGCAvailable();
+  }
+  if (allowed.awdl) {
+    allowed.awdl =
+        NearbyFlags::GetInstance().GetBoolFlag(
+            config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
+        mediums_->GetAwdl().IsAvailable();
   }
   // Legacy Wi-Fi Aware is promoted to Wi-Fi Aware R4.
   if (allowed.wifi_aware || allowed.wifi_aware_r4) {

@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -25,6 +26,8 @@
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "connections/advertising_options.h"
+#include "connections/connection_options.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
@@ -32,6 +35,7 @@
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mediums/wifi_direct/wifi_direct.h"
 #include "connections/implementation/offline_frames.h"
+#include "connections/strategy.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
@@ -240,6 +244,46 @@ TEST_F(WifiDirectTest, ListenFailureKeepsGroupOwnerStartedBeforeUpgrade) {
 
   EXPECT_TRUE(upgrade_path_available_frame.empty());
   EXPECT_TRUE(mediums.GetWifiDirect().IsGOStarted());
+}
+
+TEST_F(WifiDirectTest,
+       InitializeUpgradedMediumForEndpoint_EnforcesEncryptionPolicy) {
+  auto initialize_and_check_supports_disabling =
+      [](ClientProxy* client) -> std::optional<bool> {
+    Mediums mediums;
+    WifiDirectBwuHandler handler(
+        static_cast<WifiDirect*>(&mediums.GetWifiDirect()),
+        /*incoming_connection_callback=*/nullptr);
+    std::string frame_bytes = handler.InitializeUpgradedMediumForEndpoint(
+        client, std::string(kServiceID), std::string(kEndpointID));
+    handler.RevertInitiatorState();
+    ExceptionOr<OfflineFrame> frame = parser::FromBytes(frame_bytes);
+    if (!frame.ok()) {
+      return std::nullopt;
+    }
+    return frame.result()
+        .v1()
+        .bandwidth_upgrade_negotiation()
+        .upgrade_path_info()
+        .supports_disabling_encryption();
+  };
+
+  ClientProxy cluster_client;
+  cluster_client.StartedAdvertising(
+      std::string(kServiceID), Strategy::kP2pPointToPoint, {}, /*mediums=*/{},
+      /*operation_result_with_mediums=*/{},
+      AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
+  cluster_client.OnConnectionInitiated(
+      std::string(kEndpointID), {},
+      ConnectionOptions{{.strategy = Strategy::kP2pCluster}}, {}, "");
+  EXPECT_EQ(initialize_and_check_supports_disabling(&cluster_client), false);
+
+  ClientProxy point_to_point_client;
+  point_to_point_client.OnConnectionInitiated(
+      std::string(kEndpointID), {},
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "");
+  EXPECT_EQ(initialize_and_check_supports_disabling(&point_to_point_client),
+            true);
 }
 
 }  // namespace connections
