@@ -217,6 +217,7 @@ void BwuManager::Shutdown() {
   medium_ = Medium::UNKNOWN_MEDIUM;
   endpoint_id_to_bwu_medium_.clear();
   endpoint_role_switch_states_.clear();
+  endpoints_in_upgrade_protocol_.clear();
   for (auto& medium_handler_pair : handlers_) {
     if (medium_handler_pair.second != nullptr) {
       medium_handler_pair.second->RevertInitiatorState();
@@ -555,6 +556,7 @@ void BwuManager::OnEndpointDisconnect(
           }
         }
         in_progress_upgrades_.erase(endpoint_id);
+        endpoints_in_upgrade_protocol_.erase(endpoint_id);
         endpoint_role_switch_states_.erase(endpoint_id);
         retry_delays_.erase(endpoint_id);
         CancelRetryUpgradeAlarm(endpoint_id);
@@ -798,6 +800,14 @@ void BwuManager::OnIncomingConnection(
         const auto item = in_progress_upgrades_.find(endpoint_id);
         if (item == in_progress_upgrades_.end()) return;
         mapped_client = item->second;
+        if (endpoints_in_upgrade_protocol_.contains(endpoint_id)) {
+          LOG(WARNING) << "BwuManager ignoring duplicate incoming connection "
+                          "for endpoint "
+                       << endpoint_id
+                       << " because RunUpgradeProtocol() is already active.";
+          channel->Close();
+          return;
+        }
         CancelRetryUpgradeAlarm(endpoint_id);
         if (mapped_client == nullptr) {
           // This was never a fully EstablishedConnection, no need to provide a
@@ -889,6 +899,7 @@ void BwuManager::RunUpgradeProtocol(
         OperationResultCode::NEARBY_GENERIC_OLD_ENDPOINT_CHANNEL_NULL);
     return;
   }
+  endpoints_in_upgrade_protocol_.insert(endpoint_id);
   channel_manager_->ReplaceChannelForEndpoint(
       client, endpoint_id, std::move(new_channel), enable_encryption);
 
@@ -1305,6 +1316,7 @@ void BwuManager::RunUpgradeFailedProtocol(
     RevertBwuMediumForEndpoint(channel->GetServiceId(), endpoint_id);
   }
   in_progress_upgrades_.erase(endpoint_id);
+  endpoints_in_upgrade_protocol_.erase(endpoint_id);
   LOG(INFO) << "BwuManager has informed endpoint " << endpoint_id
             << " that the bandwidth upgrade failed.";
 }
@@ -1562,6 +1574,7 @@ void BwuManager::ProcessSafeToClosePriorChannelEvent(
   }
   client->OnBandwidthChanged(endpoint_id, medium);
   in_progress_upgrades_.erase(endpoint_id);
+  endpoints_in_upgrade_protocol_.erase(endpoint_id);
   endpoint_role_switch_states_.erase(endpoint_id);
 }
 
@@ -1578,6 +1591,7 @@ void BwuManager::ProcessUpgradeFailureEvent(
   // The remote device failed to upgrade to the new medium we set up for them.
   // That's alright! We'll just try the next available medium (if there is one).
   in_progress_upgrades_.erase(endpoint_id);
+  endpoints_in_upgrade_protocol_.erase(endpoint_id);
 
   // The first thing we have to do is to replace our currentBwuMedium with the
   // next best upgrade medium we share with the remote device. The catch is that
