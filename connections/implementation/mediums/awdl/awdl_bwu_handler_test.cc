@@ -28,12 +28,14 @@
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "connections/advertising_options.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/awdl/awdl.h"
 #include "connections/implementation/mediums/awdl/awdl_endpoint_channel.h"
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/service_id_constants.h"
+#include "connections/strategy.h"
 #include "internal/platform/awdl.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
@@ -226,6 +228,10 @@ TEST_F(AwdlBwuHandlerTest, InitializeUpgradedMediumForEndpoint_Success) {
   {
     ClientProxy client;
     client.AddCancellationFlag(std::string(kEndpointId));
+    client.StartedAdvertising(
+        std::string(kServiceId), Strategy::kP2pPointToPoint, {}, /*mediums=*/{},
+        /*operation_result_with_mediums=*/{},
+        AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
 
     auto awdl_server_socket = std::make_unique<MockAwdlServerSocket>();
     auto* awdl_server_socket_ptr = awdl_server_socket.get();
@@ -264,7 +270,7 @@ TEST_F(AwdlBwuHandlerTest, InitializeUpgradedMediumForEndpoint_Success) {
     upgrade_path_info->set_medium(
         BandwidthUpgradeNegotiationFrame::UpgradePathInfo::AWDL);
     upgrade_path_info->set_supports_client_introduction_ack(true);
-    upgrade_path_info->set_supports_disabling_encryption(true);
+    upgrade_path_info->set_supports_disabling_encryption(false);
     auto* awdl_credentials = upgrade_path_info->mutable_awdl_credentials();
     awdl_credentials->set_service_name(captured_service_name);
     awdl_credentials->set_service_type(captured_service_type);
