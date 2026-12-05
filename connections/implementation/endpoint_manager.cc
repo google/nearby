@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -43,8 +45,6 @@
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
-#include "internal/platform/mutex.h"
-#include "internal/platform/mutex_lock.h"
 #include "internal/platform/runnable.h"
 #include "internal/platform/single_thread_executor.h"
 #include "proto/connections_enums.pb.h"
@@ -79,38 +79,35 @@ bool IsAllowedPreConfirmationFrameType(V1Frame::FrameType frame_type) {
 }
 }  // namespace
 
-class EndpointManager::LockedFrameProcessor {
+class EndpointManager::ScopedFrameProcessor {
  public:
-  explicit LockedFrameProcessor(FrameProcessorWithMutex* fp)
-      : lock_{std::make_unique<absl::MutexLock>(fp->mutex_)},
-        frame_processor_with_mutex_{fp} {}
+  ScopedFrameProcessor() = default;
+  ScopedFrameProcessor(EndpointManager* endpoint_manager,
+                       V1Frame::FrameType frame_type, FrameProcessor* processor)
+      : endpoint_manager_(endpoint_manager),
+        frame_type_(frame_type),
+        processor_(processor) {}
 
-  // Constructor of a no-op object.
-  LockedFrameProcessor() = default;
+  ScopedFrameProcessor(const ScopedFrameProcessor&) = delete;
+  ScopedFrameProcessor& operator=(const ScopedFrameProcessor&) = delete;
 
-  explicit operator bool() const { return get() != nullptr; }
-
-  FrameProcessor* operator->() const { return get(); }
-
-  void set(FrameProcessor* frame_processor) {
-    if (frame_processor_with_mutex_)
-      frame_processor_with_mutex_->frame_processor_ = frame_processor;
+  ~ScopedFrameProcessor()
+      ABSL_LOCKS_EXCLUDED(endpoint_manager_->frame_processors_lock_) {
+    if (processor_ != nullptr) {
+      endpoint_manager_->ReleaseFrameProcessor(frame_type_, processor_);
+    }
   }
 
-  FrameProcessor* get() const {
-    return frame_processor_with_mutex_
-               ? frame_processor_with_mutex_->frame_processor_
-               : nullptr;
-  }
+  explicit operator bool() const { return processor_ != nullptr; }
 
-  void reset() {
-    if (frame_processor_with_mutex_)
-      frame_processor_with_mutex_->frame_processor_ = nullptr;
-  }
+  FrameProcessor* operator->() const { return processor_; }
+
+  FrameProcessor* get() const { return processor_; }
 
  private:
-  std::unique_ptr<absl::MutexLock> lock_;
-  FrameProcessorWithMutex* frame_processor_with_mutex_ = nullptr;
+  EndpointManager* const endpoint_manager_ = nullptr;
+  const V1Frame::FrameType frame_type_ = V1Frame::UNKNOWN_FRAME_TYPE;
+  FrameProcessor* const processor_ = nullptr;
 };
 
 // A Runnable that continuously grabs the most recent EndpointChannel available
@@ -299,12 +296,8 @@ ExceptionOr<bool> EndpointManager::HandleData(
       continue;
     }
 
-    FrameProcessor* processor = nullptr;
-    {
-      LockedFrameProcessor frame_processor = GetFrameProcessor(frame_type);
-      processor = frame_processor.get();
-    }
-    if (!processor) {
+    ScopedFrameProcessor frame_processor = AcquireFrameProcessor(frame_type);
+    if (!frame_processor) {
       // report messages without handlers, except KEEP_ALIVE, which has
       // no explicit handler.
       if (frame_type == V1Frame::KEEP_ALIVE) {
@@ -339,8 +332,8 @@ ExceptionOr<bool> EndpointManager::HandleData(
       continue;
     }
 
-    processor->OnIncomingFrame(frame, endpoint_id, client,
-                               endpoint_channel->GetMedium());
+    frame_processor->OnIncomingFrame(frame, endpoint_id, client,
+                                     endpoint_channel->GetMedium());
   }
 }
 
@@ -387,7 +380,7 @@ void EndpointManager::ProcessDisconnectionFrame(
           // check if this task is being executed during `~EndpointManager` to
           // prevent accessing an invalid `ClientProxy` pointer.
           {
-            MutexLock lock(&mutex_);
+            absl::MutexLock lock(mutex_);
             if (is_shutdown_) {
               VLOG(1) << "safe-to-disconnect called during destruction, "
                       << "returning early.";
@@ -414,7 +407,7 @@ void EndpointManager::ProcessDisconnectionFrame(
 ExceptionOr<bool> EndpointManager::HandleKeepAlive(
     std::shared_ptr<EndpointChannel> endpoint_channel,
     absl::Duration keep_alive_interval, absl::Duration keep_alive_timeout,
-    absl::Mutex* keep_alive_waiter_mutex, absl::CondVar* keep_alive_waiter) {
+    EndpointState* endpoint_state) {
   // Check if it has been too long since we received a frame from our endpoint.
   absl::Time last_read_time = endpoint_channel->GetLastReadTimestamp();
   absl::Duration duration_until_timeout =
@@ -452,10 +445,7 @@ ExceptionOr<bool> EndpointManager::HandleKeepAlive(
 
   absl::Duration wait_for =
       std::min(duration_until_timeout, duration_until_write_keep_alive);
-  {
-    absl::MutexLock lock(*keep_alive_waiter_mutex);
-    keep_alive_waiter->WaitWithTimeout(keep_alive_waiter_mutex, wait_for);
-  }
+  endpoint_state->WaitForKeepAlive(wait_for);
 
   return ExceptionOr<bool>(true);
 }
@@ -485,16 +475,15 @@ EndpointManager::EndpointManager(
 EndpointManager::~EndpointManager() {
   LOG(INFO) << "Initiating shutdown of EndpointManager.";
   {
-    MutexLock lock(&mutex_);
+    absl::MutexLock lock(mutex_);
     is_shutdown_ = true;
   }
   absl::Notification notification;
-  RunOnEndpointManagerThread(
-      "bring-down-endpoints", [this, &notification]() {
-        LOG(INFO) << "Bringing down endpoints";
-        endpoints_.clear();
-        notification.Notify();
-      });
+  RunOnEndpointManagerThread("bring-down-endpoints", [this, &notification]() {
+    LOG(INFO) << "Bringing down endpoints";
+    endpoints_.clear();
+    notification.Notify();
+  });
   notification.WaitForNotification();
 
   LOG(INFO) << "Bringing down control thread";
@@ -503,21 +492,21 @@ EndpointManager::~EndpointManager() {
 }
 
 void EndpointManager::RegisterFrameProcessor(
-    V1Frame::FrameType frame_type, EndpointManager::FrameProcessor* processor) {
-  if (auto frame_processor = GetFrameProcessor(frame_type)) {
-    LOG(INFO) << "EndpointManager received request to update "
-                 "registration of frame processor "
-              << processor << " for frame type "
-              << V1Frame::FrameType_Name(frame_type) << ", self" << this;
-    frame_processor.set(processor);
-  } else {
-    MutexLock lock(&frame_processors_lock_);
+    V1Frame::FrameType frame_type,
+    EndpointManager::FrameProcessor* absl_nonnull processor) {
+  absl::MutexLock lock(frame_processors_lock_);
+  bool inserted =
+      frame_processors_.insert_or_assign(frame_type, processor).second;
+  if (inserted) {
     VLOG(1) << "EndpointManager received request to add registration "
                "of frame processor "
             << processor << " for frame type "
             << V1Frame::FrameType_Name(frame_type) << ", self=" << this;
-    frame_processors_.emplace(
-        frame_type, std::make_unique<FrameProcessorWithMutex>(processor));
+  } else {
+    LOG(INFO) << "EndpointManager received request to update "
+                 "registration of frame processor "
+              << processor << " for frame type "
+              << V1Frame::FrameType_Name(frame_type) << ", self=" << this;
   }
 }
 
@@ -526,9 +515,11 @@ void EndpointManager::UnregisterFrameProcessor(
     const EndpointManager::FrameProcessor* processor) {
   LOG(INFO) << "UnregisterFrameProcessor [enter]: processor =" << processor;
   if (processor == nullptr) return;
-  if (auto frame_processor = GetFrameProcessor(frame_type)) {
-    if (frame_processor.get() == processor) {
-      frame_processor.reset();
+  absl::MutexLock lock(frame_processors_lock_);
+  auto it = frame_processors_.find(frame_type);
+  if (it != frame_processors_.end()) {
+    if (it->second == processor) {
+      frame_processors_.erase(it);
       LOG(INFO) << "EndpointManager unregister frame processor " << processor
                 << " for frame type " << V1Frame::FrameType_Name(frame_type)
                 << ", self=" << this;
@@ -536,22 +527,38 @@ void EndpointManager::UnregisterFrameProcessor(
       LOG(INFO) << "EndpointManager cannot unregister frame processor "
                 << processor << " because it is not registered for frame type "
                 << V1Frame::FrameType_Name(frame_type)
-                << ", expected=" << frame_processor.get();
+                << ", expected=" << it->second;
     }
   } else {
     LOG(INFO) << "UnregisterFrameProcessor [not found]: processor="
               << processor;
   }
+  auto no_active_calls = [this, frame_type, processor]() {
+    frame_processors_lock_.AssertReaderHeld();
+    return !active_frame_processors_.contains({frame_type, processor});
+  };
+  frame_processors_lock_.Await(absl::Condition(&no_active_calls));
 }
 
-EndpointManager::LockedFrameProcessor EndpointManager::GetFrameProcessor(
+EndpointManager::ScopedFrameProcessor EndpointManager::AcquireFrameProcessor(
     V1Frame::FrameType frame_type) {
-  MutexLock lock(&frame_processors_lock_);
+  absl::MutexLock lock(frame_processors_lock_);
   auto it = frame_processors_.find(frame_type);
-  if (it != frame_processors_.end()) {
-    return LockedFrameProcessor(it->second.get());
+  if (it == frame_processors_.end() || it->second == nullptr) {
+    return ScopedFrameProcessor();
   }
-  return LockedFrameProcessor();
+  FrameProcessor* processor = it->second;
+  ++active_frame_processors_[{frame_type, processor}];
+  return ScopedFrameProcessor(this, frame_type, processor);
+}
+
+void EndpointManager::ReleaseFrameProcessor(V1Frame::FrameType frame_type,
+                                            const FrameProcessor* processor) {
+  absl::MutexLock lock(frame_processors_lock_);
+  auto it = active_frame_processors_.find({frame_type, processor});
+  if (it != active_frame_processors_.end() && --it->second == 0) {
+    active_frame_processors_.erase(it);
+  }
 }
 
 void EndpointManager::RemoveEndpointState(const std::string& endpoint_id) {
@@ -642,16 +649,13 @@ void EndpointManager::RegisterEndpoint(
                 << endpoint_id;
         endpoint_state.StartEndpointKeepAliveManager(
             [this, client, endpoint_id, keep_alive_interval,
-             keep_alive_timeout](absl::Mutex* keep_alive_waiter_mutex,
-                                 absl::CondVar* keep_alive_waiter) {
+             keep_alive_timeout](EndpointState* state) {
               EndpointChannelLoopRunnable(
                   "KeepAliveManager", client, endpoint_id,
                   [this, keep_alive_interval, keep_alive_timeout,
-                   keep_alive_waiter_mutex, keep_alive_waiter](
-                      std::shared_ptr<EndpointChannel> channel) {
-                    return HandleKeepAlive(
-                        channel, keep_alive_interval, keep_alive_timeout,
-                        keep_alive_waiter_mutex, keep_alive_waiter);
+                   state](std::shared_ptr<EndpointChannel> channel) {
+                    return HandleKeepAlive(channel, keep_alive_interval,
+                                           keep_alive_timeout, state);
                   });
             });
         LOG(INFO) << "Registering endpoint " << endpoint_id
@@ -750,7 +754,7 @@ void EndpointManager::DiscardEndpoint(ClientProxy* client,
     // TODO(b/280653613): Develop a more robust solution to prevent
     // accessing an already destroyed `ClientProxy` during destruction.
     {
-      MutexLock lock(&mutex_);
+      absl::MutexLock lock(mutex_);
       if (is_shutdown_) {
         VLOG(1)
             << "DiscardEndpoint called during destruction, returning early.";
@@ -933,17 +937,24 @@ EndpointManager::NotifyFrameProcessorsOnEndpointDisconnect(
     const std::string& endpoint_id, DisconnectionReason reason) {
   LOG(INFO) << "NotifyFrameProcessorsOnEndpointDisconnect: client=" << client
             << "; service_id=" << service_id << "; endpoint_id=" << endpoint_id;
-  MutexLock lock(&frame_processors_lock_);
-  auto total_size = frame_processors_.size();
-  LOG(INFO) << "Total frame processors: " << total_size;
+  std::vector<V1Frame::FrameType> frame_types;
+  {
+    absl::MutexLock lock(frame_processors_lock_);
+    auto total_size = frame_processors_.size();
+    LOG(INFO) << "Total frame processors: " << total_size;
+    frame_types.reserve(total_size);
+    for (const auto& [frame_type, processor] : frame_processors_) {
+      frame_types.push_back(frame_type);
+    }
+  }
   std::vector<std::shared_ptr<absl::Notification>> barriers;
-  barriers.reserve(total_size);
+  barriers.reserve(frame_types.size());
 
   int valid = 0;
-  for (auto& item : frame_processors_) {
-    LockedFrameProcessor processor(item.second.get());
+  for (V1Frame::FrameType frame_type : frame_types) {
+    ScopedFrameProcessor processor = AcquireFrameProcessor(frame_type);
     LOG(INFO) << "processor=" << processor.get()
-              << "; frame type=" << V1Frame::FrameType_Name(item.first);
+              << "; frame type=" << V1Frame::FrameType_Name(frame_type);
     if (processor) {
       valid++;
       auto barrier = std::make_shared<absl::Notification>();
@@ -1019,7 +1030,7 @@ EndpointManager::EndpointState::~EndpointState() {
   // Make sure the KeepAlive thread isn't blocking shutdown.
   {
     absl::MutexLock lock(keep_alive_waiter_mutex_);
-    keep_alive_waiter_.SignalAll();
+    keep_alive_shutdown_ = true;
   }
 }
 
@@ -1028,12 +1039,16 @@ void EndpointManager::EndpointState::StartEndpointReader(Runnable&& runnable) {
 }
 
 void EndpointManager::EndpointState::StartEndpointKeepAliveManager(
-    absl::AnyInvocable<void(absl::Mutex*, absl::CondVar*)> runnable) {
-  keep_alive_thread_.Execute("keep-alive", [this,
-                                            runnable =
-                                                std::move(runnable)]() mutable {
-    runnable(&keep_alive_waiter_mutex_, &keep_alive_waiter_);
-  });
+    absl::AnyInvocable<void(EndpointState*)> runnable) {
+  keep_alive_thread_.Execute(
+      "keep-alive",
+      [this, runnable = std::move(runnable)]() mutable { runnable(this); });
+}
+
+void EndpointManager::EndpointState::WaitForKeepAlive(absl::Duration wait_for) {
+  absl::MutexLock lock(keep_alive_waiter_mutex_);
+  keep_alive_waiter_mutex_.AwaitWithTimeout(
+      absl::Condition(&keep_alive_shutdown_), wait_for);
 }
 
 void EndpointManager::RunOnEndpointManagerThread(const std::string& name,

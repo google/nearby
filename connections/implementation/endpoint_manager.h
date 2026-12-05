@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
@@ -35,7 +36,6 @@
 #include "connections/listeners.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
-#include "internal/platform/mutex.h"
 #include "internal/platform/runnable.h"
 #include "internal/platform/single_thread_executor.h"
 
@@ -94,7 +94,7 @@ class EndpointManager {
   };
 
   explicit EndpointManager(EndpointChannelManager* manager);
-  ~EndpointManager();
+  ~EndpointManager() ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
   // Invoked from the constructors of the various *Manager components that make
   // up the OfflineServiceController implementation.
@@ -102,10 +102,16 @@ class EndpointManager {
   // Blocks until registration is complete.
   void RegisterFrameProcessor(
       location::nearby::connections::V1Frame::FrameType frame_type,
-      FrameProcessor* processor);
+      FrameProcessor* absl_nonnull processor)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
+  // Unregisters `processor` for `frame_type` and blocks until any in-flight
+  // `OnIncomingFrame` or `OnEndpointDisconnect` callbacks for `(frame_type,
+  // processor)` complete. Must not be called synchronously from within
+  // `processor`'s own callback for the same `frame_type`.
   void UnregisterFrameProcessor(
       location::nearby::connections::V1Frame::FrameType frame_type,
-      const FrameProcessor* processor);
+      const FrameProcessor* processor)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
 
   // Invoked from the different PcpHandler implementations (of which there can
   // be only one at a time).
@@ -115,10 +121,12 @@ class EndpointManager {
                         const ConnectionOptions& connection_options,
                         std::shared_ptr<EndpointChannel> channel,
                         const ConnectionListener& listener,
-                        const std::string& connection_token);
+                        const std::string& connection_token)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
   // Called when a client explicitly asks to disconnect from this endpoint. In
   // this case, we do not notify the client of onDisconnected().
-  void UnregisterEndpoint(ClientProxy* client, const std::string& endpoint_id);
+  void UnregisterEndpoint(ClientProxy* client, const std::string& endpoint_id)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
   // Returns the maximum supported transmit packet size(MTU) for the underlying
   // transport.
@@ -157,7 +165,8 @@ class EndpointManager {
   // processEndpointDisconnection() while the caller of DiscardEndpoint() is
   // blocked here.
   void DiscardEndpoint(ClientProxy* client, const std::string& endpoint_id,
-                       DisconnectionReason reason);
+                       DisconnectionReason reason)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
  protected:
   // For unit tests only to control executing tasks on the executor.
@@ -173,65 +182,63 @@ class EndpointManager {
 
     EndpointState(const EndpointState&) = delete;
     EndpointState& operator=(const EndpointState&) = delete;
-    ~EndpointState();
+    ~EndpointState() ABSL_LOCKS_EXCLUDED(keep_alive_waiter_mutex_);
 
     void StartEndpointReader(Runnable&& runnable);
     void StartEndpointKeepAliveManager(
-        absl::AnyInvocable<void(absl::Mutex*, absl::CondVar*)> runnable);
+        absl::AnyInvocable<void(EndpointState*)> runnable);
+    void WaitForKeepAlive(absl::Duration wait_for)
+        ABSL_LOCKS_EXCLUDED(keep_alive_waiter_mutex_);
 
    private:
     const std::string endpoint_id_;
     EndpointChannelManager* channel_manager_;
     SingleThreadExecutor reader_thread_;
 
-    // Use a condition variable so we can wait on the thread but still be able
-    // to wake it up before shutting down. We don't want to just sleep and risk
-    // blocking shutdown.
+    // Use a mutex with a shutdown flag so we can wait on the keep-alive thread
+    // with a timeout while still reliably waking it up before shutting down
+    // without risking a lost wakeup or blocking shutdown.
     absl::Mutex keep_alive_waiter_mutex_;
-    absl::CondVar keep_alive_waiter_;
+    bool keep_alive_shutdown_ ABSL_GUARDED_BY(keep_alive_waiter_mutex_) = false;
     SingleThreadExecutor keep_alive_thread_;
   };
 
-  // RAII accessor for FrameProcessor
-  class LockedFrameProcessor;
+  // RAII guard that tracks an active invocation of a FrameProcessor so
+  // UnregisterFrameProcessor can wait for in-flight callbacks without holding
+  // frame_processors_lock_ across callbacks.
+  class ScopedFrameProcessor;
 
-  // Provides a mutex per FrameProcessor to prevent unregistering (and
-  // destroying) a FrameProcessor when it's in use.
-  class FrameProcessorWithMutex {
-   public:
-    explicit FrameProcessorWithMutex(FrameProcessor* frame_processor = nullptr)
-        : frame_processor_{frame_processor} {}
-
-   private:
-    FrameProcessor* frame_processor_;
-    absl::Mutex mutex_;
-    friend class LockedFrameProcessor;
-  };
-
-  LockedFrameProcessor GetFrameProcessor(
-      location::nearby::connections::V1Frame::FrameType frame_type);
+  ScopedFrameProcessor AcquireFrameProcessor(
+      location::nearby::connections::V1Frame::FrameType frame_type)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
+  void ReleaseFrameProcessor(
+      location::nearby::connections::V1Frame::FrameType frame_type,
+      const FrameProcessor* processor)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
 
   ExceptionOr<bool> HandleData(
       const std::string& endpoint_id, ClientProxy* client_proxy,
-      std::shared_ptr<EndpointChannel> endpoint_channel);
+      std::shared_ptr<EndpointChannel> endpoint_channel)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
   ExceptionOr<bool> HandleKeepAlive(
       std::shared_ptr<EndpointChannel> endpoint_channel,
       absl::Duration keep_alive_interval, absl::Duration keep_alive_timeout,
-      absl::Mutex* keep_alive_waiter_mutex, absl::CondVar* keep_alive_waiter);
+      EndpointState* endpoint_state);
 
   // Waits for a given endpoint EndpointChannelLoopRunnable() workers to
   // terminate.
   // Is called from RegisterEndpoint to avoid races; also called from
   // RemoveEndpoint as part of proper endpoint shutdown sequence.
   // @EndpointManagerThread
-  void RemoveEndpointState(const std::string& endpoint_id);
+  void RemoveEndpointState(const std::string& endpoint_id)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
   void EndpointChannelLoopRunnable(
       const std::string& runnable_name, ClientProxy* client_proxy,
       const std::string& endpoint_id,
       absl::AnyInvocable<ExceptionOr<bool>(std::shared_ptr<EndpointChannel>)>
-          handler);
+          handler) ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
   // It should be noted that this method may be called multiple times (because
   // invoking this method closes the endpoint channel, which causes the
@@ -240,23 +247,27 @@ class EndpointManager {
   // this method is idempotent.
   // @EndpointManagerThread
   void RemoveEndpoint(ClientProxy* client, const std::string& endpoint_id,
-                      bool notify, DisconnectionReason reason);
+                      bool notify, DisconnectionReason reason)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
   bool ApplySafeToDisconnect(const std::string& endpoint_id,
                              std::shared_ptr<EndpointChannel> endpoint_channel,
                              DisconnectionReason reason);
   void WaitForEndpointDisconnectionProcessing(ClientProxy* client,
                                               const std::string& service_id,
                                               const std::string& endpoint_id,
-                                              DisconnectionReason reason);
+                                              DisconnectionReason reason)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
   void ProcessDisconnectionFrame(
       ClientProxy* client, const std::string& endpoint_id,
       std::shared_ptr<EndpointChannel> endpoint_channel,
-      location::nearby::connections::OfflineFrame& frame);
+      location::nearby::connections::OfflineFrame& frame)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
   std::vector<std::shared_ptr<absl::Notification>>
   NotifyFrameProcessorsOnEndpointDisconnect(ClientProxy* client,
                                             const std::string& service_id,
                                             const std::string& endpoint_id,
-                                            DisconnectionReason reason);
+                                            DisconnectionReason reason)
+      ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
 
   std::vector<std::string> SendTransferFrameBytes(
       const std::vector<std::string>& endpoint_ids,
@@ -270,10 +281,18 @@ class EndpointManager {
       const ByteArray& data, std::shared_ptr<EndpointChannel> endpoint_channel);
   EndpointChannelManager* channel_manager_;
 
-  RecursiveMutex frame_processors_lock_;
+  absl::Mutex frame_processors_lock_;
   absl::flat_hash_map<location::nearby::connections::V1Frame::FrameType,
-                      std::unique_ptr<FrameProcessorWithMutex>>
+                      FrameProcessor*>
       frame_processors_ ABSL_GUARDED_BY(frame_processors_lock_);
+  // Tracks the number of in-flight callbacks per `(FrameType, FrameProcessor*)`
+  // so `UnregisterFrameProcessor` waits for active callbacks to finish before
+  // returning without holding `frame_processors_lock_` across callbacks.
+  absl::flat_hash_map<
+      std::pair<location::nearby::connections::V1Frame::FrameType,
+                const FrameProcessor*>,
+      int>
+      active_frame_processors_ ABSL_GUARDED_BY(frame_processors_lock_);
 
   // We keep track of all registered channel endpoints here.
   absl::flat_hash_map<std::string, std::unique_ptr<EndpointState>> endpoints_;
@@ -287,7 +306,7 @@ class EndpointManager {
   // pending tasks during it's destruction, and the "discard-endpoints"
   // task checks `is_shutdown_` to prevent accessing an invalid `ClientProxy`
   // pointer.
-  mutable RecursiveMutex mutex_;
+  absl::Mutex mutex_;
   bool is_shutdown_ ABSL_GUARDED_BY(mutex_) = false;
 
   std::unique_ptr<SingleThreadExecutor> serial_executor_;
