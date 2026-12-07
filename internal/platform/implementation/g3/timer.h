@@ -35,8 +35,7 @@ class Timer : public api::Timer {
 
   // Single-use: `Create()` may succeed at most once and cannot be called after
   // `Stop()`.
-  bool Create(int delay, int interval,
-              absl::AnyInvocable<void()> callback) override
+  bool Create(int delay, absl::AnyInvocable<void()> callback) override
       ABSL_LOCKS_EXCLUDED(mutex_);
   bool Stop() override ABSL_LOCKS_EXCLUDED(mutex_);
 

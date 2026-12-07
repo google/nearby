@@ -24,18 +24,18 @@ namespace {
 TEST(TimerImpl, TestCreateTimer) {
   TimerImpl timer;
 
-  EXPECT_TRUE(timer.Start(-100, 0, []() {}));
+  EXPECT_TRUE(timer.Start(-100, []() {}));
   timer.Stop();
-  EXPECT_TRUE(timer.Start(0, -100, []() {}));
+  EXPECT_TRUE(timer.Start(0, []() {}));
   timer.Stop();
-  EXPECT_TRUE(timer.Start(100, 100, []() {}));
+  EXPECT_TRUE(timer.Start(100, []() {}));
   timer.Stop();
 }
 
 TEST(TimerImpl, TestRunningStatus) {
   TimerImpl timer;
 
-  EXPECT_TRUE(timer.Start(100, 100, []() {}));
+  EXPECT_TRUE(timer.Start(100, []() {}));
   EXPECT_TRUE(timer.IsRunning());
   timer.Stop();
   EXPECT_FALSE(timer.IsRunning());
@@ -44,15 +44,15 @@ TEST(TimerImpl, TestRunningStatus) {
 TEST(TimerImpl, TestStartRunningTimer) {
   TimerImpl timer;
 
-  EXPECT_TRUE(timer.Start(100, 100, []() {}));
-  EXPECT_FALSE(timer.Start(100, 100, []() {}));
+  EXPECT_TRUE(timer.Start(100, []() {}));
+  EXPECT_FALSE(timer.Start(100, []() {}));
   timer.Stop();
 }
 
 TEST(TimerImpl, TestStopAfterFire) {
   TimerImpl timer;
   absl::Notification notification;
-  EXPECT_TRUE(timer.Start(0, 0, [&notification]() {
+  EXPECT_TRUE(timer.Start(0, [&notification]() {
     notification.Notify();
   }));
   notification.WaitForNotificationWithTimeout(absl::Seconds(1));
@@ -63,14 +63,14 @@ TEST(TimerImpl, TestStopAfterFire) {
 TEST(TimerImpl, TestRestartAfterFire) {
   TimerImpl timer;
   absl::Notification notification;
-  EXPECT_TRUE(timer.Start(0, 0, [&notification]() {
+  EXPECT_TRUE(timer.Start(0, [&notification]() {
     notification.Notify();
   }));
   notification.WaitForNotificationWithTimeout(absl::Seconds(1));
   timer.Stop();
   absl::Notification notification2;
 
-  EXPECT_TRUE(timer.Start(100, 100, [&notification2]() {
+  EXPECT_TRUE(timer.Start(100, [&notification2]() {
     notification2.Notify();
   }));
   notification2.WaitForNotificationWithTimeout(absl::Seconds(1));

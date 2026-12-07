@@ -28,8 +28,7 @@ class TimerImpl : public Timer {
  public:
   ~TimerImpl() override { Stop(); }
 
-  bool Start(int delay, int period,
-             absl::AnyInvocable<void()> callback) override;
+  bool Start(int delay, absl::AnyInvocable<void()> callback) override;
   void Stop() override;
   bool IsRunning() override;
 
