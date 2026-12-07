@@ -34,6 +34,7 @@
 #include "internal/platform/clock.h"
 #include "internal/platform/implementation/device_info.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/thread_timer.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/attachment_container.h"
@@ -84,6 +85,8 @@ IncomingShareSession::~IncomingShareSession() = default;
 
 void IncomingShareSession::InvokeTransferUpdateCallback(
     const TransferMetadata& metadata) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // ShareSession::UpdateTransferMetadata runs on service_thread_.
   transfer_update_callback_(*this, metadata);
 }
 
@@ -92,6 +95,7 @@ IncomingShareSession::ProcessIntroduction(
     const IntroductionFrame& introduction_frame, FilePath destination_directory,
     const SyncManager& sync_manager,
     const nearby::api::DeviceInfo& device_info) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (session_phase_ != SessionPhase::kUninitialized) {
     LOG(WARNING) << __func__
                  << ": Rejecting duplicate introduction frame, session is "
@@ -270,6 +274,7 @@ bool IncomingShareSession::ReadyForTransfer(
     std::function<void()> accept_timeout_callback,
     std::function<void(bool is_timeout, std::optional<V1Frame> frame)>
         frame_read_callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!IsConnected()) {
     LOG(WARNING) << "ReadyForTransfer called when not connected";
     return false;
@@ -298,6 +303,7 @@ bool IncomingShareSession::ReadyForTransfer(
 
 bool IncomingShareSession::AcceptTransfer(
     absl::AnyInvocable<void()> payload_transfer_updates_callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!ready_for_accept_ || !IsConnected()) {
     LOG(WARNING) << "AcceptTransfer call not expected";
     return false;
@@ -344,6 +350,7 @@ bool IncomingShareSession::AcceptTransfer(
 }
 
 void IncomingShareSession::UpdateFilePayloadPath(int64_t payload_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   const auto it = payload_to_file_index_map_.find(payload_id);
   if (it == payload_to_file_index_map_.end()) {
     return;
@@ -367,6 +374,7 @@ void IncomingShareSession::UpdateFilePayloadPath(int64_t payload_id) {
 }
 
 bool IncomingShareSession::UpdatePayloadContents() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   AttachmentContainer& container = mutable_attachment_container();
   for (const FileAttachment& file : container.GetFileAttachments()) {
     if (!file.file_path().has_value()) {
@@ -440,6 +448,7 @@ bool IncomingShareSession::UpdatePayloadContents() {
 }
 
 bool IncomingShareSession::FinalizePayloads() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!UpdatePayloadContents()) {
     mutable_attachment_container().ClearAttachments();
     return false;
@@ -448,6 +457,8 @@ bool IncomingShareSession::FinalizePayloads() {
 }
 
 std::vector<FilePath> IncomingShareSession::GetPayloadFilePaths() const {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // NearbySharingServiceImpl::RemoveIncomingPayloads runs on service_thread_.
   std::vector<FilePath> file_paths;
   const AttachmentContainer& container = attachment_container();
   const absl::flat_hash_map<int64_t, int64_t>& attachment_paylod_map =
@@ -476,6 +487,7 @@ std::vector<FilePath> IncomingShareSession::GetPayloadFilePaths() const {
 }
 
 bool IncomingShareSession::TryUpgradeBandwidth() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!bandwidth_upgrade_requested_ &&
       attachment_container().GetTotalAttachmentsSize() >=
           kAttachmentsSizeThresholdOverHighQualityMedium) {
@@ -488,6 +500,7 @@ bool IncomingShareSession::TryUpgradeBandwidth() {
 
 void IncomingShareSession::SendFailureResponse(
     TransferMetadata::Status status) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   // Send response to remote device.
   ConnectionResponseFrame::Status response_status;
   switch (status) {
@@ -523,6 +536,7 @@ void IncomingShareSession::SendFailureResponse(
 
 std::optional<TransferMetadata>
 IncomingShareSession::ProcessPayloadTransferUpdates() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   std::queue<std::unique_ptr<PayloadTransferUpdate>> updates =
       payload_updates_queue()->ReadAll();
   VLOG(1) << "Processing " << updates.size() << " PayloadTransferUpdates";
@@ -563,6 +577,8 @@ IncomingShareSession::ProcessPayloadTransferUpdates() {
 }
 
 void IncomingShareSession::OnConnected(NearbyConnection* connection) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // NearbySharingServiceImpl::OnIncomingConnection runs on service_thread_.
   set_disconnect_status(TransferMetadata::Status::kFailed);
   SetConnection(connection);
 }

@@ -16,6 +16,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "location/nearby/sharing/lib/analytics/analytics_recorder_impl.h"
@@ -57,6 +58,12 @@ class OutgoingTargetsManagerTest : public ::testing::Test {
             share_target_updated_callback_.AsStdFunction(),
             share_target_lost_callback_.AsStdFunction(),
             transfer_update_callback_.AsStdFunction()) {}
+
+  template <typename Fn>
+  void RunOnServiceThread(Fn&& fn) {
+    service_thread_.Execute(std::forward<Fn>(fn));
+    service_thread_.Sync();
+  }
 
   FakeClock clock_;
   TestSingleThreadExecutor service_thread_;
@@ -164,7 +171,9 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargetLostConnectedNotClosed) {
       outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId);
   ASSERT_NE(session, nullptr);
   NearbyConnectionImpl connection(device_info_);
-  session->OnConnectResult(&connection, Status::kSuccess);
+  RunOnServiceThread([&]() {
+    session->OnConnectResult(&connection, Status::kSuccess);
+  });
   ASSERT_TRUE(session->IsConnected());
 
   outgoing_targets_manager_.OnShareTargetLost(std::string(kEndpointId),
@@ -215,12 +224,14 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargetLostConnectingNotClosed) {
       outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId);
   ASSERT_NE(session, nullptr);
   // InitiateSendAttachments is called when session starts connecting.
-  session->InitiateSendAttachments(
-      AttachmentContainer::Builder()
-          .AddTextAttachment(TextAttachment(
-              nearby::sharing::service::proto::TextMetadata::ADDRESS,
-              "A bit of text body 2", "Some text title 2", "text/plain"))
-          .Build());
+  RunOnServiceThread([&]() {
+    session->InitiateSendAttachments(
+        AttachmentContainer::Builder()
+            .AddTextAttachment(TextAttachment(
+                nearby::sharing::service::proto::TextMetadata::ADDRESS,
+                "A bit of text body 2", "Some text title 2", "text/plain"))
+            .Build());
+  });
 
   outgoing_targets_manager_.OnShareTargetLost(std::string(kEndpointId),
                                               Seconds(10));
@@ -277,8 +288,10 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargeDedupByEndpointIdNoLoss) {
   EXPECT_NE(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId),
             nullptr);
 
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2),
@@ -327,11 +340,15 @@ TEST_F(OutgoingTargetsManagerTest,
       outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId);
   ASSERT_NE(session, nullptr);
   NearbyConnectionImpl connection(device_info_);
-  session->OnConnectResult(&connection, Status::kSuccess);
+  RunOnServiceThread([&]() {
+    session->OnConnectResult(&connection, Status::kSuccess);
+  });
   ASSERT_TRUE(session->IsConnected());
 
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2),
@@ -382,12 +399,16 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargeDedupByDeviceIdNoLossConnected) {
       outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId);
   ASSERT_NE(session, nullptr);
   NearbyConnectionImpl connection(device_info_);
-  session->OnConnectResult(&connection, Status::kSuccess);
+  RunOnServiceThread([&]() {
+    session->OnConnectResult(&connection, Status::kSuccess);
+  });
   ASSERT_TRUE(session->IsConnected());
 
   // Discover a new target with the same device id, but different endpoint id.
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId2, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId2, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2),
@@ -438,8 +459,10 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargeDedupByDeviceIdNoLoss) {
             nullptr);
 
   // Discover a new target with the same device id, but different endpoint id.
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId2, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId2, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2),
@@ -495,8 +518,10 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargeDedupByEndpointId) {
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId),
             nullptr);
 
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2),
@@ -572,8 +597,10 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargeDedupByDeviceId) {
             nullptr);
 
   // Discover a new target with the same device id, but different endpoint id.
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId2, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId2, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId2),
@@ -652,8 +679,10 @@ TEST_F(OutgoingTargetsManagerTest, onShareTargeNoDedupOnEmptyDeviceId) {
             nullptr);
 
   // Discover a new target with the same device id, but different endpoint id.
-  outgoing_targets_manager_.OnShareTargetDiscovered(
-      target2, kEndpointId2, /*certificate=*/std::nullopt);
+  RunOnServiceThread([&]() {
+    outgoing_targets_manager_.OnShareTargetDiscovered(
+        target2, kEndpointId2, /*certificate=*/std::nullopt);
+  });
 
   // Make sure share session is not created for new target id.
   EXPECT_EQ(outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId),
@@ -699,7 +728,9 @@ TEST_F(OutgoingTargetsManagerTest, CleanupClosesConnectedSessions) {
       outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId);
   ASSERT_NE(session, nullptr);
   NearbyConnectionImpl connection(device_info_);
-  session->OnConnectResult(&connection, Status::kSuccess);
+  RunOnServiceThread([&]() {
+    session->OnConnectResult(&connection, Status::kSuccess);
+  });
   ASSERT_TRUE(session->IsConnected());
 
   outgoing_targets_manager_.Cleanup();
@@ -767,7 +798,9 @@ TEST_F(OutgoingTargetsManagerTest, AllTargetsLostConnectedSessionsNotClosed) {
       outgoing_targets_manager_.GetOutgoingShareSession(kShareTargetId);
   ASSERT_NE(session, nullptr);
   NearbyConnectionImpl connection(device_info_);
-  session->OnConnectResult(&connection, Status::kSuccess);
+  RunOnServiceThread([&]() {
+    session->OnConnectResult(&connection, Status::kSuccess);
+  });
   ASSERT_TRUE(session->IsConnected());
 
   outgoing_targets_manager_.AllTargetsLost(Seconds(10));

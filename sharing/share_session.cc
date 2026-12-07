@@ -28,6 +28,7 @@
 #include "absl/strings/str_format.h"
 #include "internal/platform/clock.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/certificates/nearby_share_certificate_manager.h"
 #include "sharing/constants.h"
@@ -129,6 +130,8 @@ ShareSession::~ShareSession() = default;
 
 void ShareSession::UpdateTransferMetadata(
     const TransferMetadata& transfer_metadata) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // Abort and OnDisconnect run on service_thread_.
   if (got_final_status_) {
     // If we already got a final status, we can ignore any subsequent final
     // statuses caused by race conditions.
@@ -144,6 +147,7 @@ void ShareSession::UpdateTransferMetadata(
 
 std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>
 ShareSession::payload_tracker() const {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!payload_tracker_) {
     return std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>();
   }
@@ -152,6 +156,8 @@ ShareSession::payload_tracker() const {
 
 void ShareSession::set_disconnect_status(
     TransferMetadata::Status disconnect_status) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // IncomingShareSession::OnConnected runs on service_thread_.
   disconnect_status_ = disconnect_status;
   if (disconnect_status_ != TransferMetadata::Status::kUnknown &&
       !TransferMetadata::IsFinalStatus(disconnect_status_)) {
@@ -161,17 +167,24 @@ void ShareSession::set_disconnect_status(
 }
 
 void ShareSession::SetConnection(NearbyConnection* connection) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // IncomingShareSession::OnConnected runs on service_thread_.
   connection_ = connection;
   frames_reader_ =
       std::make_shared<IncomingFramesReader>(service_thread_, connection_);
 }
 
 void ShareSession::Disconnect() {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // Abort runs on service_thread_.
   // Do not clear connection_ here.  It will be cleared in OnDisconnect().
   connections_manager_.Disconnect(endpoint_id_);
 }
 
 void ShareSession::Abort(TransferMetadata::Status status) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // NearbySharingServiceImpl::OnIncomingAdvertisementDecoded runs on
+  // service_thread_.
   DCHECK(TransferMetadata::IsFinalStatus(status))
       << "Abort should only be called with a final status";
 
@@ -191,6 +204,7 @@ void ShareSession::RunPairedKeyVerification(
     std::function<void(PairedKeyVerificationRunner::PairedKeyVerificationResult,
                        OSType)>
         callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   std::optional<std::vector<uint8_t>> token =
       connections_manager_.GetRawAuthenticationToken(endpoint_id());
   if (!token.has_value()) {
@@ -210,6 +224,7 @@ void ShareSession::RunPairedKeyVerification(
 bool ShareSession::ProcessKeyVerificationResult(
     PairedKeyVerificationRunner::PairedKeyVerificationResult result,
     OSType share_target_os_type) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   os_type_ = share_target_os_type;
 
   switch (result) {
@@ -246,6 +261,8 @@ bool ShareSession::ProcessKeyVerificationResult(
 }
 
 void ShareSession::OnDisconnect() {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // NearbySharingServiceImpl::OnConnectionDisconnected runs on service_thread_.
   OnConnectionDisconnected();
   if (disconnect_status_ != TransferMetadata::Status::kUnknown) {
     UpdateTransferMetadata(
@@ -259,10 +276,12 @@ void ShareSession::OnDisconnect() {
 
 void ShareSession::SetAttachmentPayloadId(int64_t attachment_id,
                                           int64_t payload_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   attachment_payload_map_[attachment_id] = payload_id;
 }
 
 bool ShareSession::CancelPayloads() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (is_cancelled_) {
     LOG(INFO) << __func__ << ": Share session is already cancelled.";
     return false;
@@ -275,6 +294,7 @@ bool ShareSession::CancelPayloads() {
 }
 
 void ShareSession::WriteFrame(const Frame& frame) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (connection_ == nullptr) {
     LOG(WARNING) << __func__
                  << ": Failed to write response frame, due to "
@@ -292,6 +312,7 @@ void ShareSession::WriteFrame(const Frame& frame) {
 
 void ShareSession::WriteResponseFrame(
     ConnectionResponseFrame::Status response_status) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   Frame frame;
   frame.set_version(Frame::V1);
   V1Frame* v1_frame = frame.mutable_v1();
@@ -302,6 +323,7 @@ void ShareSession::WriteResponseFrame(
 }
 
 void ShareSession::WriteCancelFrame() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   LOG(INFO) << __func__ << ": Writing cancel frame.";
 
   Frame frame;
@@ -314,6 +336,7 @@ void ShareSession::WriteCancelFrame() {
 
 void ShareSession::InitializePayloadTracker(
     absl::AnyInvocable<void()> payload_transfer_updates_callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   auto payload_updates_queue =
       std::make_unique<PayloadTracker::PayloadUpdateQueue>(&service_thread());
   payload_updates_queue_ = payload_updates_queue.get();

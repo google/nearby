@@ -87,6 +87,12 @@ class TestShareSession : public ShareSession {
     SetConnection(connection);
   }
 
+  template <typename Fn>
+  void RunOnServiceThread(Fn&& fn) {
+    fake_task_runner_.Execute(std::forward<Fn>(fn));
+    fake_task_runner_.Sync();
+  }
+
   MOCK_METHOD(void, InvokeTransferUpdateCallback,
               (const TransferMetadata& metadata), (override));
   MOCK_METHOD(void, OnConnectionDisconnected, (), (override));
@@ -171,21 +177,23 @@ TEST(ShareSessionTest, IncomingRunPairedKeyVerificationSuccess) {
   absl::Notification notification;
   PairedKeyVerificationRunner::PairedKeyVerificationResult verification_result;
 
-  session.RunPairedKeyVerification(
-      OSType::WINDOWS,
-      {
-          .visibility = proto::DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-          .last_visibility =
-              proto::DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
-          .last_visibility_time = absl::Now(),
-      },
-      &certificate_manager,
-      [&notification, &verification_result](
-          PairedKeyVerificationRunner::PairedKeyVerificationResult result,
-          location::nearby::proto::sharing::OSType) {
-        verification_result = result;
-        notification.Notify();
-      });
+  session.RunOnServiceThread([&]() {
+    session.RunPairedKeyVerification(
+        OSType::WINDOWS,
+        {
+            .visibility = proto::DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+            .last_visibility =
+                proto::DeviceVisibility::DEVICE_VISIBILITY_EVERYONE,
+            .last_visibility_time = absl::Now(),
+        },
+        &certificate_manager,
+        [&notification, &verification_result](
+            PairedKeyVerificationRunner::PairedKeyVerificationResult result,
+            location::nearby::proto::sharing::OSType) {
+          verification_result = result;
+          notification.Notify();
+        });
+  });
   // 8929 is the hash of the token.
   EXPECT_EQ(session.token(), "8929");
   // Receive PairedKeyEncryptionFrame from remote device.
@@ -254,16 +262,18 @@ TEST(ShareSessionTest, CancelPayloads) {
   TestShareSession session(std::string(kEndpointId), share_target);
   NearbyConnectionImpl connection(session.device_info());
   session.SetNearbyConnection(&connection);
-  session.SetAttachmentPayloadId(1, 2);
-  session.SetAttachmentPayloadId(3, 4);
+  session.RunOnServiceThread([&]() {
+    session.SetAttachmentPayloadId(1, 2);
+    session.SetAttachmentPayloadId(3, 4);
 
-  EXPECT_TRUE(session.CancelPayloads());
+    EXPECT_TRUE(session.CancelPayloads());
 
-  EXPECT_TRUE(session.connections_manager().WasPayloadCanceled(2));
-  EXPECT_TRUE(session.connections_manager().WasPayloadCanceled(4));
+    EXPECT_TRUE(session.connections_manager().WasPayloadCanceled(2));
+    EXPECT_TRUE(session.connections_manager().WasPayloadCanceled(4));
 
-  // Repeated calls to CancelPayloads returns false.
-  EXPECT_FALSE(session.CancelPayloads());
+    // Repeated calls to CancelPayloads returns false.
+    EXPECT_FALSE(session.CancelPayloads());
+  });
 }
 
 TEST(ShareSessionTest, WriteResponseFrame) {
@@ -279,7 +289,9 @@ TEST(ShareSessionTest, WriteResponseFrame) {
         frames_data.push(std::move(payload->content.bytes_payload.bytes));
       });
 
-  session.WriteResponseFrame(ConnectionResponseFrame::REJECT);
+  session.RunOnServiceThread([&]() {
+    session.WriteResponseFrame(ConnectionResponseFrame::REJECT);
+  });
 
   std::vector<uint8_t> frame_data = frames_data.front();
   Frame frame;
@@ -303,7 +315,7 @@ TEST(ShareSessionTest, WriteCancelFrame) {
         frames_data.push(std::move(payload->content.bytes_payload.bytes));
       });
 
-  session.WriteCancelFrame();
+  session.RunOnServiceThread([&]() { session.WriteCancelFrame(); });
 
   std::vector<uint8_t> frame_data = frames_data.front();
   Frame frame;
@@ -319,9 +331,11 @@ TEST(ShareSessionTest, ProcessKeyVerificationResultFail) {
   session.SetNearbyConnection(&connection);
   session.SetTokenForTests("9876");
 
-  EXPECT_FALSE(session.ProcessKeyVerificationResult(
-      PairedKeyVerificationRunner::PairedKeyVerificationResult::kFail,
-      OSType::WINDOWS));
+  session.RunOnServiceThread([&]() {
+    EXPECT_FALSE(session.ProcessKeyVerificationResult(
+        PairedKeyVerificationRunner::PairedKeyVerificationResult::kFail,
+        OSType::WINDOWS));
+  });
   EXPECT_EQ(session.os_type(), OSType::WINDOWS);
   EXPECT_FALSE(session.token().empty());
 }
@@ -334,9 +348,11 @@ TEST(ShareSessionTest, ProcessKeyVerificationResultSelfShareSuccess) {
   session.SetNearbyConnection(&connection);
   session.SetTokenForTests("9876");
 
-  EXPECT_TRUE(session.ProcessKeyVerificationResult(
-      PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
-      OSType::WINDOWS));
+  session.RunOnServiceThread([&]() {
+    EXPECT_TRUE(session.ProcessKeyVerificationResult(
+        PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+        OSType::WINDOWS));
+  });
   EXPECT_EQ(session.os_type(), OSType::WINDOWS);
   EXPECT_TRUE(session.self_share());
   EXPECT_TRUE(session.token().empty());
@@ -349,9 +365,11 @@ TEST(ShareSessionTest, ProcessKeyVerificationResultNotSelfShareSuccess) {
   session.SetNearbyConnection(&connection);
   session.SetTokenForTests("9876");
 
-  EXPECT_TRUE(session.ProcessKeyVerificationResult(
-      PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
-      OSType::WINDOWS));
+  session.RunOnServiceThread([&]() {
+    EXPECT_TRUE(session.ProcessKeyVerificationResult(
+        PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+        OSType::WINDOWS));
+  });
   EXPECT_EQ(session.os_type(), OSType::WINDOWS);
   EXPECT_FALSE(session.self_share());
   // This means our share was done with a mutual contact.
@@ -366,9 +384,11 @@ TEST(ShareSessionTest, ProcessKeyVerificationResultSelfShareUnable) {
   session.SetNearbyConnection(&connection);
   session.SetTokenForTests("9876");
 
-  EXPECT_TRUE(session.ProcessKeyVerificationResult(
-      PairedKeyVerificationRunner::PairedKeyVerificationResult::kUnable,
-      OSType::WINDOWS));
+  session.RunOnServiceThread([&]() {
+    EXPECT_TRUE(session.ProcessKeyVerificationResult(
+        PairedKeyVerificationRunner::PairedKeyVerificationResult::kUnable,
+        OSType::WINDOWS));
+  });
   EXPECT_EQ(session.os_type(), OSType::WINDOWS);
   EXPECT_FALSE(session.self_share());
   EXPECT_FALSE(session.token().empty());
@@ -381,9 +401,11 @@ TEST(ShareSessionTest, ProcessKeyVerificationResultNotSelfShareUnable) {
   session.SetNearbyConnection(&connection);
   session.SetTokenForTests("9876");
 
-  EXPECT_TRUE(session.ProcessKeyVerificationResult(
-      PairedKeyVerificationRunner::PairedKeyVerificationResult::kUnable,
-      OSType::WINDOWS));
+  session.RunOnServiceThread([&]() {
+    EXPECT_TRUE(session.ProcessKeyVerificationResult(
+        PairedKeyVerificationRunner::PairedKeyVerificationResult::kUnable,
+        OSType::WINDOWS));
+  });
   EXPECT_EQ(session.os_type(), OSType::WINDOWS);
   EXPECT_FALSE(session.self_share());
   EXPECT_FALSE(session.token().empty());

@@ -32,6 +32,7 @@
 #include "internal/base/files.h"
 #include "internal/platform/clock.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/thread_timer.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/attachment_container.h"
@@ -149,6 +150,8 @@ OutgoingShareSession::~OutgoingShareSession() = default;
 
 void OutgoingShareSession::InvokeTransferUpdateCallback(
     const TransferMetadata& metadata) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // ShareSession::UpdateTransferMetadata runs on service_thread_.
   if (metadata.is_final_status()) {
     is_connecting_ = false;
   }
@@ -157,6 +160,7 @@ void OutgoingShareSession::InvokeTransferUpdateCallback(
 
 bool OutgoingShareSession::InitiateSendAttachments(
     std::unique_ptr<AttachmentContainer> attachment_container) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   SetAttachmentContainer(std::move(*attachment_container));
   is_transfer_session_ = true;
   is_connecting_ = true;
@@ -198,6 +202,8 @@ bool OutgoingShareSession::InitiateSendAttachments(
 }
 
 void OutgoingShareSession::OnConnectionDisconnected() {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // ShareSession::OnDisconnect runs on service_thread_.
   disconnection_timeout_ = nullptr;
   if (pending_complete_metadata_.has_value()) {
     UpdateTransferMetadata(*pending_complete_metadata_);
@@ -206,6 +212,7 @@ void OutgoingShareSession::OnConnectionDisconnected() {
 }
 
 void OutgoingShareSession::CreateTextPayloads() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   const std::vector<TextAttachment>& attachments =
       attachment_container().GetTextAttachments();
   if (attachments.empty()) {
@@ -221,6 +228,7 @@ void OutgoingShareSession::CreateTextPayloads() {
 }
 
 void OutgoingShareSession::CreateWifiCredentialsPayloads() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   const std::vector<WifiCredentialsAttachment>& attachments =
       attachment_container().GetWifiCredentialsAttachments();
   if (attachments.empty()) {
@@ -242,6 +250,7 @@ void OutgoingShareSession::CreateWifiCredentialsPayloads() {
 }
 
 bool OutgoingShareSession::CreateFilePayloads() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (attachment_container().GetFileAttachments().empty()) {
     return true;
   }
@@ -269,6 +278,7 @@ bool OutgoingShareSession::CreateFilePayloads() {
 
 bool OutgoingShareSession::FillIntroductionFrame(
     IntroductionFrame* introduction) const {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   const AttachmentContainer& container = attachment_container();
   if (!container.HasAttachments()) {
     return false;
@@ -328,6 +338,7 @@ bool OutgoingShareSession::AcceptTransfer(
     std::function<void(bool is_timeout,
                        std::optional<ConnectionResponseFrame>)>
         response_callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!IsConnected()) {
     LOG(WARNING) << "Accept invoked for unconnected share target";
     return false;
@@ -365,6 +376,7 @@ void OutgoingShareSession::SendPayloads(
              std::optional<nearby::sharing::service::proto::V1Frame> frame)>
         frame_read_callback,
     std::function<void()> payload_transder_update_callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!IsConnected()) {
     LOG(WARNING) << "SendPayloads invoked for unconnected share target";
     return;
@@ -383,6 +395,7 @@ void OutgoingShareSession::SendPayloads(
 }
 
 void OutgoingShareSession::SendNextPayload() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   std::optional<Payload> payload = ExtractNextPayload();
   if (payload.has_value()) {
     LOG(INFO) << "Send  payload " << payload->id;
@@ -395,6 +408,9 @@ void OutgoingShareSession::SendNextPayload() {
 
 void OutgoingShareSession::SendAttachmentsCompleted(
     const TransferMetadata& metadata) {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // OnOutgoingTransferUpdate and OnConnectionDisconnected run on
+  // service_thread_.
   if (!metadata.is_final_status()) {
     LOG(DFATAL) << "SendAttachmentsCompleted called with non-final status: "
                 << static_cast<int>(metadata.status());
@@ -416,6 +432,7 @@ void OutgoingShareSession::SendAttachmentsCompleted(
 
 bool OutgoingShareSession::SendIntroduction(
     std::function<void()> timeout_callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   set_session_usage(ShareSessionUsage::kSharing);
   Frame frame;
   frame.set_version(Frame::V1);
@@ -446,6 +463,7 @@ bool OutgoingShareSession::SendIntroduction(
 std::optional<TransferMetadata::Status>
 OutgoingShareSession::HandleConnectionResponse(
     bool is_timeout, std::optional<ConnectionResponseFrame> response) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   // Stop accept timer.
   mutual_acceptance_timeout_.reset();
 
@@ -492,6 +510,7 @@ OutgoingShareSession::HandleConnectionResponse(
 }
 
 std::optional<Payload> OutgoingShareSession::ExtractNextPayload() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (!text_payloads_.empty()) {
     Payload payload = text_payloads_.back();
     text_payloads_.pop_back();
@@ -515,6 +534,7 @@ std::optional<Payload> OutgoingShareSession::ExtractNextPayload() {
 
 void OutgoingShareSession::DelayComplete(
     const TransferMetadata& complete_metadata) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   LOG(INFO)
       << "Delay complete notification until receiver disconnects for target "
       << share_target().id;
@@ -538,6 +558,7 @@ bool OutgoingShareSession::UpdateSessionForDedup(
     const ShareTarget& share_target,
     std::optional<NearbyShareDecryptedPublicCertificate> certificate,
     absl::string_view endpoint_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   LOG_IF(DFATAL, share_target.id != this->share_target().id)
       << "Share target id cannot be changed during deduplication.";
   set_share_target(share_target);
@@ -561,6 +582,7 @@ void OutgoingShareSession::Connect(
     std::function<void(absl::string_view endpoint_id,
                        NearbyConnection* connection, Status status)>
         callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   // Send process initialized successfully, from now on status updated
   // will be sent out via TransferUpdates.
   UpdateTransferMetadata(TransferMetadataBuilder()
@@ -576,6 +598,7 @@ void OutgoingShareSession::Connect(
 
 bool OutgoingShareSession::OnConnectResult(NearbyConnection* connection,
                                            Status status) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   connection_layer_status_ = status;
   if (connection == nullptr) {
     analytics_recorder().NewEstablishConnection(
@@ -613,6 +636,7 @@ bool OutgoingShareSession::OnConnectResult(NearbyConnection* connection,
 
 TransportType OutgoingShareSession::GetTransportType(
     bool disable_wifi_hotspot) const {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   if (attachment_container().GetTotalAttachmentsSize() >
       kAttachmentsSizeThresholdOverHighQualityMedium) {
     if (disable_wifi_hotspot) {
@@ -634,6 +658,7 @@ TransportType OutgoingShareSession::GetTransportType(
 
 std::optional<TransferMetadata>
 OutgoingShareSession::ProcessPayloadTransferUpdates() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   std::queue<std::unique_ptr<PayloadTransferUpdate>> updates =
       payload_updates_queue()->ReadAll();
   VLOG(1) << "Received " << updates.size() << " PayloadTransferUpdates.";
@@ -656,6 +681,7 @@ void OutgoingShareSession::StartPeerBinding(
     std::string binding_id, BindingRequest::Type binding_type,
     absl::Span<const std::string> cert_ids,
     absl::AnyInvocable<void(const BindingResponse&)> callback) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   Frame frame;
   frame.set_version(Frame::V1);
   V1Frame* v1_frame = frame.mutable_v1();

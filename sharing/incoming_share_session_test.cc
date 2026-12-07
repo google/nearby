@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -36,9 +37,11 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "internal/base/file_path.h"
+#include "internal/platform/implementation/device_info.h"
 #include "internal/test/fake_clock.h"
 #include "internal/test/fake_device_info.h"
 #include "internal/test/test_single_thread_executor.h"
@@ -193,6 +196,71 @@ class IncomingShareSessionTest : public ::testing::Test {
     task_runner_.SyncWithTimeout(Seconds(1));
   }
 
+  template <typename Fn>
+  void RunOnServiceThread(Fn&& fn) {
+    task_runner_.Execute(std::forward<Fn>(fn));
+    task_runner_.Sync();
+  }
+
+  std::optional<TransferMetadata::Status> ProcessIntroduction(
+      const IntroductionFrame& introduction_frame,
+      FilePath destination_directory, const SyncManager& sync_manager,
+      const nearby::api::DeviceInfo& device_info) {
+    std::optional<TransferMetadata::Status> result;
+    RunOnServiceThread([&]() {
+      result = session_.ProcessIntroduction(
+          introduction_frame, std::move(destination_directory), sync_manager,
+          device_info);
+    });
+    return result;
+  }
+
+  bool ReadyForTransfer(
+      std::function<void()> accept_timeout_callback,
+      std::function<void(bool is_timeout, std::optional<V1Frame> frame)>
+          frame_read_callback) {
+    bool result = false;
+    RunOnServiceThread([&]() {
+      result = session_.ReadyForTransfer(std::move(accept_timeout_callback),
+                                         std::move(frame_read_callback));
+    });
+    return result;
+  }
+
+  bool AcceptTransfer(
+      absl::AnyInvocable<void()> payload_transfer_updates_callback) {
+    bool result = false;
+    RunOnServiceThread([&]() {
+      result =
+          session_.AcceptTransfer(std::move(payload_transfer_updates_callback));
+    });
+    return result;
+  }
+
+  std::optional<TransferMetadata> ProcessPayloadTransferUpdates() {
+    std::optional<TransferMetadata> result;
+    RunOnServiceThread(
+        [&]() { result = session_.ProcessPayloadTransferUpdates(); });
+    return result;
+  }
+
+  bool TryUpgradeBandwidth() {
+    bool result = false;
+    RunOnServiceThread([&]() { result = session_.TryUpgradeBandwidth(); });
+    return result;
+  }
+
+  void SendFailureResponse(TransferMetadata::Status status) {
+    RunOnServiceThread([&]() { session_.SendFailureResponse(status); });
+  }
+
+  std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>
+  payload_tracker() {
+    std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener> result;
+    RunOnServiceThread([&]() { result = session_.payload_tracker(); });
+    return result;
+  }
+
   FakeClock clock_;
   TestSingleThreadExecutor task_runner_{&clock_};
   nearby::analytics::MockEventLogger mock_event_logger_;
@@ -222,7 +290,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionFileSyncNoCertificate) {
   IntroductionFrame frame;
   frame.set_use_case(IntroductionFrame::FILE_SYNC);
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kRejected));
 
@@ -237,7 +305,7 @@ TEST_F(IncomingShareSessionTest,
   IntroductionFrame frame;
   frame.set_use_case(IntroductionFrame::FILE_SYNC);
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kRejected));
 
@@ -253,7 +321,7 @@ TEST_F(IncomingShareSessionTest,
   IntroductionFrame frame;
   frame.set_use_case(IntroductionFrame::FILE_SYNC);
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kRejected));
 
@@ -274,7 +342,7 @@ TEST_F(IncomingShareSessionTest,
   IntroductionFrame frame;
   frame.set_use_case(IntroductionFrame::FILE_SYNC);
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
 
@@ -324,7 +392,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionFileSyncSuccess) {
            ProtoField<"event_metadata", "use_case">(
                SharingUseCase::USE_CASE_FILE_SYNC))))));
 
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_,
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_,
                                            FilePath("/tmp/destination"),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
@@ -355,7 +423,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionFileSyncSuccess) {
 
 TEST_F(IncomingShareSessionTest, ProcessIntroductionDuplicateRejected) {
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_,
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_,
                                            FilePath("/tmp/destination"),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
@@ -373,7 +441,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionDuplicateRejected) {
   extra_file->set_size(1024);
   extra_file->set_type(FileMetadata::UNKNOWN);
 
-  EXPECT_THAT(session_.ProcessIntroduction(duplicate_frame,
+  EXPECT_THAT(ProcessIntroduction(duplicate_frame,
                                            FilePath("/tmp/destination"),
                                            sync_manager_, device_info_),
               Eq(TransferMetadata::Status::kRejected));
@@ -389,7 +457,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionNoSupportedPayload) {
   IntroductionFrame frame;
   frame.set_use_case(IntroductionFrame::NEARBY_SHARE);
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
 
@@ -401,7 +469,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionEmptyFile) {
   session_.OnConnected(&connection_);
   IntroductionFrame frame;
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsFalse());
@@ -417,7 +485,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionFilesTooLarge) {
   frame.mutable_file_metadata()->Add(std::move(file1));
   frame.mutable_file_metadata()->Add(std::move(file2));
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kNotEnoughSpace));
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsFalse());
@@ -427,7 +495,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionEmptyText) {
   session_.OnConnected(&connection_);
   IntroductionFrame frame;
 
-  EXPECT_THAT(session_.ProcessIntroduction(frame, FilePath(), sync_manager_,
+  EXPECT_THAT(ProcessIntroduction(frame, FilePath(), sync_manager_,
                                            device_info_),
               Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsFalse());
@@ -469,7 +537,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionSuccess) {
                SharingUseCase::USE_CASE_NEARBY_SHARE))))));
 
   EXPECT_THAT(
-      session_.ProcessIntroduction(introduction_frame_, destination_directory,
+      ProcessIntroduction(introduction_frame_, destination_directory,
                                    sync_manager_, device_info_),
       Eq(std::nullopt));
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsTrue());
@@ -510,7 +578,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionOutOfStorage) {
            Property(&SharingLog::receive_introduction, HasSessionId(1234)))))));
 
   EXPECT_THAT(
-      session_.ProcessIntroduction(introduction_frame_, destination_directory,
+      ProcessIntroduction(introduction_frame_, destination_directory,
                                    sync_manager_, device_info_),
       Eq(TransferMetadata::Status::kNotEnoughSpace));
 }
@@ -544,7 +612,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionWithApkSuccess) {
 
   FilePath destination_directory = FilePath("/tmp/destination");
   EXPECT_THAT(
-      session_.ProcessIntroduction(introduction_frame, destination_directory,
+      ProcessIntroduction(introduction_frame, destination_directory,
                                    sync_manager_, device_info_),
       Eq(std::nullopt));
   EXPECT_THAT(session_.attachment_container().HasAttachments(), IsTrue());
@@ -600,7 +668,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionWithApkLengthMismatch) {
                                           &introduction_frame));
   session_.OnConnected(&connection_);
 
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame, FilePath(),
                                            sync_manager_, device_info_),
               Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
 }
@@ -622,7 +690,7 @@ TEST_F(IncomingShareSessionTest, ProcessIntroductionWithApkInvalidSize) {
                                           &introduction_frame));
   session_.OnConnected(&connection_);
 
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame, FilePath(),
                                            sync_manager_, device_info_),
               Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
 }
@@ -632,7 +700,7 @@ TEST_F(IncomingShareSessionTest,
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   // Set text payload for file attachment.
@@ -668,9 +736,9 @@ TEST_F(IncomingShareSessionTest,
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
 
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
@@ -693,7 +761,7 @@ TEST_F(IncomingShareSessionTest,
   EXPECT_CALL(transfer_metadata_callback_, Call(_, _)).Times(0);
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata,
@@ -737,7 +805,7 @@ TEST_F(IncomingShareSessionTest,
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -772,9 +840,9 @@ TEST_F(IncomingShareSessionTest,
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
 
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
@@ -797,7 +865,7 @@ TEST_F(IncomingShareSessionTest,
   EXPECT_CALL(transfer_metadata_callback_, Call(_, _)).Times(0);
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata,
@@ -841,7 +909,7 @@ TEST_F(IncomingShareSessionTest,
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -875,9 +943,9 @@ TEST_F(IncomingShareSessionTest,
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1_, PayloadStatus::kSuccess, 100, 100));
@@ -899,7 +967,7 @@ TEST_F(IncomingShareSessionTest,
   EXPECT_CALL(transfer_metadata_callback_, Call(_, _)).Times(0);
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata,
@@ -943,7 +1011,7 @@ TEST_F(IncomingShareSessionTest,
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -977,9 +1045,9 @@ TEST_F(IncomingShareSessionTest,
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
 
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
@@ -1002,7 +1070,7 @@ TEST_F(IncomingShareSessionTest,
   EXPECT_CALL(transfer_metadata_callback_, Call(_, _)).Times(0);
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata,
@@ -1054,7 +1122,7 @@ TEST_F(IncomingShareSessionTest, GetPayloadFilePaths) {
   file2.set_size(1);
   introduction_frame.mutable_file_metadata()->Add(std::move(file1));
   introduction_frame.mutable_file_metadata()->Add(std::move(file2));
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -1080,9 +1148,9 @@ TEST_F(IncomingShareSessionTest, GetPayloadFilePaths) {
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1, PayloadStatus::kSuccess, 100, 100));
@@ -1090,7 +1158,7 @@ TEST_F(IncomingShareSessionTest, GetPayloadFilePaths) {
       std::make_unique<PayloadTransferUpdate>(
           payload_id2, PayloadStatus::kSuccess, 100, 100));
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kComplete));
@@ -1104,7 +1172,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateCompleteWithSuccess) {
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -1139,9 +1207,9 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateCompleteWithSuccess) {
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1_, PayloadStatus::kSuccess, 100, 100));
@@ -1163,7 +1231,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateCompleteWithSuccess) {
   EXPECT_CALL(transfer_metadata_callback_, Call(_, _)).Times(0);
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kComplete));
@@ -1204,7 +1272,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateCancelled) {
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -1239,15 +1307,15 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateCancelled) {
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1_, PayloadStatus::kCanceled, 100, 100));
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kCancelled));
@@ -1264,7 +1332,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateCancelled) {
 
 TEST_F(IncomingShareSessionTest, PayloadTransferUpdateFailed) {
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -1285,15 +1353,15 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateFailed) {
   connections_manager_.SetIncomingPayload(
       wifi_payload_id2_,
       CreateWifiCredentialsPayload(wifi_payload_id2_, "password2", true));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1_, PayloadStatus::kFailure, 100, 100));
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kFailed));
@@ -1311,7 +1379,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateInProgress) {
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -1346,15 +1414,15 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateInProgress) {
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1_, PayloadStatus::kInProgress, 10, 100));
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kInProgress));
@@ -1374,7 +1442,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateInProgress) {
       std::make_unique<PayloadTransferUpdate>(
           payload_id2_, PayloadStatus::kInProgress, 200, 50));
 
-  metadata = session_.ProcessPayloadTransferUpdates();
+  metadata = ProcessPayloadTransferUpdates();
 
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kInProgress));
@@ -1391,7 +1459,7 @@ TEST_F(IncomingShareSessionTest, PayloadTransferUpdateInProgress) {
 
 TEST_F(IncomingShareSessionTest, ReadyForTransferNotConnected) {
   EXPECT_THAT(
-      session_.ReadyForTransfer(
+      ReadyForTransfer(
           []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {}),
       IsFalse());
 }
@@ -1405,7 +1473,7 @@ TEST_F(IncomingShareSessionTest, ReadyForTransferNotSelfShare) {
                     HasUsage(ShareSessionUsage::kSharing))));
 
   EXPECT_THAT(
-      session_.ReadyForTransfer(
+      ReadyForTransfer(
           []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {}),
       IsFalse());
 }
@@ -1426,10 +1494,12 @@ TEST_F(IncomingShareSessionTest, ReadyForTransferSelfShare) {
                     HasUsage(ShareSessionUsage::kSharing))))
       .Times(0);
 
-  EXPECT_THAT(
-      session.ReadyForTransfer(
-          []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {}),
-      IsTrue());
+  RunOnServiceThread([&]() {
+    EXPECT_THAT(
+        session.ReadyForTransfer(
+            []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {}),
+        IsTrue());
+  });
 }
 
 TEST_F(IncomingShareSessionTest, ReadyForTransferTimeout) {
@@ -1441,7 +1511,7 @@ TEST_F(IncomingShareSessionTest, ReadyForTransferTimeout) {
                     HasUsage(ShareSessionUsage::kSharing))));
   bool accept_timeout_called = false;
 
-  EXPECT_THAT(session_.ReadyForTransfer(
+  EXPECT_THAT(ReadyForTransfer(
                   [&accept_timeout_called]() { accept_timeout_called = true; },
                   [](bool is_timeout, std::optional<V1Frame> frame) {}),
               IsFalse());
@@ -1453,7 +1523,7 @@ TEST_F(IncomingShareSessionTest, ReadyForTransferTimeout) {
 
 TEST_F(IncomingShareSessionTest, ReadyForTransferTimeoutCancelled) {
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   FilePath file1_path{"/usr/tmp/file1"};
@@ -1475,16 +1545,16 @@ TEST_F(IncomingShareSessionTest, ReadyForTransferTimeoutCancelled) {
                                   HasSessionId(1234)))))));
 
   bool accept_timeout_called = false;
-  EXPECT_THAT(session_.ReadyForTransfer(
+  EXPECT_THAT(ReadyForTransfer(
                   [&accept_timeout_called]() { accept_timeout_called = true; },
                   [](bool is_timeout, std::optional<V1Frame> frame) {}),
               IsFalse());
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
           payload_id1_, PayloadStatus::kInProgress, 10, 100));
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
   EXPECT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kInProgress));
   clock_.FastForward(absl::Seconds(60));
@@ -1494,27 +1564,27 @@ TEST_F(IncomingShareSessionTest, ReadyForTransferTimeoutCancelled) {
 }
 
 TEST_F(IncomingShareSessionTest, AcceptTransferNotConnected) {
-  EXPECT_THAT(session_.AcceptTransfer([]() {}), IsFalse());
+  EXPECT_THAT(AcceptTransfer([]() {}), IsFalse());
 }
 
 TEST_F(IncomingShareSessionTest, AcceptTransferNotReady) {
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
 
-  EXPECT_THAT(session_.AcceptTransfer([]() {}), IsFalse());
+  EXPECT_THAT(AcceptTransfer([]() {}), IsFalse());
 }
 
 TEST_F(IncomingShareSessionTest, AcceptTransferSuccess) {
   connections_manager_.AcceptConnection(
       /*endpoint_info=*/{}, kEndpointId, &connection_);
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame_, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   EXPECT_THAT(
-      session_.ReadyForTransfer(
+      ReadyForTransfer(
           []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {}),
       IsFalse());
   EXPECT_CALL(
@@ -1544,13 +1614,13 @@ TEST_F(IncomingShareSessionTest, AcceptTransferSuccess) {
         frames_data.push(std::move(payload->content.bytes_payload.bytes));
       });
 
-  EXPECT_THAT(session_.AcceptTransfer([]() {}), IsTrue());
+  EXPECT_THAT(AcceptTransfer([]() {}), IsTrue());
 
   for (auto it : session_.attachment_payload_map()) {
     EXPECT_THAT(
         connections_manager_.GetRegisteredPayloadStatusListener(it.second)
             .lock(),
-        Eq(session_.payload_tracker().lock()));
+        Eq(payload_tracker().lock()));
   }
   std::vector<uint8_t> frame_data = frames_data.front();
   Frame frame;
@@ -1564,7 +1634,7 @@ TEST_F(IncomingShareSessionTest, AcceptTransferSuccess) {
 TEST_F(IncomingShareSessionTest, TryUpgradeBandwidthNotNeeded) {
   session_.OnConnected(&connection_);
 
-  EXPECT_THAT(session_.TryUpgradeBandwidth(), IsFalse());
+  EXPECT_THAT(TryUpgradeBandwidth(), IsFalse());
   EXPECT_THAT(connections_manager_.DidUpgradeBandwidth(kEndpointId), IsFalse());
 }
 
@@ -1592,11 +1662,11 @@ TEST_F(IncomingShareSessionTest, TryUpgradeBandwidthNeeded) {
                                             )pb",
                                             &introduction_frame));
   session_.OnConnected(&connection_);
-  EXPECT_THAT(session_.ProcessIntroduction(introduction_frame, FilePath(),
+  EXPECT_THAT(ProcessIntroduction(introduction_frame, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
 
-  EXPECT_THAT(session_.TryUpgradeBandwidth(), IsTrue());
+  EXPECT_THAT(TryUpgradeBandwidth(), IsTrue());
   EXPECT_THAT(connections_manager_.DidUpgradeBandwidth(kEndpointId), IsTrue());
 }
 
@@ -1606,7 +1676,7 @@ TEST_F(IncomingShareSessionTest, SendFailureResponseNotConnected) {
       Call(_, AllOf(HasStatus(TransferMetadata::Status::kNotEnoughSpace),
                     HasUsage(ShareSessionUsage::kSharing))));
 
-  session_.SendFailureResponse(TransferMetadata::Status::kNotEnoughSpace);
+  SendFailureResponse(TransferMetadata::Status::kNotEnoughSpace);
 }
 
 TEST_F(IncomingShareSessionTest, SendFailureResponseConnected) {
@@ -1625,7 +1695,7 @@ TEST_F(IncomingShareSessionTest, SendFailureResponseConnected) {
         frames_data.push(std::move(payload->content.bytes_payload.bytes));
       });
 
-  session_.SendFailureResponse(TransferMetadata::Status::kNotEnoughSpace);
+  SendFailureResponse(TransferMetadata::Status::kNotEnoughSpace);
 
   std::vector<uint8_t> frame_data = frames_data.front();
   Frame frame;
@@ -1650,7 +1720,7 @@ TEST_F(IncomingShareSessionTest,
   file->set_type(FileMetadata::DOCUMENT);
   file->set_payload_id(9876);
 
-  ASSERT_THAT(session_.ProcessIntroduction(introduction_frame, FilePath(),
+  ASSERT_THAT(ProcessIntroduction(introduction_frame, FilePath(),
                                            sync_manager_, device_info_),
               Eq(std::nullopt));
   ASSERT_EQ(session_.attachment_container().GetFileAttachments().size(), 1u);
@@ -1674,9 +1744,9 @@ TEST_F(IncomingShareSessionTest,
                          HasEventType(EventType::RECEIVE_ATTACHMENTS_START),
                          Property(&SharingLog::receive_attachments_start,
                                   HasSessionId(1234)))))));
-  session_.ReadyForTransfer(
+  ReadyForTransfer(
       []() {}, [](bool is_timeout, std::optional<V1Frame> frame) {});
-  session_.AcceptTransfer([]() {});
+  AcceptTransfer([]() {});
 
   session_.PushPayloadTransferUpdateForTest(
       std::make_unique<PayloadTransferUpdate>(
@@ -1684,7 +1754,7 @@ TEST_F(IncomingShareSessionTest,
           /*bytes_transferred=*/0));
 
   std::optional<TransferMetadata> metadata =
-      session_.ProcessPayloadTransferUpdates();
+      ProcessPayloadTransferUpdates();
   ASSERT_THAT(metadata.has_value(), IsTrue());
   EXPECT_THAT(*metadata, HasStatus(TransferMetadata::Status::kComplete));
   EXPECT_THAT(
