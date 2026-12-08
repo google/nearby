@@ -63,10 +63,10 @@ cc_library(
         "//location/nearby/analytics/cpp/logging:event_logger",
         "//location/nearby/analytics/cpp/proto:connections_log_cc_proto",
         "//location/nearby/analytics/cpp/proto:sharing_log_cc_proto",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
     ] + select({
         "@platforms//os:ios": [
             "//internal/platform/implementation/apple",
@@ -117,7 +117,7 @@ windows.cc_windows_dll(
     deps = [
         ":nc",
         "//internal/platform/implementation/windows",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

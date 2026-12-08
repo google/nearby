@@ -54,7 +54,7 @@ cc_library(
     deps = [
         "//internal/platform:base",
         "//internal/platform:util",
-        "@com_google_absl//absl/strings:string_view",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
 
@@ -66,7 +66,7 @@ cc_test(
         "//internal/platform:base",
         "//internal/platform:util",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -77,7 +77,7 @@ cc_test(
         ":dct_advertisement",
         "//internal/platform/implementation/g3",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -89,6 +89,6 @@ cc_test(
         "//internal/platform:base",
         "//internal/platform/implementation/g3",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

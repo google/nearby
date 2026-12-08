@@ -34,7 +34,7 @@ cc_library(
         "//connections:core_types",
         "//internal/platform:error_code_recorder",
         "//proto:connections_enums_cc_proto",
-        "@com_google_absl//absl/time",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -62,13 +62,13 @@ cc_library(
         "//location/nearby/analytics/cpp/logging:event_logger",
         "//location/nearby/analytics/cpp/proto:connections_log_cc_proto",
         "//proto:connections_enums_cc_proto",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/container:btree",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_protobuf//:protobuf_lite",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@protobuf//:protobuf_lite",
     ],
 )
 
@@ -85,8 +85,8 @@ cc_library(
         "//connections:core_types",
         "//internal/platform:error_code_recorder",
         "//proto:connections_enums_cc_proto",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest_for_library_testonly",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest_for_library_testonly",
     ],
 )
 
@@ -111,9 +111,9 @@ cc_test(
         "//location/nearby/analytics/cpp/proto:connections_log_cc_proto",
         "//net/proto2/contrib/parse_proto:parse_text_proto",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

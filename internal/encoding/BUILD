@@ -25,8 +25,8 @@ cc_library(
     hdrs = ["base85.h"],
     compatible_with = ["//buildenv/target:non_prod"],
     deps = [
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
 
@@ -35,9 +35,9 @@ cc_test(
     srcs = ["base85_test.cc"],
     deps = [
         ":base85",
+        "@abseil-cpp//absl/random",
+        "@abseil-cpp//absl/strings",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/random",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

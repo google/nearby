@@ -29,7 +29,7 @@ cc_library(
         "//sharing/internal/api:platform",
         "//sharing/internal/public:pref_names",
         "//sharing/proto:enums_cc_proto",
-        "@com_google_absl//absl/base:core_headers",
+        "@abseil-cpp//absl/base:core_headers",
     ],
 )
 

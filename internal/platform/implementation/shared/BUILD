@@ -23,8 +23,8 @@ cc_library(
     ],
     visibility = ["//internal/platform/implementation:__subpackages__"],
     deps = [
+        "@abseil-cpp//absl/types:span",
         "@boringssl//:crypto",
-        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -54,9 +54,9 @@ cc_library(
     deps = [
         "//internal/platform:base",
         "//internal/platform/implementation:types",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@gloop//gloop/thread",
     ],
 )
@@ -68,10 +68,10 @@ cc_test(
     deps = [
         ":executor",
         "//internal/platform:base",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -85,9 +85,9 @@ cc_library(
         "//internal/base:files",
         "//internal/platform:base",
         "//internal/platform/implementation:types",
-        "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/time",
+        "@abseil-cpp//absl/memory",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -99,8 +99,8 @@ cc_test(
         "//file/util:temp_path",
         "//internal/base:file_path",
         "//internal/platform:base",
+        "@abseil-cpp//absl/strings",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

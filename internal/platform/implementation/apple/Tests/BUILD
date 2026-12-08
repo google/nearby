@@ -81,8 +81,8 @@ objc_library(
         "//third_party/apple_frameworks:Foundation",
         "//third_party/apple_frameworks:XCTest",
         "//third_party/objective_c/ocmock/v3:OCMock",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest",
         "@nlohmann_json//:json",
     ],
 )
@@ -97,7 +97,7 @@ objc_library(
         "//internal/platform/implementation:comm",
         "//internal/platform/implementation/apple:bluetooth_adapter_v2",
         "//third_party/apple_frameworks:XCTest",
-        "@com_google_googletest//:gtest",
+        "@googletest//:gtest",
     ],
 )
 

@@ -50,7 +50,7 @@ objc_library(
         "//internal/platform/implementation/apple/Log:GNCLogger",
         "//third_party/apple_frameworks:CoreBluetooth",
         "//third_party/apple_frameworks:Foundation",
-        "@com_google_absl//absl/time",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -107,13 +107,13 @@ objc_library(
         ":network_utils",
         # Required Reason API File: third_party/nearby/internal/platform/implementation/apple/preferences_manager.mm
         "//releasetools/apple/privacy/privacymanifests/requiredreasonsapi:user_defaults-user_defaults-read_write_app_data_ca92_1",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/types:span",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/types:span",
         "//third_party/apple_frameworks:CoreBluetooth",
         "//third_party/apple_frameworks:Dispatch",
         "//third_party/apple_frameworks:Foundation",
@@ -141,7 +141,7 @@ objc_library(
         "//internal/platform/implementation/shared:file",
         "//internal/platform/implementation/apple/Log:GNCLogger",
         "//internal/platform:cancellation_flag",
-        "@com_google_protobuf//:protobuf",
+        "@protobuf",
     ] + select({
         "@platforms//os:platform_ios": [
             "//internal/platform/implementation/apple/Mediums/Aware:WiFiAwareMedium",
@@ -230,10 +230,10 @@ objc_library(
         "//internal/platform/implementation/apple/Mediums/BLE/Sockets:Peripheral",
         "//third_party/apple_frameworks:CoreBluetooth",
         "//third_party/apple_frameworks:Foundation",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -252,7 +252,7 @@ objc_library(
         "//internal/platform:mac_address",
         "//internal/platform/implementation:comm",
         "//third_party/apple_frameworks:Foundation",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -286,7 +286,7 @@ objc_library(
         "//internal/platform/implementation:comm",
         "//internal/platform/implementation/apple/Log:GNCLogger",
         "//internal/platform/implementation/apple/Mediums/WiFiCommon",
-        "@com_google_absl//absl/functional:any_invocable",
+        "@abseil-cpp//absl/functional:any_invocable",
     ],
 )
 
@@ -303,9 +303,9 @@ objc_library(
     copts = ["-fno-exceptions"],
     deps = [
         "//third_party/apple_frameworks:os",
-        "@com_google_absl//absl/log:log_entry",
-        "@com_google_absl//absl/log:log_sink",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/log:log_entry",
+        "@abseil-cpp//absl/log:log_sink",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -322,7 +322,7 @@ objc_library(
     copts = ["-fno-exceptions"],
     deps = [
         ":os_log_sink",
-        "@com_google_absl//absl/log:log_sink_registry",
+        "@abseil-cpp//absl/log:log_sink_registry",
     ],
 )
 
@@ -351,10 +351,10 @@ cc_library(
         "//internal/platform:base",
         "//internal/platform/implementation:platform",
         "//internal/platform/implementation:types",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -368,11 +368,11 @@ cc_test(
     deps = [
         ":Platform_cc",
         "//internal/platform/implementation/g3:crypto",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest_main",
         "@gloop//gloop/thread/fiber",
+        "@googletest//:gtest_main",
     ],
 )

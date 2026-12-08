@@ -43,9 +43,9 @@ cc_library(
         "//internal/platform:connection_info",
         "//internal/platform:types",
         "//proto:connections_enums_cc_proto",
-        "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:variant",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:variant",
     ],
 )
 
@@ -61,6 +61,6 @@ cc_test(
         "//internal/platform:connection_info",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

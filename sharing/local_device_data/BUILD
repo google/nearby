@@ -38,8 +38,8 @@ cc_library(
         "//sharing/internal/public:logging",
         "//sharing/internal/public:pref_names",
         "//sharing/proto:share_cc_proto",
-        "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/memory",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -56,7 +56,7 @@ cc_library(
     deps = [
         ":local_device_data",
         "//sharing/common:enum",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -74,8 +74,8 @@ cc_test(
         "//sharing/common",
         "//sharing/common:enum",
         "//sharing/internal/test:nearby_test",
+        "@abseil-cpp//absl/strings",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

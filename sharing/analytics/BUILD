@@ -30,7 +30,7 @@ cc_library(
         "//sharing:types",
         "//sharing/common:enum",
         "//sharing/proto:enums_cc_proto",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/time",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/time",
     ],
 )

@@ -31,6 +31,6 @@ cc_library(
     ],
     deps = [
         "//internal/flags:flag_reader",
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/strings",
     ],
 )

@@ -51,7 +51,7 @@ cc_library(
         "//internal/base",
         "//sharing/internal/public:logging",
         "//sharing/internal/public:types",
-        "@com_google_absl//absl/memory",
+        "@abseil-cpp//absl/memory",
     ],
 )
 
@@ -67,6 +67,6 @@ cc_test(
         "//sharing/internal/api:platform",
         "//sharing/internal/test:nearby_test",
         "@com_github_protobuf_matchers//protobuf-matchers",
-        "@com_google_googletest//:gtest_main",
+        "@googletest//:gtest_main",
     ],
 )

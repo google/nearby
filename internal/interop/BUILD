@@ -23,7 +23,7 @@ cc_library(
         "//:__subpackages__",
     ],
     deps = [
-        "@com_google_absl//absl/strings",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -39,8 +39,8 @@ cc_library(
         ":authentication_transport_interface",
         "//internal/platform:connection_info",
         "//internal/platform:types",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:variant",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:variant",
     ],
 )
 
@@ -70,6 +70,6 @@ cc_library(
         ":authentication_status",
         ":authentication_transport_interface",
         ":device",
-        "@com_google_absl//absl/strings:string_view",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
