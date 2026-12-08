@@ -349,6 +349,7 @@ cc_library(
         "//internal/platform:connection_info",
         "//internal/platform:logging",
         "//internal/platform:mac_address",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform:util",
         "//internal/platform/implementation:comm",

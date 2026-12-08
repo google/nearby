@@ -59,7 +59,6 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/connection_info.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/future.h"
@@ -68,6 +67,7 @@
 #include "internal/platform/runnable.h"
 #include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
 namespace nearby {
@@ -620,7 +620,8 @@ class BasePcpHandler : public PcpHandler,
   // delay (because they will also close the connection).
   void EvaluateConnectionResult(ClientProxy* client,
                                 const std::string& endpoint_id,
-                                bool can_close_immediately);
+                                bool can_close_immediately)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   ExceptionOr<location::nearby::connections::OfflineFrame>
   ReadConnectionRequestFrame(EndpointChannel* channel);
@@ -699,16 +700,16 @@ class BasePcpHandler : public PcpHandler,
   // after reading the message (in which case, this alarm should be cancelled
   // as it's no longer needed), but this alarm is the fallback in case that
   // doesn't happen.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
-      pending_alarms_;
+  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>> pending_alarms_
+      ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // The active ClientProxy's connection lifecycle listener. Non-null while
   // advertising.
   ConnectionListener advertising_listener_;
 
-  // Mapping from endpoint_id -> CancelableAlarm for triggering endpoint loss
+  // Mapping from endpoint_id -> ThreadTimer for triggering endpoint loss
   // while discovery options are updated.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
+  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>
       endpoint_lost_by_medium_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   Pcp pcp_;
