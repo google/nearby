@@ -15,6 +15,7 @@
 #include "connections/implementation/offline_frames_validator.h"
 
 #include <array>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1139,6 +1140,150 @@ TEST(OfflineFramesValidatorTest,
 
   EXPECT_FALSE(ret_value.Ok());
 }
+
+TEST(OfflineFramesValidatorTest, ValidatesAsOkBandwidthUpgradeAwdl) {
+  OfflineFrame offline_frame;
+  std::string bytes =
+      ForBwuAwdlPathAvailable("A1B2C3D4E5F60708", "_EC44F58139D2._tcp.",
+                              "00112233445566778899AABBCCDDEEFF",
+                              /*supports_disabling_encryption=*/false);
+  ASSERT_TRUE(offline_frame.ParseFromString(bytes));
+
+  EXPECT_TRUE(EnsureValidOfflineFrame(offline_frame).Ok());
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithMissingAwdlCredentialsInBandwidthUpgrade) {
+  OfflineFrame offline_frame;
+  std::string bytes =
+      ForBwuAwdlPathAvailable("A1B2C3D4E5F60708", "_EC44F58139D2._tcp.",
+                              "00112233445566778899AABBCCDDEEFF",
+                              /*supports_disabling_encryption=*/false);
+  ASSERT_TRUE(offline_frame.ParseFromString(bytes));
+  offline_frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_negotiation()
+      ->mutable_upgrade_path_info()
+      ->clear_awdl_credentials();
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+struct AwdlCredentialsValidationTestCase {
+  absl::string_view test_name;
+  std::optional<absl::string_view> service_name;
+  std::optional<absl::string_view> service_type;
+  std::optional<absl::string_view> password;
+};
+
+class OfflineFramesAwdlValidatorTest
+    : public testing::TestWithParam<AwdlCredentialsValidationTestCase> {};
+
+TEST_P(OfflineFramesAwdlValidatorTest, FailsValidationOnInvalidCredentials) {
+  const AwdlCredentialsValidationTestCase& test_case = GetParam();
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  auto* v1_frame = offline_frame.mutable_v1();
+  v1_frame->set_type(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION);
+  auto* negotiation = v1_frame->mutable_bandwidth_upgrade_negotiation();
+  negotiation->set_event_type(
+      BandwidthUpgradeNegotiationFrame::UPGRADE_PATH_AVAILABLE);
+  auto* upgrade_path_info = negotiation->mutable_upgrade_path_info();
+  upgrade_path_info->set_medium(
+      BandwidthUpgradeNegotiationFrame::UpgradePathInfo::AWDL);
+  auto* credentials = upgrade_path_info->mutable_awdl_credentials();
+  if (test_case.service_name.has_value()) {
+    credentials->set_service_name(*test_case.service_name);
+  }
+  if (test_case.service_type.has_value()) {
+    credentials->set_service_type(*test_case.service_type);
+  }
+  if (test_case.password.has_value()) {
+    credentials->set_password(*test_case.password);
+  }
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OfflineFramesAwdlValidatorTests, OfflineFramesAwdlValidatorTest,
+    testing::Values(
+        AwdlCredentialsValidationTestCase{
+            .test_name = "MissingServiceName",
+            .service_name = std::nullopt,
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "EmptyServiceName",
+            .service_name = "",
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "NonUtf8ServiceName",
+            .service_name = "\xFF\xFE",
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "MissingServiceType",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = std::nullopt,
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "EmptyServiceType",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = "",
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "NonUtf8ServiceType",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = "\xFF\xFE",
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "MissingPassword",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = std::nullopt,
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "EmptyPassword",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = "",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "NonUtf8Password",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = "\xFF\xFE",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "EmbeddedNullServiceName",
+            .service_name = absl::string_view("\0", 1),
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "EmbeddedNullServiceType",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = absl::string_view("_EC44F58139D2._tcp.\0x", 21),
+            .password = "00112233445566778899AABBCCDDEEFF",
+        },
+        AwdlCredentialsValidationTestCase{
+            .test_name = "EmbeddedNullPassword",
+            .service_name = "A1B2C3D4E5F60708",
+            .service_type = "_EC44F58139D2._tcp.",
+            .password = absl::string_view("pass\0word", 9),
+        }),
+    [](const testing::TestParamInfo<AwdlCredentialsValidationTestCase>& info) {
+      return std::string(info.param.test_name);
+    });
 
 }  // namespace
 }  // namespace nearby::connections::parser

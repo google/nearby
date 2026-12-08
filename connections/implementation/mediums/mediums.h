@@ -67,6 +67,11 @@ class Mediums {
   // Returns a handle to the Awdl medium.
   AwdlInterface& GetAwdl();
 
+  // Replaces the Awdl medium instance for testing. Must be called before any
+  // consumers (such as BwuManager and PcpHandlers) bind references via
+  // GetAwdl().
+  void SetAwdlForTesting(std::unique_ptr<AwdlInterface> awdl);
+
  private:
   // The order of declaration is critical for both construction and
   // destruction.
@@ -85,7 +90,7 @@ class Mediums {
   WifiHotspot wifi_hotspot_;
   const std::unique_ptr<WifiDirectInterface> wifi_direct_;
   const std::unique_ptr<mediums::WebRtc> webrtc_;
-  const std::unique_ptr<AwdlInterface> awdl_;
+  std::unique_ptr<AwdlInterface> awdl_;
 };
 
 }  // namespace connections
