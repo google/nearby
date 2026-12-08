@@ -55,15 +55,20 @@ class IncomingPayloadManager {
   // marked canceled.
   bool CancelPayload(Payload::Id payload_id) ABSL_LOCKS_EXCLUDED(mutex_);
   void CancelAllPayloads() ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // Must be called on `status_update_executor_` so previously queued status
+  // updates finish before tracked payloads are cleared during teardown.
   void StopTrackingAllPayloads() ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // Must be called on `status_update_executor_` to serialize client progress
+  // and analytics callbacks with already-queued payload status updates.
   void OnEndpointDisconnect(
       ClientProxy* client, const std::string& endpoint_id,
       location::nearby::proto::connections::PayloadStatus payload_status,
       location::nearby::proto::connections::OperationResultCode
           operation_result_code) ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // @EndpointManagerDataPool
+  // Must be called on the EndpointManager data pool.
   void ProcessDataPacket(ClientProxy* to_client,
                          const std::string& from_endpoint_id,
                          location::nearby::connections::PayloadTransferFrame&
@@ -71,7 +76,7 @@ class IncomingPayloadManager {
                          location::nearby::proto::connections::Medium medium)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // @EndpointManagerDataPool
+  // Must be called on the EndpointManager data pool.
   // Returns true if `payload_transfer_frame` matched a tracked incoming
   // payload.
   bool ProcessControlPacket(ClientProxy* to_client,
@@ -100,8 +105,12 @@ class IncomingPayloadManager {
     }
 
     const std::string& GetEndpointId() const { return endpoint_id_; }
-    int64_t GetOffset() const { return offset_; }
-    void SetOffset(int64_t offset) { offset_ = offset; }
+    int64_t GetOffset() const {
+      return offset_.load(std::memory_order_seq_cst);
+    }
+    void SetOffset(int64_t offset) {
+      offset_.store(offset, std::memory_order_seq_cst);
+    }
     std::string ToString() const;
 
    private:
@@ -116,8 +125,8 @@ class IncomingPayloadManager {
       ABSL_LOCKS_EXCLUDED(mutex_);
   void StopTrackingPayload(Payload::Id payload_id) ABSL_LOCKS_EXCLUDED(mutex_);
   void Remove(
-      absl::flat_hash_map<
-          Payload::Id, std::shared_ptr<IncomingPendingPayload>>::iterator it)
+      absl::flat_hash_map<Payload::Id,
+                          std::shared_ptr<IncomingPendingPayload>>::iterator it)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Creates an incoming payload and returns a handle to it.
@@ -139,6 +148,7 @@ class IncomingPayloadManager {
       location::nearby::proto::connections::PayloadStatus status,
       location::nearby::proto::connections::OperationResultCode
           operation_result_code);
+  // Must be called on `status_update_executor_`.
   void HandleIncomingPayloadErrorOnStatusUpdateThread(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::PayloadTransferFrame::PayloadHeader&
@@ -146,9 +156,7 @@ class IncomingPayloadManager {
       int64_t offset_bytes,
       location::nearby::proto::connections::PayloadStatus status,
       location::nearby::proto::connections::OperationResultCode
-          operation_result_code)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_)
-          ABSL_LOCKS_EXCLUDED(mutex_);
+          operation_result_code) ABSL_LOCKS_EXCLUDED(mutex_);
 
   void HandleSuccessfulIncomingChunk(
       ClientProxy* client, const std::string& endpoint_id,
@@ -157,10 +165,10 @@ class IncomingPayloadManager {
       int32_t payload_chunk_flags, int64_t payload_chunk_offset,
       int64_t payload_chunk_body_size);
 
+  // Must be called on `status_update_executor_`.
   void NotifyClientOfIncomingPayloadProgressInfo(
       ClientProxy* client, const std::string& endpoint_id,
-      const PayloadProgressInfo& payload_transfer_update)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_);
+      const PayloadProgressInfo& payload_transfer_update);
 
   void RunOnStatusUpdateThread(const std::string& name,
                                absl::AnyInvocable<void()> runnable);

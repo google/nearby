@@ -21,9 +21,9 @@
 #include <utility>
 #include <vector>
 
-#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/bind_front.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -41,6 +41,7 @@
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -123,6 +124,7 @@ void IncomingPayloadManager::CancelAllPayloads() {
 }
 
 void IncomingPayloadManager::StopTrackingAllPayloads() {
+  NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
   absl::MutexLock lock(mutex_);
   for (auto it = pending_payloads_.begin(); it != pending_payloads_.end();) {
     Remove(it++);
@@ -132,6 +134,7 @@ void IncomingPayloadManager::StopTrackingAllPayloads() {
 void IncomingPayloadManager::OnEndpointDisconnect(
     ClientProxy* client, const std::string& endpoint_id,
     PayloadStatus payload_status, OperationResultCode operation_result_code) {
+  NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
   std::vector<std::shared_ptr<IncomingPendingPayload>> finished_payloads;
   {
     absl::MutexLock lock(mutex_);
@@ -228,13 +231,10 @@ void IncomingPayloadManager::HandleIncomingPayloadError(
     OperationResultCode operation_result_code) {
   RunOnStatusUpdateThread(
       "incoming-payload-callbacks",
-      [this, client, endpoint_id, payload_header, offset_bytes, status,
-       operation_result_code]()
-          ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_) {
-            HandleIncomingPayloadErrorOnStatusUpdateThread(
-                client, endpoint_id, payload_header, offset_bytes, status,
-                operation_result_code);
-          });
+      absl::bind_front(&IncomingPayloadManager::
+                           HandleIncomingPayloadErrorOnStatusUpdateThread,
+                       this, client, endpoint_id, payload_header, offset_bytes,
+                       status, operation_result_code));
 
   switch (status) {
     case PayloadStatus::LOCAL_ERROR:
@@ -254,12 +254,13 @@ void IncomingPayloadManager::HandleIncomingPayloadError(
   }
 }
 
-// @PayloadManagerStatusUpdateThread
+// Must be called on `status_update_executor_`.
 void IncomingPayloadManager::HandleIncomingPayloadErrorOnStatusUpdateThread(
     ClientProxy* client, const std::string& endpoint_id,
     const PayloadTransferFrame::PayloadHeader& payload_header,
     int64_t offset_bytes, PayloadStatus status,
     OperationResultCode operation_result_code) {
+  NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
   // Make sure we're still tracking this payload.
   std::shared_ptr<IncomingPendingPayload> pending_payload =
       GetIncomingPayload(payload_header.id());
@@ -293,106 +294,101 @@ void IncomingPayloadManager::HandleSuccessfulIncomingChunk(
   // Capture the time the chunk was actually received, before the update gets
   // queued on the status update thread.
   absl::Time chunk_received_time = SystemClock::ElapsedRealtime();
-  RunOnStatusUpdateThread(
-      "incoming-chunk-success",
-      [this, client, endpoint_id, payload_header, payload_chunk_flags,
-       payload_chunk_offset, payload_chunk_body_size, chunk_received_time]()
-          ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_) {
-            // Make sure we're still tracking this payload.
-            bool is_last_chunk =
-                (payload_chunk_flags &
-                 PayloadTransferFrame::PayloadChunk::LAST_CHUNK) != 0;
+  RunOnStatusUpdateThread("incoming-chunk-success", [this, client, endpoint_id,
+                                                     payload_header,
+                                                     payload_chunk_flags,
+                                                     payload_chunk_offset,
+                                                     payload_chunk_body_size,
+                                                     chunk_received_time]() {
+    // Make sure we're still tracking this payload.
+    bool is_last_chunk = (payload_chunk_flags &
+                          PayloadTransferFrame::PayloadChunk::LAST_CHUNK) != 0;
 
-            {
-              absl::MutexLock lock(chunk_update_mutex_);
-              --incoming_chunk_update_count_;
-              if (payload_header.has_type() &&
-                  payload_header.type() ==
-                      PayloadTransferFrame::PayloadTransferFrame::
-                          PayloadHeader::FILE) {
-                if (incoming_chunk_update_count_ > 0 && !is_last_chunk &&
-                    payload_chunk_offset != 0) {
-                  VLOG(1) << "Skip the incoming chunk update with offset="
-                          << payload_chunk_offset;
-                  client->GetAnalyticsRecorder().OnPayloadChunkReceived(
-                      endpoint_id, payload_header.id(),
-                      payload_chunk_body_size);
-                  return;
-                }
+    {
+      absl::MutexLock lock(chunk_update_mutex_);
+      --incoming_chunk_update_count_;
+      if (payload_header.has_type() &&
+          payload_header.type() ==
+              PayloadTransferFrame::PayloadTransferFrame::PayloadHeader::FILE) {
+        if (incoming_chunk_update_count_ > 0 && !is_last_chunk &&
+            payload_chunk_offset != 0) {
+          VLOG(1) << "Skip the incoming chunk update with offset="
+                  << payload_chunk_offset;
+          client->GetAnalyticsRecorder().OnPayloadChunkReceived(
+              endpoint_id, payload_header.id(), payload_chunk_body_size);
+          return;
+        }
 
-                absl::Time current_time = SystemClock::ElapsedRealtime();
-                if (!is_last_chunk && payload_chunk_offset != 0 &&
-                    current_time - last_incoming_chunk_update_time_ <
-                        kMinTransferUpdateInterval) {
-                  VLOG(1) << "Skip the incoming chunk update with offset="
-                          << payload_chunk_offset
-                          << " because it's too close to the previous update.";
-                  client->GetAnalyticsRecorder().OnPayloadChunkReceived(
-                      endpoint_id, payload_header.id(),
-                      payload_chunk_body_size);
-                  return;
-                }
+        absl::Time current_time = SystemClock::ElapsedRealtime();
+        if (!is_last_chunk && payload_chunk_offset != 0 &&
+            current_time - last_incoming_chunk_update_time_ <
+                kMinTransferUpdateInterval) {
+          VLOG(1) << "Skip the incoming chunk update with offset="
+                  << payload_chunk_offset
+                  << " because it's too close to the previous update.";
+          client->GetAnalyticsRecorder().OnPayloadChunkReceived(
+              endpoint_id, payload_header.id(), payload_chunk_body_size);
+          return;
+        }
 
-                last_incoming_chunk_update_time_ = current_time;
-              }
-            }
+        last_incoming_chunk_update_time_ = current_time;
+      }
+    }
 
-            std::shared_ptr<IncomingPendingPayload> pending_payload =
-                GetIncomingPayload(payload_header.id());
-            if (!pending_payload || shutdown_->load()) {
-              return;
-            }
-            // CancelPayload() may have been called after ProcessDataPacket()
-            // queued this callback on the status update thread. Handle the
-            // cancellation inline since we are already on the status update
-            // thread, rather than calling HandleIncomingPayloadError() which
-            // would re-post to the back of the status update executor queue.
-            if (pending_payload->IsLocallyCanceled()) {
-              HandleIncomingPayloadErrorOnStatusUpdateThread(
-                  client, endpoint_id, payload_header, payload_chunk_offset,
-                  PayloadStatus::LOCAL_CANCELLATION,
-                  OperationResultCode::
-                      CLIENT_CANCELLATION_LOCAL_CANCEL_PAYLOAD);
-              if (!is_last_chunk) {
-                SendControlMessage(
-                    *endpoint_manager_, {endpoint_id}, payload_header,
-                    payload_chunk_offset,
-                    PayloadTransferFrame::ControlMessage::PAYLOAD_CANCELED);
-              }
-              return;
-            }
+    std::shared_ptr<IncomingPendingPayload> pending_payload =
+        GetIncomingPayload(payload_header.id());
+    if (!pending_payload || shutdown_->load(std::memory_order_seq_cst)) {
+      return;
+    }
+    // CancelPayload() may have been called after ProcessDataPacket()
+    // queued this callback on the status update thread. Handle the
+    // cancellation inline since we are already on the status update
+    // thread, rather than calling HandleIncomingPayloadError() which
+    // would re-post to the back of the status update executor queue.
+    if (pending_payload->IsLocallyCanceled()) {
+      HandleIncomingPayloadErrorOnStatusUpdateThread(
+          client, endpoint_id, payload_header, payload_chunk_offset,
+          PayloadStatus::LOCAL_CANCELLATION,
+          OperationResultCode::CLIENT_CANCELLATION_LOCAL_CANCEL_PAYLOAD);
+      if (!is_last_chunk) {
+        SendControlMessage(
+            *endpoint_manager_, {endpoint_id}, payload_header,
+            payload_chunk_offset,
+            PayloadTransferFrame::ControlMessage::PAYLOAD_CANCELED);
+      }
+      return;
+    }
 
-            PayloadProgressInfo update{
-                payload_header.id(),
-                is_last_chunk ? PayloadProgressInfo::Status::kSuccess
-                              : PayloadProgressInfo::Status::kInProgress,
-                payload_header.total_size(),
-                is_last_chunk ? payload_chunk_offset
-                              : payload_chunk_offset + payload_chunk_body_size};
+    PayloadProgressInfo update{
+        payload_header.id(),
+        is_last_chunk ? PayloadProgressInfo::Status::kSuccess
+                      : PayloadProgressInfo::Status::kInProgress,
+        payload_header.total_size(),
+        is_last_chunk ? payload_chunk_offset
+                      : payload_chunk_offset + payload_chunk_body_size};
 
-            // Notify the client of this update.
-            NotifyClientOfIncomingPayloadProgressInfo(client, endpoint_id,
-                                                      update);
+    // Notify the client of this update.
+    NotifyClientOfIncomingPayloadProgressInfo(client, endpoint_id, update);
 
-            // Analyze the success.
-            if (is_last_chunk) {
-              LogPayloadTransferSummary(
-                  /*is_incoming=*/true, endpoint_id, payload_header,
-                  payload_chunk_offset, pending_payload->GetTransferStartTime(),
-                  pending_payload->GetTransferStartOffset(),
-                  chunk_received_time, client->GetConnectedMedium(endpoint_id));
-              StopTrackingPayload(payload_header.id());
-              client->GetAnalyticsRecorder().OnIncomingPayloadDone(
-                  endpoint_id, payload_header.id(), PayloadStatus::SUCCESS,
-                  OperationResultCode::DETAIL_SUCCESS);
-            } else {
-              client->GetAnalyticsRecorder().OnPayloadChunkReceived(
-                  endpoint_id, payload_header.id(), payload_chunk_body_size);
-            }
-          });
+    // Analyze the success.
+    if (is_last_chunk) {
+      LogPayloadTransferSummary(
+          /*is_incoming=*/true, endpoint_id, payload_header,
+          payload_chunk_offset, pending_payload->GetTransferStartTime(),
+          pending_payload->GetTransferStartOffset(), chunk_received_time,
+          client->GetConnectedMedium(endpoint_id));
+      StopTrackingPayload(payload_header.id());
+      client->GetAnalyticsRecorder().OnIncomingPayloadDone(
+          endpoint_id, payload_header.id(), PayloadStatus::SUCCESS,
+          OperationResultCode::DETAIL_SUCCESS);
+    } else {
+      client->GetAnalyticsRecorder().OnPayloadChunkReceived(
+          endpoint_id, payload_header.id(), payload_chunk_body_size);
+    }
+  });
 }
 
-// @EndpointManagerDataPool
+// Must be called on the EndpointManager data pool.
 void IncomingPayloadManager::ProcessDataPacket(
     ClientProxy* to_client, const std::string& from_endpoint_id,
     PayloadTransferFrame& payload_transfer_frame,
@@ -429,16 +425,14 @@ void IncomingPayloadManager::ProcessDataPacket(
       return;
     }
     RunOnStatusUpdateThread(
-        "process-data-packet",
-        [to_client, from_endpoint_id, payload_header]()
-            ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_) {
-              // This is the first chunk of a new incoming
-              // payload. Start the analysis.
-              to_client->GetAnalyticsRecorder().OnIncomingPayloadStarted(
-                  from_endpoint_id, payload_header.id(),
-                  FramePayloadTypeToPayloadType(payload_header.type()),
-                  payload_header.total_size());
-            });
+        "process-data-packet", [to_client, from_endpoint_id, payload_header]() {
+          // This is the first chunk of a new incoming
+          // payload. Start the analysis.
+          to_client->GetAnalyticsRecorder().OnIncomingPayloadStarted(
+              from_endpoint_id, payload_header.id(),
+              FramePayloadTypeToPayloadType(payload_header.type()),
+              payload_header.total_size());
+        });
 
     ErrorOr<std::shared_ptr<IncomingPendingPayload>> result =
         CreateIncomingPayload(payload_transfer_frame, from_endpoint_id,
@@ -453,13 +447,12 @@ void IncomingPayloadManager::ProcessDataPacket(
       OperationResultCode operation_result_code =
           result.error().operation_result_code().value();
       RunOnStatusUpdateThread(
-          "process-data-packet",
-          [to_client, from_endpoint_id, payload_header, operation_result_code]()
-              ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_) {
-                to_client->GetAnalyticsRecorder().OnIncomingPayloadDone(
-                    from_endpoint_id, payload_header.id(),
-                    PayloadStatus::LOCAL_ERROR, operation_result_code);
-              });
+          "process-data-packet", [to_client, from_endpoint_id, payload_header,
+                                  operation_result_code]() {
+            to_client->GetAnalyticsRecorder().OnIncomingPayloadDone(
+                from_endpoint_id, payload_header.id(),
+                PayloadStatus::LOCAL_ERROR, operation_result_code);
+          });
 
       // Send the error to the remote endpoint.
       SendControlMessage(*endpoint_manager_, {from_endpoint_id}, payload_header,
@@ -478,18 +471,17 @@ void IncomingPayloadManager::ProcessDataPacket(
     RunOnStatusUpdateThread(
         "process-data-packet",
         [to_client, from_endpoint_id,
-         pending_payload = GetIncomingPayload(payload_id)]()
-            ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_update_executor_) {
-              if (!pending_payload) return;
-              IncomingInternalPayload* incoming_payload =
-                  pending_payload->GetIncomingInternalPayload();
-              if (incoming_payload == nullptr) return;
-              VLOG(1) << "PayloadManager received new payload_id="
-                      << incoming_payload->GetId()
-                      << " from endpoint_id=" << from_endpoint_id;
-              to_client->OnPayload(from_endpoint_id,
-                                   incoming_payload->ReleasePayload());
-            });
+         pending_payload = GetIncomingPayload(payload_id)]() {
+          if (!pending_payload) return;
+          IncomingInternalPayload* incoming_payload =
+              pending_payload->GetIncomingInternalPayload();
+          if (incoming_payload == nullptr) return;
+          VLOG(1) << "PayloadManager received new payload_id="
+                  << incoming_payload->GetId()
+                  << " from endpoint_id=" << from_endpoint_id;
+          to_client->OnPayload(from_endpoint_id,
+                               incoming_payload->ReleasePayload());
+        });
   } else {
     pending_payload = GetIncomingPayload(payload_header.id());
   }
@@ -540,7 +532,7 @@ void IncomingPayloadManager::ProcessDataPacket(
                                 payload_body_size);
 }
 
-// @EndpointManagerDataPool
+// Must be called on the EndpointManager data pool.
 bool IncomingPayloadManager::ProcessControlPacket(
     ClientProxy* to_client, const std::string& from_endpoint_id,
     PayloadTransferFrame& payload_transfer_frame) {
@@ -574,10 +566,11 @@ bool IncomingPayloadManager::ProcessControlPacket(
   return true;
 }
 
-// @PayloadManagerStatusUpdateThread
+// Must be called on `status_update_executor_`.
 void IncomingPayloadManager::NotifyClientOfIncomingPayloadProgressInfo(
     ClientProxy* client, const std::string& endpoint_id,
     const PayloadProgressInfo& payload_transfer_update) {
+  NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
   client->OnPayloadProgress(endpoint_id, payload_transfer_update);
 }
 

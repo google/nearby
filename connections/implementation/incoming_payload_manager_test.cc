@@ -42,6 +42,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/input_stream.h"
+#include "internal/platform/logging.h"
 #include "internal/platform/single_thread_executor.h"
 #include "proto/connections_enums.pb.h"
 
@@ -101,10 +102,11 @@ class IncomingPayloadManagerTest : public ::testing::Test {
   void SetUp() override { channel_a_ = ConnectEndpoint(kEndpointA); }
 
   void TearDown() override {
-    shutdown_.store(true);
+    shutdown_.store(true, std::memory_order_seq_cst);
     incoming_payload_manager_.CancelAllPayloads();
+    RunOnStatusUpdateThread(
+        [this]() { incoming_payload_manager_.StopTrackingAllPayloads(); });
     status_update_executor_.Shutdown();
-    incoming_payload_manager_.StopTrackingAllPayloads();
     NearbyFlags::GetInstance().ResetOverridedValues();
   }
 
@@ -145,9 +147,18 @@ class IncomingPayloadManagerTest : public ::testing::Test {
   }
 
   void FlushStatusUpdateThread() {
+    RunOnStatusUpdateThread([]() {});
+  }
+
+  template <typename Fn>
+  void RunOnStatusUpdateThread(Fn&& fn) {
     absl::Notification latch;
-    status_update_executor_.Execute("flush", [&latch]() { latch.Notify(); });
-    EXPECT_TRUE(latch.WaitForNotificationWithTimeout(kDefaultTimeout));
+    CHECK(status_update_executor_.Execute(
+        "test-task", [fn = std::forward<Fn>(fn), &latch]() mutable {
+          fn();
+          latch.Notify();
+        }));
+    CHECK(latch.WaitForNotificationWithTimeout(kDefaultTimeout));
   }
 
   ClientProxy client_;
@@ -442,7 +453,8 @@ TEST_F(IncomingPayloadManagerTest,
                                               init, Medium::WIFI_LAN);
   FlushStatusUpdateThread();
 
-  incoming_payload_manager_.StopTrackingAllPayloads();
+  RunOnStatusUpdateThread(
+      [this]() { incoming_payload_manager_.StopTrackingAllPayloads(); });
   EXPECT_FALSE(incoming_payload_manager_.CancelPayload(kPayloadId));
 }
 
@@ -525,9 +537,11 @@ TEST_F(IncomingPayloadManagerTest,
                                               chunk0_b, Medium::WIFI_LAN);
   FlushStatusUpdateThread();
 
-  incoming_payload_manager_.OnEndpointDisconnect(
-      &client_, std::string(kEndpointA), PayloadStatus::ENDPOINT_IO_ERROR,
-      OperationResultCode::CONNECTIVITY_GENERIC_WRITING_CHANNEL_IO_ERROR);
+  RunOnStatusUpdateThread([this]() {
+    incoming_payload_manager_.OnEndpointDisconnect(
+        &client_, std::string(kEndpointA), PayloadStatus::ENDPOINT_IO_ERROR,
+        OperationResultCode::CONNECTIVITY_GENERIC_WRITING_CHANNEL_IO_ERROR);
+  });
 
   {
     absl::MutexLock lock(mutex_);
