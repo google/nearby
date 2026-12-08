@@ -720,7 +720,8 @@ class BasePcpHandlerTest
       MockPcpHandler* pcp_handler,
       location::nearby::proto::connections::Medium connect_medium,
       std::atomic_int* flag = nullptr,
-      Status expected_result = {Status::kSuccess}) {
+      Status expected_result = {Status::kSuccess},
+      Strategy strategy = Strategy::kP2pCluster) {
     ConnectionRequestInfo info{
         .endpoint_info = ByteArray{"ABCD"},
         .listener = connection_listener_,
@@ -735,8 +736,7 @@ class BasePcpHandlerTest
     EXPECT_CALL(mock_discovery_listener_.endpoint_found_cb, Call);
     EXPECT_CALL(*pcp_handler, CanSendOutgoingConnection)
         .WillRepeatedly(Return(true));
-    EXPECT_CALL(*pcp_handler, GetStrategy)
-        .WillRepeatedly(Return(Strategy::kP2pCluster));
+    EXPECT_CALL(*pcp_handler, GetStrategy).WillRepeatedly(Return(strategy));
     if (expected_result == Status{Status::kSuccess}) {
       EXPECT_CALL(mock_connection_listener_.initiated_cb, Call)
           .WillOnce([this](const std::string& endpoint_id,
@@ -3732,6 +3732,41 @@ TEST_F(BasePcpHandlerTest,
   RequestConnectionWithNullChannel(
       OperationResultCode::CONNECTIVITY_BT_CLIENT_SOCKET_CREATION_FAILURE);
   ASSERT_TRUE(attempt_logged.WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
+TEST_F(BasePcpHandlerTest,
+       RegisterDeviceAfterEncryptionSuccessSetsEndpointStrategy) {
+  for (Strategy strategy : {Strategy::kP2pCluster, Strategy::kP2pStar,
+                            Strategy::kP2pPointToPoint}) {
+    env_.Start();
+    ClientProxy client;
+    Mediums m;
+    EndpointChannelManager ecm;
+    EndpointManager em(&ecm);
+    BwuManager bwu(m, em, ecm, {}, {});
+    MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+    StartDiscoveryWithOptions(
+        &client, &pcp_handler,
+        DiscoveryOptions{{strategy, BooleanMediumSelector{.bluetooth = true}}});
+    auto channel_pair = SetupConnection(
+        location::nearby::proto::connections::Medium::BLUETOOTH);
+    auto& channel_a = channel_pair.first;
+    std::shared_ptr<MockEndpointChannel> channel_b =
+        std::move(channel_pair.second);
+    EXPECT_CALL(*channel_a, CloseImpl).Times(1);
+    EXPECT_CALL(*channel_b, CloseImpl).Times(1);
+    EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(AtLeast(0));
+    RequestConnection("1234", std::move(channel_a), channel_b, &client,
+                      &pcp_handler,
+                      location::nearby::proto::connections::Medium::BLUETOOTH,
+                      /*flag=*/nullptr, {Status::kSuccess}, strategy);
+    EXPECT_EQ(client.IsEncryptionRequired("1234"),
+              strategy != Strategy::kP2pPointToPoint);
+    channel_b->Close();
+    bwu.Shutdown();
+    pcp_handler.DisconnectFromEndpointManager();
+    env_.Stop();
+  }
 }
 
 }  // namespace

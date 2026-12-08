@@ -1762,6 +1762,13 @@ v3::ConnectionListeningOptions ClientProxy::GetListeningOptions() const {
   return listening_options_;
 }
 
+bool ClientProxy::IsEncryptionRequired(absl::string_view endpoint_id) const {
+  absl::MutexLock lock(mutex_);
+  const Connection* item = LookupConnection(endpoint_id);
+  return item == nullptr ||
+         item->connection_options.strategy != Strategy::kP2pPointToPoint;
+}
+
 void ClientProxy::EnterStableEndpointIdMode() {
   absl::MutexLock lock(mutex_);
   VLOG(1) << "ClientProxy [EnterStableEndpointIdMode]: client="
