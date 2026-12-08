@@ -70,6 +70,9 @@ class FakeBwuHandler : public BaseBwuHandler {
   const std::vector<InputData>& handle_revert_calls() const {
     return handle_revert_calls_;
   }
+  void set_supports_disabling_encryption(bool supports_disabling_encryption) {
+    supports_disabling_encryption_ = supports_disabling_encryption;
+  }
 
   // Builds an incoming connection corresponding to
   // handle_initialize_calls()[initialize_call_index], and sends it to the
@@ -160,13 +163,13 @@ class FakeBwuHandler : public BaseBwuHandler {
         candidate = credentials.mutable_address_candidates()->Add();
         candidate->set_ip_address("\x7b\xea\x17\x01");
         candidate->set_port(2412);
-        return parser::ForBwuWifiHotspotPathAvailable(std::move(credentials),
-                                                      false);
+        return parser::ForBwuWifiHotspotPathAvailable(
+            std::move(credentials), supports_disabling_encryption_);
       }
       case location::nearby::proto::connections::WIFI_DIRECT:
         return parser::ForBwuWifiDirectPathAvailable(
             /*ssid=*/"", /*password=*/"", /*port=*/2143,
-            /*frequency=*/2412, /*supports_disabling_encryption=*/false,
+            /*frequency=*/2412, supports_disabling_encryption_,
             /*gateway=*/"123.234.23.1", /*device_name=*/"NC-WifiDirectTest",
             /*pin=*/"b592f7d3");
       case location::nearby::proto::connections::WIFI_AWARE_R4:
@@ -174,7 +177,7 @@ class FakeBwuHandler : public BaseBwuHandler {
             upgrade_service_id, /*service_info=*/"NC-WifiAwareR4Test",
             /*pmk=*/"0123456789abcdef", /*port=*/2143,
             /*advertised_name=*/"NC-WifiAwareR4Test",
-            /*supports_disabling_encryption=*/false);
+            supports_disabling_encryption_);
       case location::nearby::proto::connections::UNKNOWN_MEDIUM:
       case location::nearby::proto::connections::MDNS:
       case location::nearby::proto::connections::BLE:
@@ -193,6 +196,7 @@ class FakeBwuHandler : public BaseBwuHandler {
   }
 
   Medium medium_;
+  bool supports_disabling_encryption_ = false;
   std::vector<InputData> create_calls_;
   std::vector<InputData> disconnect_calls_;
   std::vector<InputData> handle_initialize_calls_;
