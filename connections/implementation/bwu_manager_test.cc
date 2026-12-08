@@ -29,7 +29,6 @@
 #include "absl/time/time.h"
 #include "connections/advertising_options.h"
 #include "connections/connection_options.h"
-#include "connections/discovery_options.h"
 #include "connections/implementation/analytics/analytics_recorder.h"
 #include "connections/implementation/analytics/mock_analytics_recorder.h"
 #include "connections/implementation/bwu_handler.h"
@@ -49,6 +48,7 @@
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
+#include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/service_address.h"
@@ -567,19 +567,22 @@ class BwuManagerTest : public ::testing::Test {
 
   // Create the initial device-to-device connection, before bandwidth upgrade.
   // Typically |medium| will be Bluetooth.
-  FakeEndpointChannel* CreateInitialEndpoint(ClientProxy* client,
-                                             absl::string_view service_id,
-                                             absl::string_view endpoint_id,
-                                             Medium medium) {
+  FakeEndpointChannel* CreateInitialEndpoint(
+      ClientProxy* client, absl::string_view service_id,
+      absl::string_view endpoint_id, Medium medium,
+      Strategy strategy = Strategy::kNone) {
+    ConnectionOptions connection_options;
+    connection_options.strategy = strategy;
+    connection_options.auto_upgrade_bandwidth = false;
     client->OnConnectionInitiated(
         std::string(endpoint_id),
         {.remote_endpoint_info = ByteArray("remote endpoint")},
-        {.auto_upgrade_bandwidth = false}, {}, "");
+        connection_options, {}, "");
     client->OnConnectionAccepted(std::string(endpoint_id));
     auto channel =
         std::make_unique<FakeEndpointChannel>(medium, std::string(service_id));
     FakeEndpointChannel* channel_raw = channel.get();
-    ecm_.RegisterChannelForEndpoint(&client_, std::string(endpoint_id),
+    ecm_.RegisterChannelForEndpoint(client, std::string(endpoint_id),
                                     std::move(channel));
     return channel_raw;
   }
@@ -3371,10 +3374,10 @@ TEST_P(BwuManagerIncomingEncryptionPolicyTest,
           kEnforceBwuIncomingEncryptionPolicy,
       true);
   Strategy strategy = GetParam();
-  client_.StartedAdvertising(std::string(kServiceIdA), strategy, {},
-                             /*mediums=*/{},
-                             /*operation_result_with_medium=*/{},
-                             AdvertisingOptions{{.strategy = strategy}});
+  fake_wifi_hotspot_bwu_handler_->set_supports_disabling_encryption(true);
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1), {.remote_endpoint_info = ByteArray("remote")},
+      ConnectionOptions{{.strategy = strategy}}, {}, "");
   auto initial_channel = std::make_unique<FakeEndpointChannel>(
       Medium::BLUETOOTH, std::string(kServiceIdA));
   ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
@@ -3422,10 +3425,9 @@ TEST_F(BwuManagerTest,
       config_package_nearby::nearby_connections_feature::
           kEnforceBwuIncomingEncryptionPolicy,
       false);
-  client_.StartedAdvertising(
-      std::string(kServiceIdA), Strategy::kP2pCluster, {}, /*mediums=*/{},
-      /*operation_result_with_medium=*/{},
-      AdvertisingOptions{{.strategy = Strategy::kP2pCluster}});
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1), {.remote_endpoint_info = ByteArray("remote")},
+      ConnectionOptions{{.strategy = Strategy::kP2pCluster}}, {}, "");
   auto initial_channel = std::make_unique<FakeEndpointChannel>(
       Medium::BLUETOOTH, std::string(kServiceIdA));
   ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
@@ -3461,19 +3463,161 @@ TEST_F(BwuManagerTest,
 }
 
 TEST_F(BwuManagerTest,
-       OnIncomingConnection_MismatchedStrategies_EnforcesEncryption) {
+       OnIncomingConnection_UnregisteredAndNoneEndpoints_FailClosed) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnforceBwuIncomingEncryptionPolicy,
       true);
+  // Advertising kP2pPointToPoint alone must not disable encryption for an
+  // unregistered endpoint or a Strategy::kNone connection.
+  fake_wifi_hotspot_bwu_handler_->set_supports_disabling_encryption(true);
   client_.StartedAdvertising(
       std::string(kServiceIdA), Strategy::kP2pPointToPoint, {}, /*mediums=*/{},
       /*operation_result_with_medium=*/{},
       AdvertisingOptions{{.strategy = Strategy::kP2pPointToPoint}});
-  client_.StartedDiscovery(
-      std::string(kServiceIdA), Strategy::kP2pCluster, {}, /*mediums=*/{},
-      /*operation_result_with_medium=*/{},
-      DiscoveryOptions{{.strategy = Strategy::kP2pCluster}});
+
+  auto channel1 = std::make_unique<FakeEndpointChannel>(
+      Medium::BLUETOOTH, std::string(kServiceIdA));
+  ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
+                                  std::move(channel1));
+  ASSERT_TRUE(ecm_.EncryptChannelForEndpoint(
+      std::string(kEndpointId1),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'A'))));
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WIFI_HOTSPOT);
+  ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
+            1u);
+  const auto& unregistered_call =
+      fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().back();
+  auto unregistered_upgraded = std::make_unique<FakeEndpointChannel>(
+      Medium::WIFI_HOTSPOT, *unregistered_call.service_id);
+  FakeEndpointChannel* unregistered_upgraded_raw = unregistered_upgraded.get();
+  unregistered_upgraded->set_read_output(
+      ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroduction(
+          *unregistered_call.endpoint_id, /*last_endpoint_id=*/"",
+          /*supports_disabling_encryption=*/true))));
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(unregistered_upgraded)));
+  EXPECT_TRUE(unregistered_upgraded_raw->IsEncrypted());
+  UnRegisterChannelForEndpoint(kEndpointId1);
+
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId2), {.remote_endpoint_info = ByteArray("remote")},
+      ConnectionOptions{{.strategy = Strategy::kNone}}, {}, "");
+  auto channel2 = std::make_unique<FakeEndpointChannel>(
+      Medium::BLUETOOTH, std::string(kServiceIdA));
+  ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId2),
+                                  std::move(channel2));
+  ASSERT_TRUE(ecm_.EncryptChannelForEndpoint(
+      std::string(kEndpointId2),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'B'))));
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId2),
+                                       Medium::WIFI_HOTSPOT);
+  ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
+            2u);
+  const auto& none_call =
+      fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().back();
+  auto none_upgraded = std::make_unique<FakeEndpointChannel>(
+      Medium::WIFI_HOTSPOT, *none_call.service_id);
+  FakeEndpointChannel* none_upgraded_raw = none_upgraded.get();
+  none_upgraded->set_read_output(
+      ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroduction(
+          *none_call.endpoint_id, /*last_endpoint_id=*/"",
+          /*supports_disabling_encryption=*/true))));
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(none_upgraded)));
+  EXPECT_TRUE(none_upgraded_raw->IsEncrypted());
+  UnRegisterChannelForEndpoint(kEndpointId2);
+}
+
+TEST_F(BwuManagerTest,
+       OnIncomingConnection_ConcurrentEndpoints_IsolatesEncryptionPolicies) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kEnforceBwuIncomingEncryptionPolicy,
+      true);
+  SetSupportMultipleBwuMediums(true);
+  fake_wifi_hotspot_bwu_handler_->set_supports_disabling_encryption(true);
+  fake_wifi_direct_bwu_handler_->set_supports_disabling_encryption(true);
+
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1), {.remote_endpoint_info = ByteArray("ep1")},
+      ConnectionOptions{{.strategy = Strategy::kP2pCluster}}, {}, "");
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId2), {.remote_endpoint_info = ByteArray("ep2")},
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "");
+
+  auto channel1 = std::make_unique<FakeEndpointChannel>(
+      Medium::BLUETOOTH, std::string(kServiceIdA));
+  ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
+                                  std::move(channel1));
+  ASSERT_TRUE(ecm_.EncryptChannelForEndpoint(
+      std::string(kEndpointId1),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'A'))));
+
+  auto channel2 = std::make_unique<FakeEndpointChannel>(
+      Medium::BLUETOOTH, std::string(kServiceIdA));
+  ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId2),
+                                  std::move(channel2));
+  ASSERT_TRUE(ecm_.EncryptChannelForEndpoint(
+      std::string(kEndpointId2),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'B'))));
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WIFI_HOTSPOT);
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId2),
+                                       Medium::WIFI_DIRECT);
+  ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
+            1u);
+  ASSERT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
+            1u);
+
+  const auto& call1 =
+      fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().back();
+  auto upgraded1 = std::make_unique<FakeEndpointChannel>(Medium::WIFI_HOTSPOT,
+                                                         *call1.service_id);
+  FakeEndpointChannel* upgraded1_raw = upgraded1.get();
+  upgraded1->set_read_output(ExceptionOr<ByteArray>(ByteArray(
+      parser::ForBwuIntroduction(*call1.endpoint_id, /*last_endpoint_id=*/"",
+                                 /*supports_disabling_encryption=*/true))));
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(upgraded1)));
+
+  const auto& call2 =
+      fake_wifi_direct_bwu_handler_->handle_initialize_calls().back();
+  auto upgraded2 = std::make_unique<FakeEndpointChannel>(Medium::WIFI_DIRECT,
+                                                         *call2.service_id);
+  FakeEndpointChannel* upgraded2_raw = upgraded2.get();
+  upgraded2->set_read_output(ExceptionOr<ByteArray>(ByteArray(
+      parser::ForBwuIntroduction(*call2.endpoint_id, /*last_endpoint_id=*/"",
+                                 /*supports_disabling_encryption=*/true))));
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(upgraded2)));
+
+  EXPECT_TRUE(upgraded1_raw->IsEncrypted());
+  EXPECT_FALSE(upgraded2_raw->IsEncrypted());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+  UnRegisterChannelForEndpoint(kEndpointId2);
+}
+
+TEST_F(BwuManagerTest,
+       OnIncomingConnection_PointToPointLocalPolicyRefused_EnforcesEncryption) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kEnforceBwuIncomingEncryptionPolicy,
+      true);
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1), {.remote_endpoint_info = ByteArray("remote")},
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "");
   auto initial_channel = std::make_unique<FakeEndpointChannel>(
       Medium::BLUETOOTH, std::string(kServiceIdA));
   ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
@@ -3483,6 +3627,7 @@ TEST_F(BwuManagerTest,
       EndpointChannel::EncryptionContext::FromSavedSession(
           "\x01" + std::string(72, 'A'))));
 
+  // FakeBwuHandler defaults to supports_disabling_encryption = false.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_HOTSPOT);
   ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
@@ -3497,15 +3642,215 @@ TEST_F(BwuManagerTest,
       ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroduction(
           *init_call.endpoint_id, /*last_endpoint_id=*/"",
           /*supports_disabling_encryption=*/true))));
-  auto connection = std::make_unique<BwuHandler::IncomingSocketConnection>(
-      std::move(upgraded_channel));
-
-  bwu_manager_->InvokeOnIncomingConnectionForTesting(&client_,
-                                                     std::move(connection));
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(upgraded_channel)));
 
   EXPECT_TRUE(upgraded_channel_raw->IsEncrypted());
 
   UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       ProcessBwuPathAvailable_StarStrategy_EnforcesEncryption) {
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH,
+                        Strategy::kP2pStar);
+  ASSERT_TRUE(ecm_.EncryptChannelForEndpoint(
+      std::string(kEndpointId1),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'A'))));
+
+  ExceptionOr<OfflineFrame> hotspot_available =
+      parser::FromBytes(parser::ForBwuWifiHotspotPathAvailable(
+          CreateWifiHotspotCredentials(),
+          /*supports_disabling_encryption=*/true));
+  ASSERT_TRUE(hotspot_available.ok());
+  OfflineFrame frame = hotspot_available.result();
+  frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_negotiation()
+      ->mutable_upgrade_path_info()
+      ->set_supports_client_introduction_ack(false);
+
+  bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+
+  std::shared_ptr<EndpointChannel> upgraded_channel =
+      ecm_.GetChannelForEndpoint(kEndpointId1);
+  ASSERT_NE(upgraded_channel, nullptr);
+  EXPECT_EQ(upgraded_channel->GetMedium(), Medium::WIFI_HOTSPOT);
+  EXPECT_TRUE(upgraded_channel->IsEncrypted());
+
+  auto* fake_channel =
+      static_cast<FakeEndpointChannel*>(upgraded_channel.get());
+  ASSERT_EQ(fake_channel->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> intro_frame =
+      parser::FromBytes(fake_channel->GetWrittenFrames()[0]);
+  ASSERT_TRUE(intro_frame.ok());
+  EXPECT_FALSE(intro_frame.result()
+                   .v1()
+                   .bandwidth_upgrade_negotiation()
+                   .client_introduction()
+                   .supports_disabling_encryption());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       ProcessBwuPathAvailable_PointToPointStrategy_AllowsDisablingEncryption) {
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH,
+                        Strategy::kP2pPointToPoint);
+  ASSERT_TRUE(ecm_.EncryptChannelForEndpoint(
+      std::string(kEndpointId1),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'A'))));
+
+  ExceptionOr<OfflineFrame> hotspot_available =
+      parser::FromBytes(parser::ForBwuWifiHotspotPathAvailable(
+          CreateWifiHotspotCredentials(),
+          /*supports_disabling_encryption=*/true));
+  ASSERT_TRUE(hotspot_available.ok());
+  OfflineFrame frame = hotspot_available.result();
+  frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_negotiation()
+      ->mutable_upgrade_path_info()
+      ->set_supports_client_introduction_ack(false);
+
+  bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+
+  std::shared_ptr<EndpointChannel> upgraded_channel =
+      ecm_.GetChannelForEndpoint(kEndpointId1);
+  ASSERT_NE(upgraded_channel, nullptr);
+  EXPECT_EQ(upgraded_channel->GetMedium(), Medium::WIFI_HOTSPOT);
+  EXPECT_FALSE(upgraded_channel->IsEncrypted());
+
+  auto* fake_channel =
+      static_cast<FakeEndpointChannel*>(upgraded_channel.get());
+  ASSERT_EQ(fake_channel->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> intro_frame =
+      parser::FromBytes(fake_channel->GetWrittenFrames()[0]);
+  ASSERT_TRUE(intro_frame.ok());
+  EXPECT_TRUE(intro_frame.result()
+                  .v1()
+                  .bandwidth_upgrade_negotiation()
+                  .client_introduction()
+                  .supports_disabling_encryption());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+class DisconnectOnAckFakeEndpointChannel : public FakeEndpointChannel {
+ public:
+  DisconnectOnAckFakeEndpointChannel(Medium medium,
+                                     const std::string& service_id,
+                                     ClientProxy* client,
+                                     absl::string_view endpoint_id)
+      : FakeEndpointChannel(medium, service_id),
+        client_(client),
+        endpoint_id_(endpoint_id) {}
+
+  ExceptionOr<ByteArray> Read() override {
+    if (client_ != nullptr) {
+      client_->OnDisconnected(endpoint_id_, /*notify=*/false);
+      client_ = nullptr;
+    }
+    return ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroductionAck()));
+  }
+
+ private:
+  ClientProxy* client_;
+  std::string endpoint_id_;
+};
+
+class HookedWifiHotspotBwuHandler : public BwuHandler {
+ public:
+  std::string InitializeUpgradedMediumForEndpoint(
+      ClientProxy* client, const std::string& service_id,
+      const std::string& endpoint_id) override {
+    return {};
+  }
+  void RevertInitiatorState() override {}
+  void RevertInitiatorState(const std::string& service_id,
+                            const std::string& endpoint_id) override {}
+  void RevertResponderState(const std::string& service_id) override {}
+  ErrorOr<std::unique_ptr<EndpointChannel>> CreateUpgradedEndpointChannel(
+      ClientProxy* client, const std::string& service_id,
+      const std::string& endpoint_id,
+      const BandwidthUpgradeNegotiationFrame::UpgradePathInfo&
+          upgrade_path_info) override {
+    return {std::make_unique<DisconnectOnAckFakeEndpointChannel>(
+        Medium::WIFI_HOTSPOT, service_id, client, endpoint_id)};
+  }
+  Medium GetUpgradeMedium() const override { return Medium::WIFI_HOTSPOT; }
+  void OnEndpointDisconnect(ClientProxy* client,
+                            const std::string& endpoint_id) override {}
+};
+
+TEST_F(BwuManagerBaseTest,
+       ProcessBwuPathAvailable_ConcurrentDisconnectDuringAck_NoDesync) {
+  ClientProxy client;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  Mediums mediums;
+  BwuManager::Config config;
+  config.allow_upgrade_to.SetAll(false);
+  config.allow_upgrade_to.wifi_hotspot = true;
+  absl::flat_hash_map<Medium, std::unique_ptr<BwuHandler>> handlers;
+  handlers.emplace(Medium::WIFI_HOTSPOT,
+                   std::make_unique<HookedWifiHotspotBwuHandler>());
+  auto bwu_manager = std::make_unique<BwuManager>(mediums, em, ecm,
+                                                  std::move(handlers), config);
+  bwu_manager->MakeSingleThreadedForTesting();
+
+  auto initial_channel = std::make_unique<FakeEndpointChannel>(
+      Medium::BLUETOOTH, std::string(kServiceIdA));
+  client.OnConnectionInitiated(
+      std::string(kEndpointId1), {.remote_endpoint_info = ByteArray("remote")},
+      ConnectionOptions{{.strategy = Strategy::kP2pPointToPoint}}, {}, "");
+  client.OnConnectionAccepted(std::string(kEndpointId1));
+  ecm.RegisterChannelForEndpoint(&client, std::string(kEndpointId1),
+                                 std::move(initial_channel));
+  ASSERT_TRUE(ecm.EncryptChannelForEndpoint(
+      std::string(kEndpointId1),
+      EndpointChannel::EncryptionContext::FromSavedSession(
+          "\x01" + std::string(72, 'A'))));
+
+  ExceptionOr<OfflineFrame> hotspot_available =
+      parser::FromBytes(parser::ForBwuWifiHotspotPathAvailable(
+          CreateWifiHotspotCredentials(),
+          /*supports_disabling_encryption=*/true));
+  ASSERT_TRUE(hotspot_available.ok());
+
+  bwu_manager->OnIncomingFrame(hotspot_available.result(),
+                               std::string(kEndpointId1), &client,
+                               Medium::BLUETOOTH);
+
+  // Disconnecting during CLIENT_INTRODUCTION_ACK makes IsEncryptionRequired
+  // return true afterwards, but the upgraded channel must still match
+  // CLIENT_INTRODUCTION.
+  EXPECT_TRUE(client.IsEncryptionRequired(kEndpointId1));
+  std::shared_ptr<EndpointChannel> upgraded_channel =
+      ecm.GetChannelForEndpoint(kEndpointId1);
+  ASSERT_NE(upgraded_channel, nullptr);
+  EXPECT_EQ(upgraded_channel->GetMedium(), Medium::WIFI_HOTSPOT);
+  EXPECT_FALSE(upgraded_channel->IsEncrypted());
+
+  auto* fake_channel =
+      static_cast<FakeEndpointChannel*>(upgraded_channel.get());
+  ASSERT_EQ(fake_channel->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> intro_frame =
+      parser::FromBytes(fake_channel->GetWrittenFrames()[0]);
+  ASSERT_TRUE(intro_frame.ok());
+  EXPECT_TRUE(intro_frame.result()
+                  .v1()
+                  .bandwidth_upgrade_negotiation()
+                  .client_introduction()
+                  .supports_disabling_encryption());
+
+  ecm.UnregisterChannelForEndpoint(kEndpointId1,
+                                   DisconnectionReason::LOCAL_DISCONNECTION,
+                                   SafeDisconnectionResult::kSafeDisconnection);
+  bwu_manager->Shutdown();
 }
 
 }  // namespace

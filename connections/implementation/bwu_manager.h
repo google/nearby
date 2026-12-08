@@ -220,7 +220,8 @@ class BwuManager : public EndpointManager::FrameProcessor {
   ProcessBwuPathAvailableEventInternal(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
-          UpgradePathInfo& upgrade_path_info);
+          UpgradePathInfo& upgrade_path_info,
+      bool is_encryption_required);
   void ProcessLastWriteToPriorChannelEvent(ClientProxy* client,
                                            const std::string& endpoint_id);
   void ProcessSafeToClosePriorChannelEvent(ClientProxy* client,
@@ -323,6 +324,10 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // retry happen, then we can not find the last delay used in the alarm. Thus
   // using a different map to keep track of the delays per endpoint.
   absl::flat_hash_map<std::string, absl::Duration> retry_delays_;
+  // Tracks whether the local initiator's UPGRADE_PATH_AVAILABLE frame for each
+  // in-progress upgrade offered supports_disabling_encryption.
+  absl::flat_hash_map<std::string, bool>
+      in_progress_upgrade_supports_disabling_encryption_;
 
   // Whether the dynamic role switch feature is enabled.
   bool is_dynamic_role_switch_enabled_ = NearbyFlags::GetInstance().GetBoolFlag(
