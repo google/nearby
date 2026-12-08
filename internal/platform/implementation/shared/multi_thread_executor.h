@@ -22,9 +22,9 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "gloop/thread/threadpool.h"
 #include "internal/platform/implementation/executor.h"
 #include "internal/platform/runnable.h"
-#include "nisaba/port/thread_pool.h"
 
 namespace nearby::shared {
 

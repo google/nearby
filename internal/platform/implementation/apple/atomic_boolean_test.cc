@@ -15,7 +15,7 @@
 #include "internal/platform/implementation/apple/atomic_boolean.h"
 
 #include "gtest/gtest.h"
-#include "third_party/gloop/thread/fiber/fiber.h"
+#include "gloop/thread/fiber/fiber.h"
 
 namespace nearby {
 namespace apple {

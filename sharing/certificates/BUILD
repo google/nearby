@@ -64,7 +64,6 @@ cc_library(
         "//sharing/proto:enums_cc_proto",
         "//sharing/proto:share_cc_proto",
         "//sharing/scheduling",
-        "//third_party/gloop/util/time:protoutil",
         "//util/hash:highway_fingerprint",
         "@com_google_absl//absl/algorithm",
         "@com_google_absl//absl/algorithm:container",
@@ -82,6 +81,7 @@ cc_library(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "@gloop//gloop/util/time:protoutil",
     ],
 )
 
@@ -153,7 +153,6 @@ cc_test(
         "//sharing/proto:share_cc_proto",
         "//sharing/scheduling",
         "//sharing/scheduling:test_support",
-        "//third_party/gloop/util/time:protoutil",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
@@ -162,5 +161,6 @@ cc_test(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@gloop//gloop/util/time:protoutil",
     ],
 )

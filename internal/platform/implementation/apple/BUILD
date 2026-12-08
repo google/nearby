@@ -368,11 +368,11 @@ cc_test(
     deps = [
         ":Platform_cc",
         "//internal/platform/implementation/g3:crypto",
-        "//third_party/gloop/thread/fiber",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
+        "@gloop//gloop/thread/fiber",
     ],
 )

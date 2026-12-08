@@ -41,7 +41,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "third_party/gloop/util/time/protoutil.h"
+#include "gloop/util/time/protoutil.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/mac_address.h"
 #include "internal/test/test_single_thread_executor.h"

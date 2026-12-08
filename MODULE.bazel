@@ -4,6 +4,7 @@ bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "rules_rust", version = "0.68.1")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
 bazel_dep(name = "abseil-cpp", version = "20260107.0", repo_name = "com_google_absl")
+bazel_dep(name = "gloop", version = "20261006.rc1")
 
 # version of prebuilt protoc in com_github_protobuf_prebuilt must match this.
 bazel_dep(name = "protobuf", version = "33.4", repo_name = "com_google_protobuf")
@@ -81,18 +82,6 @@ cc_library(
     urls = [
         "https://github.com/nlohmann/json/archive/refs/tags/v3.10.5.tar.gz",
     ],
-)
-
-# ----------------------------------------------
-# Nisaba: Script processing library from Google:
-# ----------------------------------------------
-# We depend on some of core C++ libraries from Nisaba and use the fresh code
-# from the HEAD. See
-#   https://github.com/google-research/nisaba
-http_archive(
-    name = "com_google_nisaba",
-    strip_prefix = "nisaba-main",
-    url = "https://github.com/google-research/nisaba/archive/refs/heads/main.zip",
 )
 
 # -------------------------------------------------------------------------

@@ -26,10 +26,10 @@
 
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "gloop/thread/threadpool.h"
 #include "internal/platform/implementation/shared/multi_thread_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/runnable.h"
-#include "nisaba/port/thread_pool.h"
 
 namespace nearby::shared {
 
