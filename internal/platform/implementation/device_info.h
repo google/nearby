@@ -58,7 +58,7 @@ class DeviceInfo {
   virtual std::optional<size_t> GetAvailableDiskSpaceInBytes(
       const FilePath& path) const {
         return Files::GetAvailableDiskSpaceInBytes(path);
-  };
+  }
 
   // Monitor screen status
   virtual bool IsScreenLocked() const = 0;
