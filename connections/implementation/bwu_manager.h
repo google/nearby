@@ -313,6 +313,11 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // initiateBwuForEndpoint() has been called but which have not
   // yet completed the upgrade via onIncomingConnection().
   absl::flat_hash_map<std::string, ClientProxy*> in_progress_upgrades_;
+  // Tracks endpoints currently in RunUpgradeProtocol() (from replacing the
+  // channel with the paused upgraded channel until SAFE_TO_CLOSE_PRIOR_CHANNEL
+  // or failure/disconnect) so duplicate OnIncomingConnection() calls cannot
+  // re-enter RunUpgradeProtocol() and write on the paused channel.
+  absl::flat_hash_set<std::string> endpoints_in_upgrade_protocol_;
   // Maps endpointId -> timestamp of when the SAFE_TO_CLOSE message was written.
   absl::flat_hash_map<std::string, absl::Time> safe_to_close_write_timestamps_;
   absl::flat_hash_map<

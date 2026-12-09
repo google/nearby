@@ -14,6 +14,7 @@
 
 #include "connections/implementation/bwu_manager.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1582,6 +1583,106 @@ TEST_F(BwuManagerTest, OnIncomingConnection_EndpointAliasesToLastEndpointId) {
             absl::InfinitePast());
 
   UnRegisterChannelForEndpoint("OldEndpoint");
+}
+
+TEST_F(BwuManagerTest,
+       OnIncomingConnection_DuplicateDuringUpgradeProtocol_Rejected) {
+  ReinitBwuManager(BooleanMediumSelector{.web_rtc = true, .wifi_lan = true});
+  FakeEndpointChannel* initial_channel = CreateInitialEndpoint(
+      &client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WEB_RTC);
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+
+  FakeEndpointChannel* upgraded_channel =
+      fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
+          /*initialize_call_index=*/0, bwu_manager_.get());
+  ASSERT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), upgraded_channel);
+  EXPECT_TRUE(upgraded_channel->IsPaused());
+  EXPECT_EQ(initial_channel->GetWrittenFrames().size(), 2u);
+  const size_t initial_upgraded_written_frames =
+      upgraded_channel->GetWrittenFrames().size();
+  EXPECT_EQ(initial_upgraded_written_frames, 1u);
+
+  // A duplicate incoming connection for the same endpoint before
+  // SAFE_TO_CLOSE_PRIOR_CHANNEL must be rejected without replacing the paused
+  // channel or attempting to write LAST_WRITE_TO_PRIOR_CHANNEL on it.
+  auto duplicate_channel = std::make_unique<FakeEndpointChannel>(
+      Medium::WEB_RTC, std::string(kServiceIdA));
+  FakeEndpointChannel* duplicate_channel_raw = duplicate_channel.get();
+  duplicate_channel->set_read_output(
+      ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroduction(
+          std::string(kEndpointId1), /*last_endpoint_id=*/"",
+          /*supports_disabling_encryption=*/false))));
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(duplicate_channel)));
+
+  EXPECT_TRUE(duplicate_channel_raw->is_closed());
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), upgraded_channel);
+  EXPECT_TRUE(upgraded_channel->IsPaused());
+  EXPECT_EQ(upgraded_channel->GetWrittenFrames().size(),
+            initial_upgraded_written_frames);
+  EXPECT_EQ(initial_channel->GetWrittenFrames().size(), 2u);
+
+  // Completing SAFE_TO_CLOSE_PRIOR_CHANNEL resumes the channel and clears the
+  // guard so a subsequent upgrade for the same endpoint can proceed.
+  ExceptionOr<OfflineFrame> last_write =
+      parser::FromBytes(parser::ForBwuLastWrite());
+  ASSERT_TRUE(last_write.ok());
+  bwu_manager_->OnIncomingFrame(last_write.result(), std::string(kEndpointId1),
+                                &client_, Medium::WEB_RTC);
+  ExceptionOr<OfflineFrame> safe_to_close =
+      parser::FromBytes(parser::ForBwuSafeToClose());
+  ASSERT_TRUE(safe_to_close.ok());
+  bwu_manager_->OnIncomingFrame(safe_to_close.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::WEB_RTC);
+  EXPECT_FALSE(upgraded_channel->IsPaused());
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WIFI_LAN);
+  FakeEndpointChannel* second_upgraded_channel =
+      fake_wifi_lan_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
+          /*initialize_call_index=*/0, bwu_manager_.get());
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(),
+            second_upgraded_channel);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       OnIncomingConnection_DisconnectMidProtocol_ClearsDuplicateGuard) {
+  ReinitBwuManager(BooleanMediumSelector{.web_rtc = true});
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WEB_RTC);
+  FakeEndpointChannel* first_upgraded_channel =
+      fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
+          /*initialize_call_index=*/0, bwu_manager_.get());
+  EXPECT_TRUE(first_upgraded_channel->IsPaused());
+
+  auto barrier = std::make_shared<absl::Notification>();
+  bwu_manager_->OnEndpointDisconnect(&client_, std::string(kServiceIdA),
+                                     std::string(kEndpointId1), barrier,
+                                     DisconnectionReason::LOCAL_DISCONNECTION);
+  barrier->WaitForNotification();
+  client_.OnDisconnected(std::string(kEndpointId1), /*notify=*/false);
+  UnRegisterChannelForEndpoint(kEndpointId1);
+
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WEB_RTC);
+  FakeEndpointChannel* second_upgraded_channel =
+      fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
+          /*initialize_call_index=*/1, bwu_manager_.get());
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(),
+            second_upgraded_channel);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
 }
 
 class BwuManagerTestParam : public BwuManagerTest,
