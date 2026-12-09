@@ -15,16 +15,15 @@
 #ifndef CORE_INTERNAL_ENCRYPTION_RUNNER_H_
 #define CORE_INTERNAL_ENCRYPTION_RUNNER_H_
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
 #include "securegcm/ukey2_handshake.h"
 #include "absl/functional/any_invocable.h"
-#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
-#include "internal/platform/atomic_boolean.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
 
 namespace nearby {
@@ -38,7 +37,9 @@ namespace connections {
 class EncryptionRunner {
  public:
   EncryptionRunner() = default;
-  ~EncryptionRunner();
+  EncryptionRunner(const EncryptionRunner&) = delete;
+  EncryptionRunner& operator=(const EncryptionRunner&) = delete;
+  virtual ~EncryptionRunner();
 
   struct ResultListener {
     void CallSuccessCallback(const std::string& endpoint_id,
@@ -48,36 +49,54 @@ class EncryptionRunner {
     void CallFailureCallback(const std::string& endpoint_id);
     void Reset();
 
-    // @EncryptionRunnerThread
+    // Encryption has succeeded. Invoked on the runner's executor thread.
     absl::AnyInvocable<void(const std::string& endpoint_id,
                             std::unique_ptr<securegcm::UKey2Handshake> ukey2,
                             const std::string& auth_token,
                             const ByteArray& raw_auth_token) &&>
         on_success_cb;
 
-    // Encryption has failed.
-    //
-    // @EncryptionRunnerThread
+    // Encryption has failed. Invoked on the runner's executor thread.
     absl::AnyInvocable<void(const std::string& endpoint_id)> on_failure_cb;
   };
 
-  // @AnyThread
-  void StartServer(ClientProxy* client, const std::string& endpoint_id,
-                   std::shared_ptr<EndpointChannel> endpoint_channel,
-                   ResultListener result_listener);
-  // @AnyThread
-  void StartClient(ClientProxy* client, const std::string& endpoint_id,
-                   std::shared_ptr<EndpointChannel> endpoint_channel,
-                   ResultListener result_listener);
+  // Starts an asynchronous UKEY2 handshake on the runner's executor and invokes
+  // either `result_listener.on_success_cb` or `result_listener.on_failure_cb`
+  // at most once on the runner thread. Neither callback is invoked if
+  // `endpoint_channel` is null or already closed, or if `Shutdown()` has
+  // already been called.
+  virtual void Start(int64_t client_id, const std::string& endpoint_id,
+                     std::shared_ptr<EndpointChannel> endpoint_channel,
+                     ResultListener result_listener) = 0;
 
-  // @AnyThread
   void Shutdown();
 
+ protected:
+  SingleThreadExecutor& alarm_executor() { return alarm_executor_; }
+  SingleThreadExecutor& executor() { return executor_; }
+
  private:
-  AtomicBoolean is_stopped_{false};
-  ScheduledExecutor alarm_executor_;
-  SingleThreadExecutor server_executor_;
-  SingleThreadExecutor client_executor_;
+  std::atomic<bool> is_stopped_{false};
+  // `executor_` must be shut down (and destroyed) before `alarm_executor_`
+  // because its runnables schedule `ThreadTimer`s on `alarm_executor_`.
+  SingleThreadExecutor alarm_executor_;
+  SingleThreadExecutor executor_;
+};
+
+// Runs the UKEY2 responder (server) handshake for an incoming connection.
+class ServerEncryptionRunner final : public EncryptionRunner {
+ public:
+  void Start(int64_t client_id, const std::string& endpoint_id,
+             std::shared_ptr<EndpointChannel> endpoint_channel,
+             ResultListener result_listener) override;
+};
+
+// Runs the UKEY2 initiator (client) handshake for an outgoing connection.
+class ClientEncryptionRunner final : public EncryptionRunner {
+ public:
+  void Start(int64_t client_id, const std::string& endpoint_id,
+             std::shared_ptr<EndpointChannel> endpoint_channel,
+             ResultListener result_listener) override;
 };
 
 }  // namespace connections
