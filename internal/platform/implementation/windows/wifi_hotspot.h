@@ -35,7 +35,6 @@
 #include "absl/types/optional.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/implementation/wifi_hotspot.h"
-#include "internal/platform/implementation/windows/scheduled_executor.h"
 #include "internal/platform/implementation/windows/wifi_hotspot_native.h"
 #include "internal/platform/implementation/windows/wifi_hotspot_server_socket.h"
 
@@ -133,9 +132,6 @@ class WifiHotspotMedium : public api::WifiHotspotMedium {
 
   // Keep the server socket listener pointer
   WifiHotspotServerSocket* server_socket_ptr_ ABSL_GUARDED_BY(mutex_) = nullptr;
-
-  // Scheduler for timeout.
-  ScheduledExecutor scheduled_executor_;
 
   // connects Wi-Fi hotspot using native API.
   WifiHotspotNative wifi_hotspot_native_;

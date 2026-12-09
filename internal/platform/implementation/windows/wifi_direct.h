@@ -38,7 +38,7 @@
 #include "internal/platform/implementation/wifi_direct.h"
 #include "internal/platform/implementation/windows/nearby_client_socket.h"
 #include "internal/platform/implementation/windows/nearby_server_socket.h"
-#include "internal/platform/implementation/windows/scheduled_executor.h"
+#include "internal/platform/implementation/windows/single_thread_executor.h"
 #include "internal/platform/implementation/windows/socket_address.h"
 #include "internal/platform/input_stream.h"
 #include "internal/platform/output_stream.h"
@@ -345,7 +345,7 @@ class WifiDirectMedium : public api::WifiDirectMedium {
   // Must be declared last so pending listener tasks finish before members they
   // access (such as `mutex_`, `ip_address_local_`, and `medium_status_`) are
   // destroyed.
-  ScheduledExecutor listener_executor_;
+  SingleThreadExecutor listener_executor_;
 #endif  // ENABLE_WIFI_DIRECT_GO
 };
 }  // namespace nearby::windows

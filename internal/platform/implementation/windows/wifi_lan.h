@@ -39,12 +39,10 @@
 #include "absl/types/optional.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
-#include "internal/platform/implementation/cancelable.h"
 #include "internal/platform/implementation/upgrade_address_info.h"
 #include "internal/platform/implementation/wifi_lan.h"
 #include "internal/platform/implementation/windows/nearby_client_socket.h"
 #include "internal/platform/implementation/windows/nearby_server_socket.h"
-#include "internal/platform/implementation/windows/scheduled_executor.h"
 #include "internal/platform/implementation/windows/socket_address.h"
 #include "internal/platform/implementation/windows/wifi_lan_mdns.h"
 #include "internal/platform/input_stream.h"
@@ -288,12 +286,6 @@ class WifiLanMedium : public api::WifiLanMedium {
   // Keeps the map from device id to service during scanning.
   absl::flat_hash_map<std::string, NsdServiceInfo> discovered_services_map_
       ABSL_GUARDED_BY(mutex_);
-
-  // Scheduler for timeout.
-  ScheduledExecutor scheduled_executor_;
-
-  // Scheduled task for connection timeout.
-  std::shared_ptr<api::Cancelable> connection_timeout_ = nullptr;
 };
 
 }  // namespace nearby::windows
