@@ -39,7 +39,6 @@
 #include "internal/platform/implementation/preferences_manager.h"
 #include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
-#include "internal/platform/implementation/timer.h"
 #include "internal/platform/implementation/wifi.h"
 #include "internal/platform/implementation/wifi_aware.h"
 #include "internal/platform/implementation/wifi_direct.h"
@@ -118,7 +117,6 @@ class ImplementationPlatform {
   static std::unique_ptr<WifiAwareMedium> CreateWifiAwareMedium();
   static std::unique_ptr<WifiHotspotMedium> CreateWifiHotspotMedium();
   static std::unique_ptr<WifiDirectMedium> CreateWifiDirectMedium();
-  static std::unique_ptr<Timer> CreateTimer();
 
 #if defined(NEARBY_CHROMIUM)
   static std::unique_ptr<AppLifecycleMonitor> CreateAppLifecycleMonitor(

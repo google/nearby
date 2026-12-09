@@ -34,7 +34,6 @@ cc_library(
         "scheduled_executor.h",
         "single_thread_executor.h",
         "system_clock.h",
-        "timer.h",
     ],
     visibility = [
         "//connections/implementation:__subpackages__",

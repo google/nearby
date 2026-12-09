@@ -70,7 +70,6 @@
 #include "internal/platform/implementation/windows/scheduled_executor.h"
 #include "internal/platform/implementation/windows/single_thread_executor.h"
 #include "internal/platform/implementation/windows/string_utils.h"
-#include "internal/platform/implementation/windows/timer.h"
 #include "internal/platform/implementation/windows/wifi.h"
 #include "internal/platform/implementation/windows/wifi_direct.h"
 #include "internal/platform/implementation/windows/wifi_hotspot.h"
@@ -205,10 +204,6 @@ absl::StatusOr<WebResponse> ImplementationPlatform::SendRequest(
     const WebRequest& request) {
   windows::HttpLoader http_loader{request};
   return http_loader.GetResponse();
-}
-
-std::unique_ptr<Timer> ImplementationPlatform::CreateTimer() {
-  return std::make_unique<windows::Timer>();
 }
 
 std::unique_ptr<DeviceInfo> ImplementationPlatform::CreateDeviceInfo() {

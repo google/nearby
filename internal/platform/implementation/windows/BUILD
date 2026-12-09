@@ -76,7 +76,6 @@ cc_library(
         "system_clock.cc",
         "task_scheduler.cc",
         "thread_pool.cc",
-        "timer.cc",
     ],
     hdrs = [
         "atomic_boolean.h",
@@ -87,7 +86,6 @@ cc_library(
         "single_thread_executor.h",
         "task_scheduler.h",
         "thread_pool.h",
-        "timer.h",
     ],
     defines = [
         "_SILENCE_CLANG_COROUTINE_MESSAGE",
@@ -826,7 +824,6 @@ cc_test(
         "single_thread_executor_test.cc",
         "task_scheduler_test.cc",
         "thread_pool_test.cc",
-        "timer_test.cc",
         "utils_test.cc",
         "wifi_direct_test.cc",
         "wifi_hotspot_test.cc",

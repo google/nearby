@@ -18,7 +18,6 @@
 #include <memory>
 #include <string>
 
-#include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -45,7 +44,6 @@
 #include "internal/platform/implementation/g3/preferences_manager.h"
 #include "internal/platform/implementation/g3/scheduled_executor.h"
 #include "internal/platform/implementation/g3/single_thread_executor.h"
-#include "internal/platform/implementation/g3/timer.h"
 #include "internal/platform/implementation/g3/wifi.h"
 #include "internal/platform/implementation/g3/wifi_aware.h"
 #include "internal/platform/implementation/g3/wifi_direct.h"
@@ -61,7 +59,6 @@
 #include "internal/platform/implementation/shared/file.h"
 #include "internal/platform/implementation/shared/multi_thread_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
-#include "internal/platform/implementation/timer.h"
 #include "internal/platform/implementation/wifi.h"
 #include "internal/platform/implementation/wifi_aware.h"
 #include "internal/platform/implementation/wifi_direct.h"
@@ -191,11 +188,6 @@ absl::StatusOr<WebResponse> ImplementationPlatform::SendRequest(
 
 std::unique_ptr<RecursiveMutex> ImplementationPlatform::CreateRecursiveMutex() {
   return std::make_unique<g3::RecursiveMutex>();
-}
-
-std::unique_ptr<Timer> ImplementationPlatform::CreateTimer() {
-  static absl::NoDestructor<g3::ScheduledExecutor> timer_executor;
-  return std::make_unique<g3::Timer>(timer_executor.get());
 }
 
 std::unique_ptr<nearby::api::DeviceInfo>

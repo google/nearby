@@ -208,7 +208,6 @@ cc_library(
         "monitored_runnable.cc",
         "pending_job_registry.cc",
         "pipe.cc",
-        "timer_impl.cc",
     ],
     hdrs = [
         "array_blocking_queue.h",
@@ -232,8 +231,6 @@ cc_library(
         "single_thread_executor.h",
         "system_clock.h",
         "thread_checker.h",
-        "timer.h",
-        "timer_impl.h",
     ],
     visibility = [
         "//:__subpackages__",
@@ -566,7 +563,6 @@ cc_test(
         "mutex_test.cc",
         "scheduled_executor_test.cc",
         "single_thread_executor_test.cc",
-        "timer_impl_test.cc",
         "uuid_test.cc",
     ],
     shard_count = 16,

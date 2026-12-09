@@ -34,7 +34,6 @@ objc_library(
         "GNCPreferencesManagerTest.mm",
         "GNCScheduledExecutorTest.mm",
         "GNCSingleThreadExecutorTest.mm",
-        "GNCTimerTest.mm",
         "GNCUtilsTest.m",
         "GNCWifiAwareMediumTest.mm",
         "GNCWifiHotspotMediumTest.mm",

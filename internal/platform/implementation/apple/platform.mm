@@ -34,7 +34,6 @@
 #include "internal/platform/implementation/apple/preferences_manager.h"
 #import "internal/platform/implementation/apple/scheduled_executor.h"
 #import "internal/platform/implementation/apple/single_thread_executor.h"
-#include "internal/platform/implementation/apple/timer.h"
 #import "internal/platform/implementation/apple/utils.h"
 #include "internal/platform/implementation/apple/wifi.h"
 #include "internal/platform/implementation/apple/wifi_aware.h"
@@ -259,10 +258,6 @@ absl::StatusOr<WebResponse> ImplementationPlatform::SendRequest(const WebRequest
     webResponse.body = std::string((char*)blockData.bytes, blockData.length);
   }
   return webResponse;
-}
-
-std::unique_ptr<Timer> ImplementationPlatform::CreateTimer() {
-  return std::make_unique<apple::Timer>();
 }
 
 std::unique_ptr<nearby::api::DeviceInfo> ImplementationPlatform::CreateDeviceInfo() {

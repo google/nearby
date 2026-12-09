@@ -470,7 +470,6 @@ let package = Package(
         "internal/platform/pipe_test.cc",
         "internal/platform/thread_checker_test.cc",
         "internal/platform/thread_timer_test.cc",
-        "internal/platform/timer_impl_test.cc",
         "internal/platform/uuid_test.cc",
         "internal/platform/wifi_lan_connection_info_test.cc",
         "internal/platform/wifi_direct_test.cc",

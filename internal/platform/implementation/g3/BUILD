@@ -35,7 +35,6 @@ cc_library(
         "scheduled_executor.cc",
         "single_thread_executor.cc",
         "system_clock.cc",
-        "timer.cc",
     ],
     hdrs = [
         "atomic_boolean.h",
@@ -44,7 +43,6 @@ cc_library(
         "preferences_manager.h",
         "scheduled_executor.h",
         "single_thread_executor.h",
-        "timer.h",
     ],
     visibility = ["//visibility:private"],
     deps = [
@@ -212,7 +210,6 @@ cc_library(
         "//internal/platform/implementation:webrtc_platform",
         "//internal/platform/implementation/shared:executor",
         "//internal/platform/implementation/shared:file",
-        "@abseil-cpp//absl/base:no_destructor",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
@@ -257,22 +254,6 @@ cc_test(
         ":types",
         "//internal/platform:test_util",
         "@abseil-cpp//absl/cleanup",
-        "@abseil-cpp//absl/synchronization",
-        "@abseil-cpp//absl/time",
-        "@com_github_protobuf_matchers//protobuf-matchers",
-        "@googletest//:gtest_main",
-    ],
-)
-
-cc_test(
-    name = "timer_test",
-    srcs = ["timer_test.cc"],
-    deps = [
-        ":g3",
-        ":types",
-        "//internal/platform:base",
-        "//internal/platform:test_util",
-        "//internal/platform/implementation:types",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",

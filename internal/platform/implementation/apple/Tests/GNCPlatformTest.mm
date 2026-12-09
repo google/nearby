@@ -320,11 +320,6 @@ void GNCEnsureFileAtPath(std::string path) {
 #endif
 }
 
-- (void)testCreateTimer {
-  auto timer = nearby::api::ImplementationPlatform::CreateTimer();
-  XCTAssertNotEqual(timer.get(), nullptr);
-}
-
 - (void)testCreateDeviceInfo {
   auto device_info = nearby::api::ImplementationPlatform::CreateDeviceInfo();
   XCTAssertNotEqual(device_info.get(), nullptr);
