@@ -3609,5 +3609,122 @@ TEST_F(BwuManagerTest,
   UnRegisterChannelForEndpoint(kEndpointId1);
 }
 
+class NotifyingFakeEndpointChannel : public FakeEndpointChannel {
+ public:
+  NotifyingFakeEndpointChannel(Medium medium, const std::string& service_id,
+                               absl::Notification* write_notification)
+      : FakeEndpointChannel(medium, service_id),
+        write_notification_(write_notification) {}
+
+  Exception Write(absl::string_view data) override {
+    Exception result = FakeEndpointChannel::Write(data);
+    if (write_notification_ != nullptr &&
+        !write_notification_->HasBeenNotified()) {
+      write_notification_->Notify();
+    }
+    return result;
+  }
+
+ private:
+  absl::Notification* write_notification_;
+};
+
+struct UpgradeFailureRetryResult {
+  bool parsed_upgrade_failure = false;
+  bool upgrade_ongoing_after_failure = true;
+  bool write_notified = false;
+  int written_frames = 0;
+};
+
+UpgradeFailureRetryResult RunUpgradeFailureWithNoRemainingMediums(
+    Medium current_medium) {
+  MediumEnvironment::Instance().Stop();
+  MediumEnvironment::Instance().Start({.use_simulated_clock = true});
+
+  ClientProxy client;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  Mediums mediums;
+  BwuManager::Config config;
+  config.allow_upgrade_to.SetAll(false);
+  config.allow_upgrade_to.wifi_lan = true;
+  config.bandwidth_upgrade_retry_delay = absl::Seconds(1);
+  config.bandwidth_upgrade_retry_max_delay = absl::Seconds(2);
+  absl::flat_hash_map<Medium, std::unique_ptr<BwuHandler>> handlers;
+  handlers.emplace(Medium::WIFI_LAN,
+                   std::make_unique<FakeBwuHandler>(Medium::WIFI_LAN));
+  auto bwu_manager = std::make_unique<BwuManager>(mediums, em, ecm,
+                                                  std::move(handlers), config);
+
+  ConnectionOptions connection_options;
+  connection_options.auto_upgrade_bandwidth = false;
+  connection_options.allowed.SetAll(false);
+  connection_options.allowed.wifi_lan = true;
+  client.OnConnectionInitiated(
+      std::string(kEndpointId1),
+      {.remote_endpoint_info = ByteArray("remote endpoint")},
+      connection_options, {}, "token");
+  client.OnConnectionAccepted(std::string(kEndpointId1));
+
+  absl::Notification write_notification;
+  auto channel = std::make_unique<NotifyingFakeEndpointChannel>(
+      current_medium, std::string(kServiceIdA), &write_notification);
+  FakeEndpointChannel* channel_ptr = channel.get();
+  ecm.RegisterChannelForEndpoint(&client, std::string(kEndpointId1),
+                                 std::move(channel));
+
+  UpgradeFailureRetryResult result;
+  BandwidthUpgradeNegotiationFrame::UpgradePathInfo info;
+  info.set_medium(BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_LAN);
+  ExceptionOr<OfflineFrame> upgrade_failure =
+      parser::FromBytes(parser::ForBwuFailure(info));
+  if (!upgrade_failure.ok()) {
+    ecm.UnregisterChannelForEndpoint(
+        kEndpointId1, DisconnectionReason::LOCAL_DISCONNECTION,
+        SafeDisconnectionResult::kSafeDisconnection);
+    bwu_manager->Shutdown();
+    return result;
+  }
+  result.parsed_upgrade_failure = true;
+
+  bwu_manager->OnIncomingFrame(upgrade_failure.result(),
+                               std::string(kEndpointId1), &client,
+                               current_medium);
+  // Flush serial_executor_ before advancing simulated clock.
+  result.upgrade_ongoing_after_failure =
+      bwu_manager->IsUpgradeOngoing(std::string(kEndpointId1));
+  MediumEnvironment::Instance().FastForward(absl::Seconds(2));
+  result.write_notified = write_notification.WaitForNotificationWithTimeout(
+      absl::Milliseconds(200));
+  bwu_manager->Shutdown();
+
+  result.written_frames = channel_ptr->GetWrittenFrames().size();
+  ecm.UnregisterChannelForEndpoint(kEndpointId1,
+                                   DisconnectionReason::LOCAL_DISCONNECTION,
+                                   SafeDisconnectionResult::kSafeDisconnection);
+  return result;
+}
+
+TEST_F(BwuManagerBaseTest,
+       UpgradeFailureWithNoRemainingMediums_SkipsRetryWhenCurrentMediumIsAwdl) {
+  UpgradeFailureRetryResult result =
+      RunUpgradeFailureWithNoRemainingMediums(Medium::AWDL);
+  ASSERT_TRUE(result.parsed_upgrade_failure);
+  EXPECT_FALSE(result.upgrade_ongoing_after_failure);
+  EXPECT_FALSE(result.write_notified);
+  EXPECT_EQ(result.written_frames, 0);
+}
+
+TEST_F(
+    BwuManagerBaseTest,
+    UpgradeFailureWithNoRemainingMediums_RetriesWhenCurrentMediumIsBluetooth) {
+  UpgradeFailureRetryResult result =
+      RunUpgradeFailureWithNoRemainingMediums(Medium::BLUETOOTH);
+  ASSERT_TRUE(result.parsed_upgrade_failure);
+  EXPECT_FALSE(result.upgrade_ongoing_after_failure);
+  EXPECT_TRUE(result.write_notified);
+  EXPECT_EQ(result.written_frames, 1);
+}
+
 }  // namespace
 }  // namespace nearby::connections

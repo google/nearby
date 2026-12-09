@@ -1658,14 +1658,14 @@ void BwuManager::TryNextBestUpgradeMediums(
             << " after ChooseBestUpgradeMedium: "
             << location::nearby::proto::connections::Medium_Name(next_medium);
 
-  // If current medium is not WiFi and we have not succeeded with upgrading yet,
-  // retry upgrade.
+  // If current medium is not WiFi or AWDL and we have not succeeded with
+  // upgrading yet, retry upgrade.
   auto channel = channel_manager_->GetChannelForEndpoint(endpoint_id);
   Medium current_medium =
       channel ? channel->GetMedium() : Medium::UNKNOWN_MEDIUM;
   VLOG(1) << "current_medium: "
           << location::nearby::proto::connections::Medium_Name(current_medium);
-  if (current_medium != Medium::WIFI_LAN &&
+  if (current_medium != Medium::WIFI_LAN && current_medium != Medium::AWDL &&
       (next_medium == current_medium || next_medium == Medium::UNKNOWN_MEDIUM ||
        upgrade_mediums.empty())) {
     RetryUpgradesAfterDelay(client, endpoint_id);
