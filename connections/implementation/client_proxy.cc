@@ -279,7 +279,7 @@ std::unique_ptr<api::PreferencesManager> InitializePreferencesManager(
   }
 #ifdef NEARBY_CHROMIUM
   // This method is not currently used by Chromium.
-  NOTREACHED();
+  return nullptr;
 #else
   LOG(INFO) << "ClientProxy [InitializePreferencesManager]: client="
             << client_id;
