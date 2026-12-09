@@ -280,7 +280,6 @@ class WifiDirectMedium : public api::WifiDirectMedium {
   absl::CondVar is_ip_address_ready_;
   std::string remote_device_name_;
   WifiDirectServerSocket* server_socket_ptr_ ABSL_GUARDED_BY(mutex_) = nullptr;
-  ScheduledExecutor listener_executor_;
 #endif  // ENABLE_WIFI_DIRECT_GO
 
   // Discovery properties
@@ -341,6 +340,13 @@ class WifiDirectMedium : public api::WifiDirectMedium {
   std::string ip_address_local_ ABSL_GUARDED_BY(mutex_);
   std::string ip_address_remote_ ABSL_GUARDED_BY(mutex_);
   int medium_status_ ABSL_GUARDED_BY(mutex_) = kMediumStatusIdle;
+
+#if defined(ENABLE_WIFI_DIRECT_GO)
+  // Must be declared last so pending listener tasks finish before members they
+  // access (such as `mutex_`, `ip_address_local_`, and `medium_status_`) are
+  // destroyed.
+  ScheduledExecutor listener_executor_;
+#endif  // ENABLE_WIFI_DIRECT_GO
 };
 }  // namespace nearby::windows
 
