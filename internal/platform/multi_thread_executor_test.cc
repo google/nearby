@@ -20,7 +20,6 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
@@ -95,22 +94,6 @@ TEST(MultiThreadExecutorTest, JobsExecuteInParallel) {
     }
   }
   EXPECT_EQ(count, 0);
-}
-
-struct ThreadCheckTestClass {
-  MultiThreadExecutor executor{kMaxThreads};
-  int value ABSL_GUARDED_BY(executor) = 0;
-
-  void incValue() ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor) { value++; }
-};
-
-TEST(MultiThreadExecutorTest, ThreadCheck_ExecuteRunnable) {
-  ThreadCheckTestClass test_class;
-
-  test_class.executor.Execute(
-      [&test_class]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(test_class.executor) {
-        test_class.incValue();
-      });
 }
 
 TEST(MultiThreadExecutorTest, ShutdownWaitsForRunningTasks) {

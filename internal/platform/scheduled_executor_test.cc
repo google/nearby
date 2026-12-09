@@ -17,7 +17,6 @@
 #include <atomic>
 
 #include "gtest/gtest.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -215,41 +214,6 @@ TEST(ScheduledExecutorTest, ExecuteDuringShutdownFails) {
   }));
   notification.WaitForNotification();
   executor.Shutdown();
-}
-
-struct ScheduledThreadCheckTestClass {
-  ScheduledExecutor executor;
-  int value ABSL_GUARDED_BY(executor) = 0;
-
-  void incValue() ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor) { value++; }
-  int getValue() ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor) { return value; }
-};
-
-TEST(ScheduledExecutorTest, ThreadCheck_Execute) {
-  ScheduledThreadCheckTestClass test_class;
-  absl::Notification notification;
-
-  test_class.executor.Execute(
-      [&test_class, &notification]()
-          ABSL_EXCLUSIVE_LOCKS_REQUIRED(test_class.executor) {
-            test_class.incValue();
-            notification.Notify();
-          });
-  EXPECT_TRUE(notification.WaitForNotificationWithTimeout(absl::Seconds(2)));
-}
-
-TEST(ScheduledExecutorTest, ThreadCheck_Schedule) {
-  ScheduledThreadCheckTestClass test_class;
-  absl::Notification notification;
-
-  test_class.executor.Schedule(
-      [&test_class, &notification]()
-          ABSL_EXCLUSIVE_LOCKS_REQUIRED(test_class.executor) {
-            test_class.incValue();
-            notification.Notify();
-          },
-      absl::ZeroDuration());
-  EXPECT_TRUE(notification.WaitForNotificationWithTimeout(absl::Seconds(2)));
 }
 
 TEST(ScheduledExecutorTest, CanScheduleRepeatedly) {

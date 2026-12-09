@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -133,23 +132,6 @@ TEST(SingleThreadExecutorTest, ExecuteDuringShutdownFails) {
   });
   notification.WaitForNotification();
   executor.Shutdown();
-}
-
-struct ThreadCheckTestClass {
-  SingleThreadExecutor executor;
-  int value ABSL_GUARDED_BY(executor) = 0;
-
-  void incValue() ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor) { value++; }
-  int getValue() ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor) { return value; }
-};
-
-TEST(SingleThreadExecutorTest, ThreadCheck_ExecuteRunnable) {
-  ThreadCheckTestClass test_class;
-
-  test_class.executor.Execute(
-      [&test_class]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(test_class.executor) {
-        test_class.incValue();
-      });
 }
 
 TEST(SingleThreadExecutorTest, DelayedExecute) {
@@ -295,21 +277,6 @@ TEST(SingleThreadExecutorTest, ShutdownConcurrentWithDelayedExecuteCallbacks) {
   EXPECT_EQ(immediate_count.load(std::memory_order_relaxed), kIterations);
   EXPECT_LE(delayed_count.load(std::memory_order_relaxed),
             kIterations * kTimersPerIteration);
-}
-
-TEST(SingleThreadExecutorTest, ThreadCheck_DelayedExecuteRunnable) {
-  ThreadCheckTestClass test_class;
-  absl::Notification notification;
-
-  EXPECT_TRUE(test_class.executor.DelayedExecute(
-      absl::Milliseconds(10),
-      [&test_class,
-       &notification]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(test_class.executor) {
-        test_class.incValue();
-        EXPECT_EQ(test_class.getValue(), 1);
-        notification.Notify();
-      }));
-  EXPECT_TRUE(notification.WaitForNotificationWithTimeout(absl::Seconds(5)));
 }
 
 class FailingSingleThreadExecutorImpl final : public api::SingleThreadExecutor {

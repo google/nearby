@@ -15,8 +15,6 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
-# Placeholder: load py_test
-
 licenses(["notice"])
 
 cc_library(
