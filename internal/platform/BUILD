@@ -224,7 +224,6 @@ cc_library(
         "clock_impl.h",
         "crypto.h",
         "future.h",
-        "lockable.h",
         "monitored_runnable.h",
         "multi_thread_executor.h",
         "mutex.h",

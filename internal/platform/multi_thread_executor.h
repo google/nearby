@@ -23,7 +23,6 @@
 #include "absl/base/thread_annotations.h"
 #include "internal/platform/implementation/executor.h"
 #include "internal/platform/implementation/platform.h"
-#include "internal/platform/lockable.h"
 #include "internal/platform/monitored_runnable.h"
 #include "internal/platform/runnable.h"
 
@@ -33,8 +32,7 @@ namespace nearby {
 // unbounded queue.
 //
 // https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/Executors.html#newFixedThreadPool-int-
-class ABSL_LOCKABLE MultiThreadExecutor final : public api::Executor,
-                                                public Lockable {
+class ABSL_LOCKABLE MultiThreadExecutor final : public api::Executor {
  public:
   using Platform = api::ImplementationPlatform;
   explicit MultiThreadExecutor(int max_parallelism)

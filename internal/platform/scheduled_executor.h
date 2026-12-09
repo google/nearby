@@ -28,7 +28,6 @@
 #include "internal/platform/implementation/cancelable.h"
 #include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/scheduled_executor.h"
-#include "internal/platform/lockable.h"
 #include "internal/platform/monitored_runnable.h"
 #include "internal/platform/runnable.h"
 
@@ -38,7 +37,7 @@ namespace nearby {
 // execute periodically.
 //
 // https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/ScheduledExecutorService.html
-class ABSL_LOCKABLE ScheduledExecutor final : public Lockable {
+class ABSL_LOCKABLE ScheduledExecutor final {
  public:
   ScheduledExecutor()
       : impl_(api::ImplementationPlatform::CreateScheduledExecutor()) {}

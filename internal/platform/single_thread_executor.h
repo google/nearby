@@ -24,7 +24,6 @@
 #include "absl/time/time.h"
 #include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/single_thread_executor.h"
-#include "internal/platform/lockable.h"
 #include "internal/platform/monitored_runnable.h"
 #include "internal/platform/runnable.h"
 
@@ -34,8 +33,7 @@ namespace nearby {
 // queue.
 //
 // https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/Executors.html#newSingleThreadExecutor--
-class ABSL_LOCKABLE SingleThreadExecutor : public api::SingleThreadExecutor,
-                                           public Lockable {
+class ABSL_LOCKABLE SingleThreadExecutor : public api::SingleThreadExecutor {
  public:
   using Platform = api::ImplementationPlatform;
   SingleThreadExecutor() : impl_(Platform::CreateSingleThreadExecutor()) {}
