@@ -26,7 +26,9 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -36,6 +38,7 @@
 #include "connections/implementation/mediums/awdl/awdl.h"
 #include "connections/implementation/mediums/awdl/awdl_endpoint_channel.h"
 #include "connections/implementation/mediums/mediums.h"
+#include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/service_id_constants.h"
 #include "connections/strategy.h"
 #include "internal/platform/awdl.h"
@@ -118,9 +121,13 @@ using ::testing::StrictMock;
 constexpr absl::string_view kServiceId{"service_id"};
 constexpr absl::string_view kEndpointId{"endpoint_id"};
 constexpr absl::string_view kServiceName{"awdl_srv"};
-constexpr absl::string_view kServiceType{"_awdl._tcp"};
 constexpr absl::string_view kPassword{"password123"};
 constexpr absl::string_view kChannelName{"channel_name"};
+
+std::string ExpectedUpgradeServiceType() {
+  return Utils::GenerateServiceType(
+      absl::StrCat(WrapInitiatorUpgradeServiceId(kServiceId), "_AWDL"));
+}
 
 bool IsUppercaseHexOfLength(absl::string_view value, size_t expected_length) {
   if (value.size() != expected_length) {
@@ -211,7 +218,7 @@ TEST_F(AwdlBwuHandlerTest, CreateUpgradedEndpointChannel_Success) {
   BandwidthUpgradeNegotiationFrame::UpgradePathInfo path_info;
   auto* credentials = path_info.mutable_awdl_credentials();
   credentials->set_service_name(kServiceName);
-  credentials->set_service_type(kServiceType);
+  credentials->set_service_type(ExpectedUpgradeServiceType());
   credentials->set_password(kPassword);
 
   auto result =
@@ -223,6 +230,122 @@ TEST_F(AwdlBwuHandlerTest, CreateUpgradedEndpointChannel_Success) {
   EXPECT_FALSE(mediums_.GetAwdl().IsDiscovering(
       WrapInitiatorUpgradeServiceId(kServiceId)));
 }
+
+class AwdlBwuHandlerNormalizedServiceTypeTest
+    : public AwdlBwuHandlerTest,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(AwdlBwuHandlerNormalizedServiceTypeTest,
+       CreateUpgradedEndpointChannel_NormalizedServiceType_UsesDiscoveredType) {
+  ClientProxy client;
+  client.AddCancellationFlag(std::string(kEndpointId));
+  std::string local_service_type = ExpectedUpgradeServiceType();
+  std::string remote_service_type =
+      absl::StrCat(absl::StripSuffix(local_service_type, "."), GetParam());
+  MockInputStream input_stream;
+  MockOutputStream output_stream;
+  auto awdl_socket = std::make_unique<MockAwdlSocket>();
+  EXPECT_CALL(*awdl_socket, GetInputStream())
+      .WillRepeatedly(ReturnRef(input_stream));
+  EXPECT_CALL(*awdl_socket, GetOutputStream())
+      .WillRepeatedly(ReturnRef(output_stream));
+
+  EXPECT_CALL(*awdl_medium_mock, StartDiscovery(_, _))
+      .WillOnce([](const std::string& service_type,
+                   api::AwdlMedium::DiscoveredServiceCallback callback) {
+        NsdServiceInfo service_info;
+        service_info.SetServiceName(std::string(kServiceName));
+        service_info.SetServiceType(service_type);
+        if (callback.service_discovered_cb) {
+          callback.service_discovered_cb(service_info);
+        }
+        return true;
+      });
+  EXPECT_CALL(*awdl_medium_mock, StopDiscovery(_))
+      .Times(1)
+      .WillRepeatedly(Return(true));
+  std::string connected_service_type;
+  EXPECT_CALL(*awdl_medium_mock, ConnectToService(_, _, _))
+      .WillOnce([&](const NsdServiceInfo& remote_service_info,
+                    const api::PskInfo&, CancellationFlag*) {
+        connected_service_type = remote_service_info.GetServiceType();
+        return std::move(awdl_socket);
+      });
+
+  BandwidthUpgradeNegotiationFrame::UpgradePathInfo path_info;
+  auto* credentials = path_info.mutable_awdl_credentials();
+  credentials->set_service_name(kServiceName);
+  credentials->set_service_type(remote_service_type);
+  credentials->set_password(kPassword);
+
+  auto result =
+      static_cast<BwuHandler*>(&handler_)->CreateUpgradedEndpointChannel(
+          &client, std::string(kServiceId), std::string(kEndpointId),
+          path_info);
+
+  EXPECT_TRUE(result.has_value());
+  EXPECT_EQ(connected_service_type, local_service_type);
+}
+
+INSTANTIATE_TEST_SUITE_P(Suffixes, AwdlBwuHandlerNormalizedServiceTypeTest,
+                         ::testing::Values<absl::string_view>(".LOCAL.",
+                                                              ".local", ""));
+
+struct InvalidCredentialTestCase {
+  absl::string_view service_name;
+  std::optional<absl::string_view> service_type;
+  absl::string_view password;
+};
+
+class AwdlBwuHandlerInvalidCredentialTest
+    : public AwdlBwuHandlerTest,
+      public ::testing::WithParamInterface<InvalidCredentialTestCase> {};
+
+TEST_P(
+    AwdlBwuHandlerInvalidCredentialTest,
+    CreateUpgradedEndpointChannel_InvalidCredentialsOrType_FailsImmediately) {
+  const InvalidCredentialTestCase& test_case = GetParam();
+  ClientProxy client;
+  client.AddCancellationFlag(std::string(kEndpointId));
+
+  EXPECT_CALL(*awdl_medium_mock, StartDiscovery(_, _)).Times(0);
+  EXPECT_CALL(*awdl_medium_mock, ConnectToService(_, _, _)).Times(0);
+
+  BandwidthUpgradeNegotiationFrame::UpgradePathInfo path_info;
+  auto* credentials = path_info.mutable_awdl_credentials();
+  credentials->set_service_name(test_case.service_name);
+  credentials->set_service_type(
+      test_case.service_type.value_or(ExpectedUpgradeServiceType()));
+  credentials->set_password(test_case.password);
+
+  auto result =
+      static_cast<BwuHandler*>(&handler_)->CreateUpgradedEndpointChannel(
+          &client, std::string(kServiceId), std::string(kEndpointId),
+          path_info);
+
+  ASSERT_TRUE(result.has_error());
+  EXPECT_EQ(result.error().operation_result_code().value(),
+            OperationResultCode::CONNECTIVITY_AWDL_INVALID_CREDENTIAL);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidCases, AwdlBwuHandlerInvalidCredentialTest,
+    ::testing::Values(
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = "_MISMATCH123._tcp.",
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = ".local.",
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = "",
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = "",
+                                  .service_type = std::nullopt,
+                                  .password = kPassword},
+        InvalidCredentialTestCase{.service_name = kServiceName,
+                                  .service_type = std::nullopt,
+                                  .password = ""}));
 
 TEST_F(AwdlBwuHandlerTest,
        InitializeUpgradedMediumForEndpoint_StartAcceptingConnectionsFails) {

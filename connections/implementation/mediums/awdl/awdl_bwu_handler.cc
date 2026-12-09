@@ -22,11 +22,14 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/functional/bind_front.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -57,6 +60,30 @@ constexpr int kServiceNameLength = 8;
 constexpr int kPasswordLength = 16;
 constexpr absl::string_view kPskIdentity = "AwdlUpgradeMedium";
 constexpr absl::string_view kAwdlServiceIdSuffixForServiceType = "_AWDL";
+
+// Returns a sub-view of `service_type` without trailing "." or ".local".
+absl::string_view NormalizeServiceType(
+    absl::string_view service_type ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  service_type = absl::StripSuffix(service_type, ".");
+  if (absl::EndsWithIgnoreCase(service_type, ".local")) {
+    service_type.remove_suffix(absl::string_view(".local").size());
+  }
+  return absl::StripSuffix(service_type, ".");
+}
+
+bool ServiceTypesMatch(absl::string_view discovered_service_type,
+                       absl::string_view expected_service_type) {
+  absl::string_view normalized_expected =
+      NormalizeServiceType(expected_service_type);
+  return !normalized_expected.empty() &&
+         absl::EqualsIgnoreCase(NormalizeServiceType(discovered_service_type),
+                                normalized_expected);
+}
+
+std::string GenerateExpectedServiceType(absl::string_view upgrade_service_id) {
+  return Utils::GenerateServiceType(
+      absl::StrCat(upgrade_service_id, kAwdlServiceIdSuffixForServiceType));
+}
 
 std::string GenerateRandomHexString(size_t num_bytes) {
   std::vector<uint8_t> random_bytes(num_bytes);
@@ -91,26 +118,22 @@ AwdlBwuHandler::CreateUpgradedEndpointChannel(
 
   const BandwidthUpgradeNegotiationFrame::UpgradePathInfo::AwdlCredentials&
       awdl_credentials = upgrade_path_info.awdl_credentials();
-  if (!awdl_credentials.has_service_name() ||
-      !awdl_credentials.has_service_type() ||
-      !awdl_credentials.has_password()) {
-    LOG(ERROR) << "Failed to upgrade AWDL due to invalid credentials.";
-    return {Error(OperationResultCode::CONNECTIVITY_AWDL_INVALID_CREDENTIAL)};
-  }
 
   std::string service_name = awdl_credentials.service_name();
   std::string service_type = awdl_credentials.service_type();
   std::string password = awdl_credentials.password();
+  if (service_name.empty() || password.empty() ||
+      !ServiceTypesMatch(service_type,
+                         GenerateExpectedServiceType(upgrade_service_id))) {
+    LOG(ERROR) << "Failed to upgrade AWDL due to invalid credentials.";
+    return {Error(OperationResultCode::CONNECTIVITY_AWDL_INVALID_CREDENTIAL)};
+  }
 
   LOG(INFO) << "Attempting to connect to "
             << "AWDL (service_name:" << service_name
             << ", service_type:" << service_type
             << ", password:" << masker::Mask(password) << ") for endpoint "
             << endpoint_id;
-
-  NsdServiceInfo nsd_service_info{};
-  nsd_service_info.SetServiceName(service_name);
-  nsd_service_info.SetServiceType(service_type);
 
   api::PskInfo psk_info = {
       .identity = std::string(kPskIdentity),
@@ -122,25 +145,36 @@ AwdlBwuHandler::CreateUpgradedEndpointChannel(
             << service_name << ", service_type:" << service_type
             << ") for endpoint " << endpoint_id;
 
-  absl::Notification notification;
-  std::atomic<bool> notified = false;
+  struct DiscoveryState {
+    absl::Notification notification;
+    std::atomic<bool> notified = false;
+    std::string discovered_service_type;
+  };
+  auto discovery_state = std::make_shared<DiscoveryState>();
 
   // Needs to discover the upgrade service before connecting to it.
   if (!awdl_medium_.StartDiscovery(
           upgrade_service_id,
           {
               .service_discovered_cb =
-                  [service_name, &notification, &notified](
+                  [service_name, service_type, discovery_state](
                       const NsdServiceInfo& service_info,
                       const std::string& service_id) {
                     if (service_info.GetServiceName() == service_name &&
-                        !notified.exchange(true, std::memory_order_acq_rel)) {
-                      LOG(INFO)
-                          << "Discovered the "
-                          << "AWDL service (service_name:" << service_name
-                          << ", service_type:" << service_info.GetServiceType()
-                          << ") successfully";
-                      notification.Notify();
+                        // Defense-in-depth behind AwdlMedium exact service_type
+                        // map dispatch.
+                        ServiceTypesMatch(service_info.GetServiceType(),
+                                          service_type) &&
+                        !discovery_state->notified.exchange(
+                            true, std::memory_order_acq_rel)) {
+                      discovery_state->discovered_service_type =
+                          service_info.GetServiceType();
+                      LOG(INFO) << "Discovered the "
+                                << "AWDL service (service_name:" << service_name
+                                << ", service_type:"
+                                << discovery_state->discovered_service_type
+                                << ") successfully";
+                      discovery_state->notification.Notify();
                     }
                   },
               .service_lost_cb = [](NsdServiceInfo service_info,
@@ -153,7 +187,8 @@ AwdlBwuHandler::CreateUpgradedEndpointChannel(
         OperationResultCode::NEARBY_AWDL_ENDPOINT_CHANNEL_CREATION_FAILURE)};
   }
 
-  if (!notification.WaitForNotificationWithTimeout(kAwdlDiscoveryTimeout)) {
+  if (!discovery_state->notification.WaitForNotificationWithTimeout(
+          kAwdlDiscoveryTimeout)) {
     LOG(ERROR) << "Failed to discover the AWDL service (service_name:"
                << service_name << ", service_type:" << service_type
                << ") due to timeout.";
@@ -162,9 +197,16 @@ AwdlBwuHandler::CreateUpgradedEndpointChannel(
         OperationResultCode::NEARBY_AWDL_ENDPOINT_CHANNEL_CREATION_FAILURE)};
   }
 
+  // Use the locally discovered service type so Apple Bonjour endpoints receive
+  // the local "_<HASH>._tcp." type without any remote ".local" suffix.
+  NsdServiceInfo nsd_service_info{};
+  nsd_service_info.SetServiceName(service_name);
+  nsd_service_info.SetServiceType(discovery_state->discovered_service_type);
+
   LOG(INFO) << "Discovered the AWDL service "
                "(service_name:"
-            << service_name << ", service_type:" << service_type
+            << service_name
+            << ", service_type:" << nsd_service_info.GetServiceType()
             << ") for endpoint " << endpoint_id;
 
   std::shared_ptr<CancellationFlag> cancellation_flag =
@@ -213,8 +255,8 @@ std::string AwdlBwuHandler::HandleInitializeUpgradedMediumForEndpoint(
     // Need to advertise the service.
     nsd_service_info_ = NsdServiceInfo();
     nsd_service_info_.SetServiceName(GenerateServiceName());
-    nsd_service_info_.SetServiceType(Utils::GenerateServiceType(
-        absl::StrCat(upgrade_service_id, kAwdlServiceIdSuffixForServiceType)));
+    nsd_service_info_.SetServiceType(
+        GenerateExpectedServiceType(upgrade_service_id));
 
     if (!awdl_medium_.StartAdvertising(upgrade_service_id, nsd_service_info_)) {
       LOG(ERROR) << "Failed to initiate the AWDL upgrade for "
