@@ -27,7 +27,6 @@
 #include "internal/platform/lockable.h"
 #include "internal/platform/monitored_runnable.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/thread_check_runnable.h"
 
 namespace nearby {
 
@@ -45,13 +44,11 @@ class ABSL_LOCKABLE SingleThreadExecutor : public api::SingleThreadExecutor,
   ~SingleThreadExecutor() override { impl_->Shutdown(); }
 
   virtual bool Execute(const std::string& name, Runnable&& runnable) {
-    return impl_->Execute(MakeMonitoredRunnable(
-        name, MakeThreadCheckRunnable(this, std::move(runnable))));
+    return impl_->Execute(MakeMonitoredRunnable(name, std::move(runnable)));
   }
 
   bool Execute(Runnable&& runnable) override {
-    return impl_->Execute(MakeMonitoredRunnable(
-        MakeThreadCheckRunnable(this, std::move(runnable))));
+    return impl_->Execute(MakeMonitoredRunnable(std::move(runnable)));
   }
 
   // Schedules `runnable` to execute on the worker thread after `delay` (clamped
@@ -61,8 +58,7 @@ class ABSL_LOCKABLE SingleThreadExecutor : public api::SingleThreadExecutor,
   // shut down, or scheduling fails. Pending delayed tasks that have not yet
   // started are cancelled on `Shutdown()` or destruction.
   bool DelayedExecute(absl::Duration delay, Runnable&& runnable) override {
-    return impl_->DelayedExecute(
-        delay, MakeThreadCheckRunnable(this, std::move(runnable)));
+    return impl_->DelayedExecute(delay, std::move(runnable));
   }
 
   void Shutdown() override { impl_->Shutdown(); }

@@ -26,7 +26,6 @@
 #include "internal/platform/lockable.h"
 #include "internal/platform/monitored_runnable.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/thread_check_runnable.h"
 
 namespace nearby {
 
@@ -45,13 +44,11 @@ class ABSL_LOCKABLE MultiThreadExecutor final : public api::Executor,
   ~MultiThreadExecutor() override { Shutdown(); }
 
   bool Execute(const std::string& name, Runnable&& runnable) {
-    return impl_->Execute(MakeMonitoredRunnable(
-        name, MakeThreadCheckRunnable(this, std::move(runnable))));
+    return impl_->Execute(MakeMonitoredRunnable(name, std::move(runnable)));
   }
 
   bool Execute(Runnable&& runnable) override {
-    return impl_->Execute(MakeMonitoredRunnable(
-        MakeThreadCheckRunnable(this, std::move(runnable))));
+    return impl_->Execute(MakeMonitoredRunnable(std::move(runnable)));
   }
 
   void Shutdown() override { impl_->Shutdown(); }

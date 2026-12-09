@@ -31,7 +31,6 @@
 #include "internal/platform/lockable.h"
 #include "internal/platform/monitored_runnable.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/thread_check_runnable.h"
 
 namespace nearby {
 
@@ -61,8 +60,7 @@ class ABSL_LOCKABLE ScheduledExecutor final : public Lockable {
     if (!impl_) {
       return false;
     }
-    return impl_->Execute(MakeMonitoredRunnable(
-        name, MakeThreadCheckRunnable(this, std::move(runnable))));
+    return impl_->Execute(MakeMonitoredRunnable(name, std::move(runnable)));
   }
 
   bool Execute(Runnable&& runnable) ABSL_LOCKS_EXCLUDED(mutex_) {
@@ -70,7 +68,7 @@ class ABSL_LOCKABLE ScheduledExecutor final : public Lockable {
     if (!impl_) {
       return false;
     }
-    return impl_->Execute(MakeThreadCheckRunnable(this, std::move(runnable)));
+    return impl_->Execute(std::move(runnable));
   }
 
   void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_) { DoShutdown(); }
@@ -79,8 +77,7 @@ class ABSL_LOCKABLE ScheduledExecutor final : public Lockable {
       ABSL_LOCKS_EXCLUDED(mutex_) {
     absl::MutexLock lock(mutex_);
     if (impl_) {
-      auto task = std::make_shared<CancellableTask>(
-          ThreadCheckRunnable(this, std::move(runnable)));
+      auto task = std::make_shared<CancellableTask>(std::move(runnable));
       return Cancelable(task,
                         impl_->Schedule([task]() { (*task)(); }, duration));
     } else {
@@ -98,7 +95,7 @@ class ABSL_LOCKABLE ScheduledExecutor final : public Lockable {
     }
 
     auto cancellable_task = std::make_shared<CancellableTask>(
-        ThreadCheckRunnable(this, std::move(runnable)), /*is_repeated=*/true);
+        std::move(runnable), /*is_repeated=*/true);
 
     auto repeated_task_handler =
         std::make_shared<RepeatedTask>(this, cancellable_task, duration);

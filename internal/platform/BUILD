@@ -234,7 +234,6 @@ cc_library(
         "scheduled_executor.h",
         "single_thread_executor.h",
         "system_clock.h",
-        "thread_check_runnable.h",
         "thread_checker.h",
         "timer.h",
         "timer_impl.h",
