@@ -15,19 +15,18 @@
 #ifndef PLATFORM_IMPL_SHARED_SINGLE_THREAD_EXECUTOR_H_
 #define PLATFORM_IMPL_SHARED_SINGLE_THREAD_EXECUTOR_H_
 
-#include <sys/syscall.h>
-#include <sys/types.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <utility>
 
-#include "absl/synchronization/notification.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "gloop/thread/executor.h"
 #include "gloop/thread/threadpool.h"
-#include "internal/platform/implementation/shared/multi_thread_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/runnable.h"
 
@@ -38,72 +37,87 @@ namespace nearby::shared {
 class SingleThreadExecutor final : public api::SingleThreadExecutor {
  public:
   SingleThreadExecutor()
-      : executor_(1,
-                  ThreadPool::Options{.force_eager_thread_creation = true}) {
-    absl::Notification ready;
-    executor_.Execute([this, &ready]() {
-      thread_id_.store(GetThreadId(), std::memory_order_release);
-      ready.Notify();
-    });
-    ready.WaitForNotification();
-  }
+      : thread_pool_(std::make_unique<ThreadPool>(1)),
+        executor_ptr_(thread_pool_.get()) {}
   ~SingleThreadExecutor() override { DoShutdown(); }
 
   SingleThreadExecutor(const SingleThreadExecutor&) = delete;
   SingleThreadExecutor& operator=(const SingleThreadExecutor&) = delete;
 
-  bool Execute(Runnable&& runnable) override {
-    if (!runnable || shutting_down_.load(std::memory_order_acquire)) {
+  bool Execute(Runnable&& runnable) ABSL_LOCKS_EXCLUDED(mutex_) override {
+    if (!runnable) {
       return false;
     }
-    return executor_.Execute(std::move(runnable));
+    absl::MutexLock lock(mutex_);
+    // `thread_pool_` is null once shutdown begins.
+    if (!thread_pool_) {
+      return false;
+    }
+    thread_pool_->Schedule(std::move(runnable));
+    return true;
   }
 
-  bool DelayedExecute(absl::Duration delay, Runnable&& runnable) override {
+  bool DelayedExecute(absl::Duration delay, Runnable&& runnable)
+      ABSL_LOCKS_EXCLUDED(mutex_) override {
     if (delay <= absl::ZeroDuration()) {
       return Execute(std::move(runnable));
     }
-    constexpr absl::Duration kMaxDelay =
-        absl::Milliseconds(std::numeric_limits<int>::max());
-    return ScheduleAfter(std::min(delay, kMaxDelay), std::move(runnable));
-  }
-
-  void Shutdown() override { DoShutdown(); }
-
-  bool IsRunningOnExecutor() const override {
-    return thread_id_.load(std::memory_order_acquire) == GetThreadId();
-  }
-
-  bool ScheduleAfter(absl::Duration delay, Runnable&& runnable) {
-    if (!runnable || shutting_down_.load(std::memory_order_acquire)) {
+    if (!runnable) {
       return false;
     }
-    return executor_.ScheduleAfter(
-        delay, [this, runnable = std::move(runnable)]() mutable {
+    constexpr absl::Duration kMaxDelay =
+        absl::Milliseconds(std::numeric_limits<int>::max());
+    absl::Duration clamped_delay = std::min(delay, kMaxDelay);
+    absl::MutexLock lock(mutex_);
+    // `thread_pool_` is null once shutdown begins.
+    if (!thread_pool_) {
+      return false;
+    }
+    thread_pool_->ScheduleAt(
+        absl::Now() + clamped_delay,
+        [this, runnable = std::move(runnable)]() mutable {
           if (shutting_down_.load(std::memory_order_acquire)) {
             return;
           }
           runnable();
         });
+    return true;
+  }
+
+  // Shuts down the executor. Sequential calls are idempotent, but callers must
+  // not invoke `Shutdown()` concurrently from multiple threads (see
+  // `api::Executor::Shutdown()`).
+  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_) override { DoShutdown(); }
+
+  bool IsRunningOnExecutor() const override {
+    const thread::Executor* current = thread::Executor::CurrentExecutor();
+    return current != nullptr &&
+           current == executor_ptr_.load(std::memory_order_acquire);
   }
 
   bool InShutdown() const {
-    return shutting_down_.load(std::memory_order_acquire) ||
-           executor_.InShutdown();
+    return shutting_down_.load(std::memory_order_acquire);
   }
 
  private:
-  static pid_t GetThreadId() { return static_cast<pid_t>(syscall(SYS_gettid)); }
-
-  void DoShutdown() {
-    shutting_down_.store(true, std::memory_order_release);
-    executor_.Shutdown();
-    thread_id_.store(0, std::memory_order_release);
+  // Must not be invoked concurrently from multiple threads.
+  void DoShutdown() ABSL_LOCKS_EXCLUDED(mutex_) {
+    std::unique_ptr<ThreadPool> thread_pool;
+    {
+      absl::MutexLock lock(mutex_);
+      shutting_down_.store(true, std::memory_order_release);
+      thread_pool = std::move(thread_pool_);
+    }
+    // Destroy `thread_pool` outside `mutex_` so worker threads are joined
+    // without deadlocking re-entrant `Execute()`/`DelayedExecute()` calls.
+    thread_pool.reset();
+    executor_ptr_.store(nullptr, std::memory_order_release);
   }
 
+  mutable absl::Mutex mutex_;
   std::atomic<bool> shutting_down_{false};
-  std::atomic<pid_t> thread_id_{0};
-  MultiThreadExecutor executor_;
+  std::unique_ptr<ThreadPool> thread_pool_ ABSL_GUARDED_BY(mutex_);
+  std::atomic<const thread::Executor*> executor_ptr_{nullptr};
 };
 
 }  // namespace nearby::shared

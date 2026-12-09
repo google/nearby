@@ -20,8 +20,6 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "gloop/thread/threadpool.h"
 #include "internal/platform/implementation/executor.h"
 #include "internal/platform/runnable.h"
@@ -33,11 +31,7 @@ namespace nearby::shared {
 class MultiThreadExecutor : public api::Executor {
  public:
   explicit MultiThreadExecutor(int max_parallelism)
-      : MultiThreadExecutor(max_parallelism, ThreadPool::Options{}) {}
-  MultiThreadExecutor(int max_parallelism, ThreadPool::Options options)
-      : thread_pool_(
-            std::make_unique<ThreadPool>(max_parallelism, std::move(options))) {
-  }
+      : thread_pool_(std::make_unique<ThreadPool>(max_parallelism)) {}
   ~MultiThreadExecutor() override { DoShutdown(); }
 
   bool Execute(Runnable&& runnable) ABSL_LOCKS_EXCLUDED(mutex_) override {
@@ -53,19 +47,6 @@ class MultiThreadExecutor : public api::Executor {
   }
 
   void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_) override { DoShutdown(); }
-
-  bool ScheduleAfter(absl::Duration delay, Runnable&& runnable)
-      ABSL_LOCKS_EXCLUDED(mutex_) {
-    if (!runnable) {
-      return false;
-    }
-    absl::MutexLock lock(mutex_);
-    if (!thread_pool_) {
-      return false;
-    }
-    thread_pool_->ScheduleAt(absl::Now() + delay, std::move(runnable));
-    return true;
-  }
 
   bool InShutdown() const ABSL_LOCKS_EXCLUDED(mutex_) {
     absl::MutexLock lock(mutex_);

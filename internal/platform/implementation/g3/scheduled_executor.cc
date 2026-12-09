@@ -98,7 +98,7 @@ std::shared_ptr<api::Cancelable> ScheduledExecutor::Schedule(
     tasks_.insert(std::pair<absl::Time, std::unique_ptr<Runnable>>(
         trigger_time, std::make_unique<Runnable>(std::move(task))));
   } else {
-    executor_.ScheduleAfter(delay, std::move(task));
+    executor_.DelayedExecute(delay, std::move(task));
   }
   return scheduled_cancelable;
 }

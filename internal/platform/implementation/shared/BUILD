@@ -75,6 +75,20 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "single_thread_executor_test",
+    size = "small",
+    srcs = ["single_thread_executor_test.cc"],
+    deps = [
+        ":executor",
+        "//internal/platform:base",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "file",
     srcs = ["file.cc"],
