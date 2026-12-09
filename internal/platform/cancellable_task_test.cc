@@ -32,7 +32,7 @@ TEST(CancellableTaskTest, CanRunTaskOnce) {
   task();
   EXPECT_TRUE(executed.load());
 
-  // Second execution on non-repeated task should not run again.
+  // Second execution should not run again.
   executed = false;
   task();
   EXPECT_FALSE(executed.load());
@@ -99,26 +99,6 @@ TEST(CancellableTaskTest, CancelAndWaitWaitsForRunningTaskToFinish) {
 
   EXPECT_TRUE(cancel_done.WaitForNotificationWithTimeout(absl::Seconds(3)));
   EXPECT_TRUE(task_finished.load());
-}
-
-TEST(CancellableTaskTest, RepeatedTaskCanRunMultipleTimes) {
-  std::atomic<int> run_count{0};
-  CancellableTask task([&run_count]() { ++run_count; },
-                       /*is_repeated=*/true);
-
-  task();
-  EXPECT_EQ(run_count.load(), 1);
-
-  task();
-  EXPECT_EQ(run_count.load(), 2);
-
-  task();
-  EXPECT_EQ(run_count.load(), 3);
-
-  // After cancel, it should not run again.
-  task.CancelAndWaitIfStarted();
-  task();
-  EXPECT_EQ(run_count.load(), 3);
 }
 
 TEST(CancellableTaskTest, DestructorWaitsForRunningTaskToFinish) {

@@ -30,10 +30,7 @@ namespace nearby {
 class CancellableTask {
  public:
   explicit CancellableTask(Runnable&& runnable)
-      : CancellableTask(std::move(runnable), /*is_repeated=*/false) {}
-
-  explicit CancellableTask(Runnable&& runnable, bool is_repeated_)
-      : is_repeated_{is_repeated_}, runnable_{std::move(runnable)} {}
+      : runnable_{std::move(runnable)} {}
 
   ~CancellableTask() { CancelAndWaitIfStarted(); }
 
@@ -52,8 +49,7 @@ class CancellableTask {
   void operator()() {
     {
       absl::MutexLock lock(mutex_);
-      if (is_cancelled_ || is_running_) return;
-      if (!is_repeated_ && was_run_) return;
+      if (is_cancelled_ || is_running_ || was_run_) return;
       was_run_ = true;
       is_running_ = true;
     }
@@ -66,7 +62,6 @@ class CancellableTask {
   }
 
  private:
-  const bool is_repeated_;
   absl::Mutex mutex_;
   absl::CondVar cond_;
   bool is_cancelled_ ABSL_GUARDED_BY(mutex_){false};

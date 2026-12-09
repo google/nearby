@@ -19,7 +19,6 @@
 #include "gtest/gtest.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
-#include "internal/platform/cancelable.h"
 #include "internal/platform/medium_environment.h"
 
 namespace nearby {
@@ -82,54 +81,6 @@ TEST(ScheduledExecutorTest,
         kShortDelay);
   }
   MediumEnvironment::Instance().FastForward(absl::Minutes(30));
-  MediumEnvironment::Instance().Stop();
-}
-
-TEST(ScheduledExecutorTest, SimulatedClockCanScheduleRepeatedly) {
-  MediumEnvironment::Instance().Start({.use_simulated_clock = true});
-  ScheduledExecutor executor;
-  std::atomic_int value = 0;
-  std::atomic_int i = 0;
-  absl::Notification notifications[2];
-
-  Cancelable cancelable = executor.ScheduleRepeatedly(
-      [&]() {
-        value++;
-        int index = i.fetch_add(1, std::memory_order_acq_rel);
-        if (index < 2) {
-          notifications[index].Notify();
-        }
-      },
-      kShortDelay);
-
-  EXPECT_EQ(value, 0);
-  // Advance to just before the first execution.
-  MediumEnvironment::Instance().FastForward(kShortDelay -
-                                            absl::Milliseconds(1));
-  EXPECT_EQ(value, 0);
-
-  // Advance past the first execution.
-  MediumEnvironment::Instance().FastForward(absl::Milliseconds(1));
-  notifications[0].WaitForNotificationWithTimeout(absl::Seconds(1));
-  EXPECT_EQ(value, 1);
-
-  // Advance to just before the second execution.
-  MediumEnvironment::Instance().FastForward(kShortDelay -
-                                            absl::Milliseconds(1));
-  EXPECT_EQ(value, 1);
-
-  // Advance past the second execution.
-  MediumEnvironment::Instance().FastForward(absl::Milliseconds(1));
-  notifications[1].WaitForNotificationWithTimeout(absl::Seconds(1));
-  EXPECT_EQ(value, 2);
-
-  // Cancel the task.
-  cancelable.Cancel();
-
-  // Advance a long time and make sure it doesn't run again.
-  MediumEnvironment::Instance().FastForward(kLongDelay * 5);
-  EXPECT_EQ(value, 2);
-
   MediumEnvironment::Instance().Stop();
 }
 

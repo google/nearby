@@ -17,7 +17,6 @@
 #include <atomic>
 
 #include "gtest/gtest.h"
-#include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
@@ -214,111 +213,6 @@ TEST(ScheduledExecutorTest, ExecuteDuringShutdownFails) {
   }));
   notification.WaitForNotification();
   executor.Shutdown();
-}
-
-TEST(ScheduledExecutorTest, CanScheduleRepeatedly) {
-  constexpr int kNumIterations = 3;
-  ScheduledExecutor executor;
-  std::atomic_int value = 0;
-  absl::BlockingCounter counter(kNumIterations);
-
-  Cancelable cancelable = executor.ScheduleRepeatedly(
-      [&]() {
-        if (value.fetch_add(1, std::memory_order_acq_rel) < kNumIterations) {
-          counter.DecrementCount();
-        }
-      },
-      kShortDelay);
-
-  counter.Wait();
-  EXPECT_GE(value, kNumIterations);
-  cancelable.Cancel();
-}
-
-TEST(ScheduledExecutorTest, CanCancelRepeatedly) {
-  ScheduledExecutor executor;
-  std::atomic_int value = 0;
-  absl::Notification notification;
-
-  Cancelable cancelable = executor.ScheduleRepeatedly(
-      [&]() {
-        if (value.fetch_add(1, std::memory_order_acq_rel) == 0) {
-          notification.Notify();
-        }
-      },
-      kLongDelay);
-
-  // Wait for the first execution.
-  notification.WaitForNotification();
-  EXPECT_EQ(value, 1);
-  EXPECT_TRUE(cancelable.Cancel());
-
-  // Wait for a bit to see if it runs again.
-  absl::SleepFor(kLongDelay);
-  EXPECT_EQ(value, 1);
-}
-
-TEST(ScheduledExecutorTest, ShutdownDoesNotRescheduleRepeatedTask) {
-  ScheduledExecutor executor;
-  std::atomic_int value = 0;
-  absl::Notification notification;
-  executor.ScheduleRepeatedly(
-      [&]() {
-        if (value.fetch_add(1, std::memory_order_acq_rel) == 0) {
-          notification.Notify();
-        }
-      },
-      kShortDelay);
-
-  // Wait for first execution to complete.
-  notification.WaitForNotification();
-  EXPECT_EQ(value, 1);
-
-  executor.Shutdown();
-
-  // After shutdown, the task should not run again.
-  absl::SleepFor(kLongDelay);
-  EXPECT_EQ(value, 1);
-}
-
-TEST(ScheduledExecutorTest, CanCancelOneOfTwoRepeatedTasks) {
-  ScheduledExecutor executor;
-  std::atomic_int valueA = 0;
-  std::atomic_int valueB = 0;
-  absl::Notification notificationA;
-  absl::Notification notificationB;
-
-  Cancelable cancelableA = executor.ScheduleRepeatedly(
-      [&]() {
-        if (valueA.fetch_add(1, std::memory_order_acq_rel) == 0) {
-          notificationA.Notify();
-        }
-      },
-      kShortDelay);
-
-  Cancelable cancelableB = executor.ScheduleRepeatedly(
-      [&]() {
-        if (valueB.fetch_add(1, std::memory_order_acq_rel) == 0) {
-          notificationB.Notify();
-        }
-      },
-      kShortDelay);
-
-  // Wait for both to execute once.
-  notificationA.WaitForNotification();
-  notificationB.WaitForNotification();
-  EXPECT_EQ(valueA, 1);
-  EXPECT_EQ(valueB, 1);
-
-  // Cancel the first task.
-  cancelableA.Cancel();
-
-  // Wait for a while and check that only the second task continues to run.
-  absl::SleepFor(kShortDelay * 3);
-  EXPECT_EQ(valueA, 1);
-  EXPECT_GE(valueB, 2);
-
-  cancelableB.Cancel();
 }
 
 }  // namespace nearby
