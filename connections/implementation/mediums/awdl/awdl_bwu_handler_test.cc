@@ -15,6 +15,8 @@
 #if !defined(_WIN32)
 #include "connections/implementation/mediums/awdl/awdl_bwu_handler.h"
 
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -119,6 +121,27 @@ constexpr absl::string_view kServiceName{"awdl_srv"};
 constexpr absl::string_view kServiceType{"_awdl._tcp"};
 constexpr absl::string_view kPassword{"password123"};
 constexpr absl::string_view kChannelName{"channel_name"};
+
+bool IsUppercaseHexOfLength(absl::string_view value, size_t expected_length) {
+  if (value.size() != expected_length) {
+    return false;
+  }
+  for (unsigned char ch : value) {
+    if (!std::isdigit(ch) && (ch < 'A' || ch > 'F')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::unique_ptr<MockAwdlServerSocket> CreateStubAwdlServerSocket() {
+  auto awdl_server_socket = std::make_unique<MockAwdlServerSocket>();
+  EXPECT_CALL(*awdl_server_socket, GetPort()).WillRepeatedly(Return(8080));
+  EXPECT_CALL(*awdl_server_socket, Accept()).WillOnce(Return(ByMove(nullptr)));
+  EXPECT_CALL(*awdl_server_socket, Close())
+      .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+  return awdl_server_socket;
+}
 
 class AwdlBwuHandlerTest : public ::testing::Test {
  protected:
@@ -292,6 +315,52 @@ TEST_F(AwdlBwuHandlerTest, InitializeUpgradedMediumForEndpoint_Success) {
     EXPECT_THAT(result_frame, EqualsProto(expected_frame));
 
     handler_.RevertInitiatorState();
+  }
+  MediumEnvironment::Instance().Stop();
+}
+
+TEST_F(AwdlBwuHandlerTest,
+       InitializeUpgradedMediumForEndpoint_GeneratesDistinctHexCredentials) {
+  MediumEnvironment::Instance().Start({.use_simulated_clock = true});
+  {
+    ClientProxy client;
+    client.AddCancellationFlag(std::string(kEndpointId));
+
+    EXPECT_CALL(*awdl_medium_mock, ListenForService(_, 0))
+        .WillOnce(Return(ByMove(CreateStubAwdlServerSocket())))
+        .WillOnce(Return(ByMove(CreateStubAwdlServerSocket())));
+    EXPECT_CALL(*awdl_medium_mock, StartAdvertising(_))
+        .Times(2)
+        .WillRepeatedly(Return(true));
+    EXPECT_CALL(*awdl_medium_mock, StopAdvertising(_))
+        .Times(2)
+        .WillRepeatedly(Return(true));
+
+    std::string first_bytes = handler_.InitializeUpgradedMediumForEndpoint(
+        &client, std::string(kServiceId), std::string(kEndpointId));
+    handler_.RevertInitiatorState();
+    std::string second_bytes = handler_.InitializeUpgradedMediumForEndpoint(
+        &client, std::string(kServiceId), std::string(kEndpointId));
+    handler_.RevertInitiatorState();
+
+    OfflineFrame first_frame;
+    OfflineFrame second_frame;
+    ASSERT_TRUE(first_frame.ParseFromString(first_bytes));
+    ASSERT_TRUE(second_frame.ParseFromString(second_bytes));
+    const auto& first_creds = first_frame.v1()
+                                  .bandwidth_upgrade_negotiation()
+                                  .upgrade_path_info()
+                                  .awdl_credentials();
+    const auto& second_creds = second_frame.v1()
+                                   .bandwidth_upgrade_negotiation()
+                                   .upgrade_path_info()
+                                   .awdl_credentials();
+    EXPECT_TRUE(IsUppercaseHexOfLength(first_creds.service_name(), 16));
+    EXPECT_TRUE(IsUppercaseHexOfLength(second_creds.service_name(), 16));
+    EXPECT_TRUE(IsUppercaseHexOfLength(first_creds.password(), 32));
+    EXPECT_TRUE(IsUppercaseHexOfLength(second_creds.password(), 32));
+    EXPECT_NE(first_creds.service_name(), second_creds.service_name());
+    EXPECT_NE(first_creds.password(), second_creds.password());
   }
   MediumEnvironment::Instance().Stop();
 }

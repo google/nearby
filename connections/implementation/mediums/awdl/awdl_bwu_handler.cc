@@ -15,9 +15,12 @@
 #include "connections/implementation/mediums/awdl/awdl_bwu_handler.h"
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/base/nullability.h"
 #include "absl/functional/bind_front.h"
@@ -26,6 +29,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "connections/implementation/base_bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
@@ -34,9 +38,9 @@
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/service_id_constants.h"
 #include "internal/base/masker.h"
-#include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
+#include "internal/platform/implementation/crypto.h"
 #include "internal/platform/implementation/psk_info.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/nsd_service_info.h"
@@ -53,6 +57,17 @@ constexpr int kServiceNameLength = 8;
 constexpr int kPasswordLength = 16;
 constexpr absl::string_view kPskIdentity = "AwdlUpgradeMedium";
 constexpr absl::string_view kAwdlServiceIdSuffixForServiceType = "_AWDL";
+
+std::string GenerateRandomHexString(size_t num_bytes) {
+  std::vector<uint8_t> random_bytes(num_bytes);
+  nearby::RandBytes(absl::MakeSpan(random_bytes));
+  std::string hex;
+  hex.reserve(num_bytes * 2);
+  for (uint8_t byte : random_bytes) {
+    absl::StrAppendFormat(&hex, "%02X", byte);
+  }
+  return hex;
+}
 }  // namespace
 
 AwdlBwuHandler::AwdlBwuHandler(
@@ -252,21 +267,11 @@ void AwdlBwuHandler::OnIncomingAwdlConnection(
 }
 
 std::string AwdlBwuHandler::GenerateServiceName() {
-  std::string service_name_string;
-  ByteArray ramdon_bytes = Utils::GenerateRandomBytes(kServiceNameLength);
-  for (auto byte : std::string(ramdon_bytes)) {
-    absl::StrAppend(&service_name_string, absl::StrFormat("%02X", byte));
-  }
-  return service_name_string;
+  return GenerateRandomHexString(kServiceNameLength);
 }
 
 std::string AwdlBwuHandler::GeneratePassword() {
-  std::string password_string;
-  ByteArray ramdon_bytes = Utils::GenerateRandomBytes(kPasswordLength);
-  for (auto byte : std::string(ramdon_bytes)) {
-    absl::StrAppend(&password_string, absl::StrFormat("%02X", byte));
-  }
-  return password_string;
+  return GenerateRandomHexString(kPasswordLength);
 }
 
 }  // namespace connections
