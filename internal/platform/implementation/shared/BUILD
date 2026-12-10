@@ -29,20 +29,6 @@ cc_library(
 )
 
 cc_library(
-    name = "posix_mutex",
-    srcs = [
-        "posix_mutex.cc",
-    ],
-    hdrs = [
-        "posix_mutex.h",
-    ],
-    visibility = [
-        "//internal/platform/implementation:__subpackages__",
-    ],
-    deps = ["//internal/platform/implementation:types"],
-)
-
-cc_library(
     name = "executor",
     hdrs = [
         "multi_thread_executor.h",

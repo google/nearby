@@ -255,11 +255,6 @@ void GNCEnsureFileAtPath(std::string path) {
   XCTAssertTrue(atomic_boolean->Get());
 }
 
-- (void)testCreateRecursiveMutex {
-  auto mutex = nearby::api::ImplementationPlatform::CreateRecursiveMutex();
-  XCTAssertNotEqual(mutex.get(), nullptr);
-}
-
 - (void)testCreateBluetoothAdapter {
   auto bluetooth_adapter = nearby::api::ImplementationPlatform::CreateBluetoothAdapter();
   XCTAssertNotEqual(bluetooth_adapter.get(), nullptr);

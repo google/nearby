@@ -40,7 +40,6 @@
 #include "internal/platform/implementation/g3/bluetooth_classic.h"
 #include "internal/platform/implementation/g3/credential_storage_impl.h"
 #include "internal/platform/implementation/g3/device_info.h"
-#include "internal/platform/implementation/g3/mutex.h"
 #include "internal/platform/implementation/g3/preferences_manager.h"
 #include "internal/platform/implementation/g3/scheduled_executor.h"
 #include "internal/platform/implementation/g3/single_thread_executor.h"
@@ -52,7 +51,6 @@
 #include "internal/platform/implementation/http_loader.h"
 #include "internal/platform/implementation/input_file.h"
 #include "internal/platform/implementation/log_message.h"
-#include "internal/platform/implementation/mutex.h"
 #include "internal/platform/implementation/output_file.h"
 #include "internal/platform/implementation/preferences_manager.h"
 #include "internal/platform/implementation/scheduled_executor.h"
@@ -184,10 +182,6 @@ ImplementationPlatform::CreateAppLifecycleMonitor(
 absl::StatusOr<WebResponse> ImplementationPlatform::SendRequest(
     const api::WebRequest& request) {
   return absl::UnimplementedError("");
-}
-
-std::unique_ptr<RecursiveMutex> ImplementationPlatform::CreateRecursiveMutex() {
-  return std::make_unique<g3::RecursiveMutex>();
 }
 
 std::unique_ptr<nearby::api::DeviceInfo>

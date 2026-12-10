@@ -34,7 +34,6 @@
 #include "internal/platform/implementation/http_loader.h"
 #include "internal/platform/implementation/input_file.h"
 #include "internal/platform/implementation/log_message.h"
-#include "internal/platform/implementation/mutex.h"
 #include "internal/platform/implementation/output_file.h"
 #include "internal/platform/implementation/preferences_manager.h"
 #include "internal/platform/implementation/scheduled_executor.h"
@@ -58,8 +57,6 @@ class ImplementationPlatform {
  public:
   // General platform support:
   // - atomic variables (boolean, and any other copyable type)
-  // - synchronization primitives:
-  //   - recursive mutex
   // - file I/O
   // - Logging
 
@@ -82,8 +79,6 @@ class ImplementationPlatform {
   // Does not use locking.
   // Does not use dynamic memory allocations in operations.
   static std::unique_ptr<AtomicBoolean> CreateAtomicBoolean(bool initial_value);
-
-  static std::unique_ptr<RecursiveMutex> CreateRecursiveMutex();
 
 #if defined(NEARBY_CHROMIUM)
   static std::unique_ptr<InputFile> CreateInputFile(PayloadId);

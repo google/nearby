@@ -342,16 +342,10 @@ cc_library(
     ],
     hdrs = [
         "atomic_boolean.h",
-        "mutex.h",
     ],
     copts = ["-fno-exceptions"],
     deps = [
-        "//internal/platform:base",
-        "//internal/platform/implementation:platform",
         "//internal/platform/implementation:types",
-        "@abseil-cpp//absl/base:core_headers",
-        "@abseil-cpp//absl/strings:str_format",
-        "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
     ],
 )
@@ -360,15 +354,11 @@ cc_test(
     name = "Platform_cc_test",
     srcs = [
         "atomic_boolean_test.cc",
-        "mutex_test.cc",
     ],
     shard_count = 16,
     deps = [
         ":Platform_cc",
         "//internal/platform/implementation/g3:crypto",
-        "@abseil-cpp//absl/base:core_headers",
-        "@abseil-cpp//absl/synchronization",
-        "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@gloop//gloop/thread/fiber",
         "@googletest//:gtest_main",

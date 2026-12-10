@@ -39,7 +39,6 @@ cc_library(
     hdrs = [
         "atomic_boolean.h",
         "device_info.h",
-        "mutex.h",
         "preferences_manager.h",
         "scheduled_executor.h",
         "single_thread_executor.h",
@@ -55,7 +54,6 @@ cc_library(
         "//internal/platform:test_util",
         "//internal/platform/implementation:types",
         "//internal/platform/implementation/shared:executor",
-        "//internal/platform/implementation/shared:posix_mutex",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:btree",

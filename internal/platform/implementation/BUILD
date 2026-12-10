@@ -28,7 +28,6 @@ cc_library(
         "executor.h",
         "input_file.h",
         "log_message.h",
-        "mutex.h",
         "output_file.h",
         "preferences_manager.h",
         "scheduled_executor.h",

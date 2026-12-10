@@ -30,7 +30,6 @@
 #include "internal/platform/implementation/apple/ble.h"
 #include "internal/platform/implementation/apple/device_info.h"
 #import "internal/platform/implementation/apple/multi_thread_executor.h"
-#include "internal/platform/implementation/apple/mutex.h"
 #include "internal/platform/implementation/apple/preferences_manager.h"
 #import "internal/platform/implementation/apple/scheduled_executor.h"
 #import "internal/platform/implementation/apple/single_thread_executor.h"
@@ -40,7 +39,6 @@
 #include "internal/platform/implementation/apple/wifi_hotspot.h"
 #include "internal/platform/implementation/apple/wifi_lan.h"
 #include "internal/platform/implementation/executor.h"
-#include "internal/platform/implementation/mutex.h"
 #include "internal/platform/implementation/shared/file.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/payload_id.h"
@@ -116,10 +114,6 @@ OSName ImplementationPlatform::GetCurrentOS() { return OSName::kApple; }
 // Atomics:
 std::unique_ptr<AtomicBoolean> ImplementationPlatform::CreateAtomicBoolean(bool initial_value) {
   return std::make_unique<apple::AtomicBoolean>(initial_value);
-}
-
-std::unique_ptr<RecursiveMutex> ImplementationPlatform::CreateRecursiveMutex() {
-  return std::make_unique<apple::RecursiveMutex>();
 }
 
 std::unique_ptr<InputFile> ImplementationPlatform::CreateInputFile(const std::string& file_path) {

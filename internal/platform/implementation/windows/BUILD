@@ -80,7 +80,6 @@ cc_library(
     hdrs = [
         "atomic_boolean.h",
         "device_info.h",
-        "mutex.h",
         "scheduled_executor.h",
         "session_manager.h",
         "single_thread_executor.h",

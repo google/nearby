@@ -47,7 +47,6 @@
 #include "internal/platform/implementation/executor.h"
 #include "internal/platform/implementation/http_loader.h"
 #include "internal/platform/implementation/input_file.h"
-#include "internal/platform/implementation/mutex.h"
 #include "internal/platform/implementation/output_file.h"
 #include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
@@ -64,7 +63,6 @@
 #include "internal/platform/implementation/windows/get_custom_save_path.h"
 #include "internal/platform/implementation/windows/http_loader.h"
 #include "internal/platform/implementation/windows/input_file.h"
-#include "internal/platform/implementation/windows/mutex.h"
 #include "internal/platform/implementation/windows/output_file.h"
 #include "internal/platform/implementation/windows/preferences_manager.h"
 #include "internal/platform/implementation/windows/scheduled_executor.h"
@@ -103,11 +101,6 @@ OSName ImplementationPlatform::GetCurrentOS() { return OSName::kWindows; }
 std::unique_ptr<AtomicBoolean> ImplementationPlatform::CreateAtomicBoolean(
     bool initial_value) {
   return std::make_unique<windows::AtomicBoolean>(initial_value);
-}
-
-std::unique_ptr<RecursiveMutex>
-ImplementationPlatform::CreateRecursiveMutex() {
-  return std::make_unique<windows::RecursiveMutex>();
 }
 
 std::unique_ptr<InputFile> ImplementationPlatform::CreateInputFile(
