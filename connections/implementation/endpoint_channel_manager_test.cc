@@ -114,14 +114,12 @@ DoDhKeyExchange(std::shared_ptr<EndpointChannel> channel_a,
                 std::shared_ptr<EndpointChannel> channel_b) {
   std::unique_ptr<EncryptionContext> context_a;
   std::unique_ptr<EncryptionContext> context_b;
-  EncryptionRunner crypto_a;
-  EncryptionRunner crypto_b;
-  ClientProxy proxy_a;
-  ClientProxy proxy_b;
+  ClientEncryptionRunner crypto_a;
+  ServerEncryptionRunner crypto_b;
   auto latch_a = std::make_shared<absl::Notification>();
   auto latch_b = std::make_shared<absl::Notification>();
-  crypto_a.StartClient(
-      &proxy_a, std::string(kEndpointId), channel_a,
+  crypto_a.Start(
+      /*client_id=*/1, std::string(kEndpointId), channel_a,
       {
           .on_success_cb =
               [latch_a, &context_a](
@@ -142,8 +140,8 @@ DoDhKeyExchange(std::shared_ptr<EndpointChannel> channel_a,
                 latch_a->Notify();
               },
       });
-  crypto_b.StartServer(
-      &proxy_b, std::string(kEndpointId), channel_b,
+  crypto_b.Start(
+      /*client_id=*/2, std::string(kEndpointId), channel_b,
       {
           .on_success_cb =
               [latch_b, &context_b](

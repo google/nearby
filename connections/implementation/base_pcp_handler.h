@@ -499,6 +499,11 @@ class BasePcpHandler : public PcpHandler,
     // (OnEncryptionSuccessRunnableV3 or OnEncryptionSuccessRunnable).
     std::shared_ptr<EndpointChannel> channel;
 
+    // Active UKEY2 encryption runner for this pending handshake. Created when
+    // encryption starts and destroyed once encryption completes or this
+    // pending connection is torn down.
+    std::unique_ptr<EncryptionRunner> encryption_runner;
+
     // Crypto context; initially empty; established first thing after channel
     // creation by running UKey2 session. While it is in progress, we keep track
     // of channel ourselves. Once it is done, we pass channel over to
@@ -713,7 +718,6 @@ class BasePcpHandler : public PcpHandler,
 
   Pcp pcp_;
   Strategy strategy_{PcpToStrategy(pcp_)};
-  EncryptionRunner encryption_runner_;
   BwuManager* bwu_manager_;
 };
 

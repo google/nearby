@@ -170,12 +170,14 @@ void BasePcpHandler::Shutdown() {
   LOG(INFO) << "BasePcpHandler(" << strategy_.GetName()
             << ") is bringing down executors.";
 
-  encryption_runner_.Shutdown();
-
   // Stop discovery of Bluetooth Classic.
   mediums_->GetBluetoothClassic().StopAllDiscovery();
 
   serial_executor_.Shutdown();
+  // Clear pending connections after `serial_executor_` stops so no new
+  // handshakes can start, closing channels and shutting down any active
+  // per-handshake encryption runners before `BasePcpHandler` is destroyed.
+  pending_connections_.clear();
   alarm_executor_.Shutdown();
   LOG(INFO) << "BasePcpHandler(" << strategy_.GetName() << ") has shut down.";
 }
@@ -777,6 +779,7 @@ void BasePcpHandler::OnEncryptionSuccessRunnableV3(
   if (endpoint_channel != pending_connection_info.channel) {
     return;
   }
+  pending_connection_info.encryption_runner.reset();
   // TODO(b/300149127): Add test coverage.
   if (!ukey2) {
     // Fail early, if there is no crypto context.
@@ -853,6 +856,7 @@ void BasePcpHandler::OnEncryptionSuccessRunnable(
   if (endpoint_channel != pending_connection_info.channel) {
     return;
   }
+  pending_connection_info.encryption_runner.reset();
 
   if (!ukey2) {
     // Fail early, if there is no crypto context.
@@ -1144,8 +1148,11 @@ Status BasePcpHandler::RequestConnection(
                   << endpoint_id;
         // Next, we'll set up encryption. When it's done, our future will return
         // and RequestConnection() will finish.
-        encryption_runner_.StartClient(client, endpoint_id, endpoint_channel,
-                                       GetResultListener(endpoint_channel));
+        it->second.encryption_runner =
+            std::make_unique<ClientEncryptionRunner>();
+        it->second.encryption_runner->Start(
+            client->GetClientId(), endpoint_id, endpoint_channel,
+            GetResultListener(endpoint_channel));
       });
   LOG(INFO) << "Waiting for connection to complete: endpoint_id="
             << endpoint_id;
@@ -1309,8 +1316,10 @@ Status BasePcpHandler::RequestConnectionV3(
         // Next, we'll set up encryption and authenticate the remote device.
         // When it's done, our future will return and RequestConnectionV3()
         // will finish.
-        encryption_runner_.StartClient(
-            client, endpoint_id, endpoint_channel,
+        it->second.encryption_runner =
+            std::make_unique<ClientEncryptionRunner>();
+        it->second.encryption_runner->Start(
+            client->GetClientId(), endpoint_id, endpoint_channel,
             GetResultListenerV3(*(client->GetLocalDeviceProvider()),
                                 remote_device, endpoint_channel));
       });
@@ -2313,9 +2322,11 @@ Exception BasePcpHandler::OnIncomingConnection(
   std::shared_ptr<EndpointChannel> endpoint_channel = it->second.channel;
 
   // Next, we'll set up encryption.
-  encryption_runner_.StartServer(client, connection_request.endpoint_id(),
-                                 endpoint_channel,
-                                 GetResultListener(endpoint_channel));
+  it->second.encryption_runner = std::make_unique<ServerEncryptionRunner>();
+  it->second.encryption_runner->Start(client->GetClientId(),
+                                      connection_request.endpoint_id(),
+                                      endpoint_channel,
+                                      GetResultListener(endpoint_channel));
   return {Exception::kSuccess};
 }
 
@@ -2752,6 +2763,10 @@ BasePcpHandler::PendingConnectionInfo::~PendingConnectionInfo() {
     channel->Close(
         location::nearby::proto::connections::DisconnectionReason::SHUTDOWN);
   }
+
+  // Shut down any active encryption runner after closing `channel` so blocked
+  // reads unblock immediately rather than waiting for the handshake timeout.
+  encryption_runner.reset();
 
   // Destroy crypto context now; for some reason, crypto context destructor
   // segfaults if it is not destroyed here.

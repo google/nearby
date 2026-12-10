@@ -26,6 +26,7 @@
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -745,7 +746,7 @@ class BasePcpHandlerTest
           });
     }
     // Simulate successful discovery.
-    auto encryption_runner = std::make_unique<EncryptionRunner>();
+    auto encryption_runner = std::make_unique<ServerEncryptionRunner>();
     auto allowed_mediums = pcp_handler->GetDiscoveryMediums(client);
 
     EXPECT_CALL(*pcp_handler, ConnectImpl)
@@ -778,8 +779,8 @@ class BasePcpHandlerTest
     // Run peer crypto in advance, if channel_b is provided.
     // Otherwise stay in not-encrypted state.
     if (channel_b != nullptr) {
-      encryption_runner->StartServer(other_client.get(), endpoint_id, channel_b,
-                                     {});
+      encryption_runner->Start(other_client->GetClientId(), endpoint_id,
+                               channel_b, {});
     }
     EXPECT_EQ(pcp_handler->RequestConnection(client, endpoint_id, info,
                                              connection_options),
@@ -825,7 +826,7 @@ class BasePcpHandlerTest
           });
     }
     // Simulate successful discovery.
-    auto encryption_runner = std::make_unique<EncryptionRunner>();
+    auto encryption_runner = std::make_unique<ServerEncryptionRunner>();
     auto allowed_mediums = pcp_handler->GetDiscoveryMediums(client);
 
     EXPECT_CALL(*pcp_handler, ConnectImpl)
@@ -858,8 +859,8 @@ class BasePcpHandlerTest
     // Run peer crypto in advance, if channel_b is provided.
     // Otherwise stay in not-encrypted state.
     if (channel_b != nullptr) {
-      encryption_runner->StartServer(
-          other_client.get(), remote_device.GetEndpointId(), channel_b, {});
+      encryption_runner->Start(other_client->GetClientId(),
+                               remote_device.GetEndpointId(), channel_b, {});
     }
     EXPECT_EQ(pcp_handler->RequestConnectionV3(client, remote_device, info,
                                                connection_options),
@@ -892,7 +893,7 @@ class BasePcpHandlerTest
       EXPECT_CALL(mock_connection_listener_.initiated_cb, Call).Times(1);
     }
     // Simulate successful discovery.
-    auto encryption_runner = std::make_unique<EncryptionRunner>();
+    auto encryption_runner = std::make_unique<ServerEncryptionRunner>();
     auto allowed_mediums = pcp_handler->GetDiscoveryMediums(client);
 
     EXPECT_CALL(*pcp_handler, ConnectImpl)
@@ -938,8 +939,8 @@ class BasePcpHandlerTest
     // Run peer crypto in advance, if channel_b is provided.
     // Otherwise stay in not-encrypted state.
     if (channel_b != nullptr) {
-      encryption_runner->StartServer(other_client.get(), endpoint_id, channel_b,
-                                     {});
+      encryption_runner->Start(other_client->GetClientId(), endpoint_id,
+                               channel_b, {});
     }
     EXPECT_EQ(pcp_handler->RequestConnection(client, endpoint_id, info,
                                              connection_options),
@@ -1574,7 +1575,6 @@ TEST_P(BasePcpHandlerTest, RequestConnectionV3_ConnectImplFailure) {
   EXPECT_CALL(pcp_handler, GetStrategy)
       .WillRepeatedly(Return(Strategy::kP2pCluster));
   // Simulate successful discovery.
-  auto encryption_runner = std::make_unique<EncryptionRunner>();
   auto allowed_mediums = pcp_handler.GetDiscoveryMediums(client_.get());
 
   EXPECT_CALL(pcp_handler, ConnectImpl)
@@ -1650,7 +1650,6 @@ TEST_P(BasePcpHandlerTest, RequestConnection_ConnectImplFailure) {
   EXPECT_CALL(pcp_handler, GetStrategy)
       .WillRepeatedly(Return(Strategy::kP2pCluster));
   // Simulate successful discovery.
-  auto encryption_runner = std::make_unique<EncryptionRunner>();
   auto allowed_mediums = pcp_handler.GetDiscoveryMediums(client_.get());
 
   EXPECT_CALL(pcp_handler, ConnectImpl)
@@ -3384,9 +3383,9 @@ TEST_F(BasePcpHandlerTest,
       CreateConnectionRequestFrame(kEndpointId, kSameNonce));
 
   ClientProxy remote_client_1;
-  EncryptionRunner remote_crypto_1;
-  remote_crypto_1.StartClient(&remote_client_1, std::string(kEndpointId),
-                              client_channel_1, {});
+  ClientEncryptionRunner remote_crypto_1;
+  remote_crypto_1.Start(remote_client_1.GetClientId(), std::string(kEndpointId),
+                        client_channel_1, {});
 
   EXPECT_TRUE(pcp_handler
                   .OnIncomingConnection(
@@ -3464,9 +3463,9 @@ TEST_F(BasePcpHandlerTest,
       CreateConnectionRequestFrame(kEndpointId, kLowerNonce));
 
   ClientProxy remote_client_1;
-  EncryptionRunner remote_crypto_1;
-  remote_crypto_1.StartClient(&remote_client_1, std::string(kEndpointId),
-                              client_channel_1, {});
+  ClientEncryptionRunner remote_crypto_1;
+  remote_crypto_1.Start(remote_client_1.GetClientId(), std::string(kEndpointId),
+                        client_channel_1, {});
 
   ASSERT_TRUE(pcp_handler
                   .OnIncomingConnection(
@@ -3548,9 +3547,9 @@ TEST_F(BasePcpHandlerTest,
       CreateConnectionRequestFrame(kEndpointId, kHigherNonce));
 
   ClientProxy remote_client_1;
-  EncryptionRunner remote_crypto_1;
-  remote_crypto_1.StartClient(&remote_client_1, std::string(kEndpointId),
-                              client_channel_1, {});
+  ClientEncryptionRunner remote_crypto_1;
+  remote_crypto_1.Start(remote_client_1.GetClientId(), std::string(kEndpointId),
+                        client_channel_1, {});
 
   ASSERT_TRUE(pcp_handler
                   .OnIncomingConnection(
@@ -3732,6 +3731,48 @@ TEST_F(BasePcpHandlerTest,
   RequestConnectionWithNullChannel(
       OperationResultCode::CONNECTIVITY_BT_CLIENT_SOCKET_CREATION_FAILURE);
   ASSERT_TRUE(attempt_logged.WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
+TEST_F(BasePcpHandlerTest, ShutdownUnblocksStalledEncryptionHandshake) {
+  env_.Start();
+  absl::Cleanup env_stop = [this] { env_.Stop(); };
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  auto pcp_handler = std::make_unique<MockPcpHandler>(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartAdvertising(client_.get(), pcp_handler.get(), allowed);
+  EXPECT_CALL(*pcp_handler, CanReceiveIncomingConnection)
+      .WillRepeatedly(Return(true));
+
+  auto channel_pair =
+      SetupConnection(Medium::BLUETOOTH, /*drop_first_write=*/false);
+  std::shared_ptr<MockEndpointChannel> client_channel =
+      std::move(channel_pair.first);
+  auto& server_channel = channel_pair.second;
+  MockEndpointChannel* server_channel_ptr = server_channel.get();
+
+  // Send only the connection request frame so the server handshake blocks
+  // waiting for UKEY2 Message 1.
+  client_channel->Write(CreateConnectionRequestFrame("ABCD", /*nonce=*/100));
+
+  EXPECT_CALL(*server_channel_ptr, CloseImpl()).Times(AtLeast(1));
+  ASSERT_TRUE(pcp_handler
+                  ->OnIncomingConnection(
+                      client_.get(), ByteArray("remote_endpoint_name"),
+                      std::move(server_channel), Medium::BLUETOOTH,
+                      NearbyDevice::Type::kConnectionsDevice)
+                  .Ok());
+
+  absl::Time start_time = absl::Now();
+  bwu.Shutdown();
+  pcp_handler.reset();
+  // Teardown should close the channel and unblock the handshake immediately
+  // rather than waiting for the 15s UKEY2 timeout.
+  EXPECT_LT(absl::Now() - start_time, absl::Seconds(5));
+  client_channel->Close();
 }
 
 }  // namespace
