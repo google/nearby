@@ -5,7 +5,7 @@ bazel_dep(name = "rules_rust", version = "0.69.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "abseil-cpp", version = "20260817.0")
 bazel_dep(name = "gloop", version = "20261006.rc1")
-bazel_dep(name = "protobuf", version = "36.0.bcr.1")
+bazel_dep(name = "protobuf", version = "37.0")
 bazel_dep(name = "googletest", version = "1.18.0")
 bazel_dep(name = "boringssl", version = "0.20260413.0")
 
