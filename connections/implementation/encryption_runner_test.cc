@@ -20,6 +20,7 @@
 #include <string>
 
 #include "gtest/gtest.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -30,6 +31,7 @@
 #include "internal/platform/exception.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/input_stream.h"
+#include "internal/platform/medium_environment.h"
 #include "internal/platform/output_stream.h"
 #include "internal/platform/pipe.h"
 #include "proto/connections_enums.pb.h"
@@ -45,10 +47,14 @@ constexpr securegcm::UKey2Handshake::HandshakeCipher kCipher =
 
 class FakeEndpointChannel : public EndpointChannel {
  public:
-  FakeEndpointChannel(InputStream* in, OutputStream* out)
-      : in_(in), out_(out) {}
+  FakeEndpointChannel(InputStream* in, OutputStream* out,
+                      absl::Notification* read_started = nullptr)
+      : in_(in), out_(out), read_started_(read_started) {}
   ExceptionOr<ByteArray> Read() override {
     read_timestamp_ = SystemClock::ElapsedRealtime();
+    if (read_started_ != nullptr && !read_started_->HasBeenNotified()) {
+      read_started_->Notify();
+    }
     return in_ ? in_->Read(kChunkSize) : ExceptionOr<ByteArray>{Exception::kIo};
   }
 
@@ -111,6 +117,7 @@ class FakeEndpointChannel : public EndpointChannel {
  private:
   InputStream* in_ = nullptr;
   OutputStream* out_ = nullptr;
+  absl::Notification* read_started_ = nullptr;
   absl::Time read_timestamp_ = absl::InfinitePast();
   absl::Time write_timestamp_ = absl::InfinitePast();
   mutable uint32_t next_keep_alive_seq_no_ = 0;
@@ -118,8 +125,10 @@ class FakeEndpointChannel : public EndpointChannel {
 };
 
 struct User {
-  User(InputStream* reader, OutputStream* writer)
-      : channel(std::make_shared<FakeEndpointChannel>(reader, writer)) {}
+  User(InputStream* reader, OutputStream* writer,
+       absl::Notification* read_started = nullptr)
+      : channel(std::make_shared<FakeEndpointChannel>(reader, writer,
+                                                      read_started)) {}
 
   std::shared_ptr<FakeEndpointChannel> channel;
   ClientProxy client;
@@ -425,6 +434,84 @@ TEST(EncryptionRunnerTest, ClientSendsGarbageMessage3) {
   auto alert = from_server_to_client.first->Read(kChunkSize);
   EXPECT_TRUE(alert.ok());
   EXPECT_TRUE(alert.result().Empty());
+}
+
+TEST(EncryptionRunnerTest, ServerTimesOut) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto from_server_to_client = CreatePipe();
+  auto from_client_to_server = CreatePipe();
+  absl::Notification read_started;
+  User user_a(/*reader=*/from_client_to_server.first.get(),
+              /*writer=*/from_server_to_client.second.get(), &read_started);
+  Response response;
+
+  user_a.crypto.StartServer(
+      &user_a.client, "endpoint_id", user_a.channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.server_status = Response::Status::kDone;
+                response.server_done.Notify();
+              },
+          .on_failure_cb =
+              [&response](const std::string& endpoint_id) {
+                response.server_status = Response::Status::kFailed;
+                response.server_done.Notify();
+              },
+      });
+
+  ASSERT_TRUE(
+      read_started.WaitForNotificationWithTimeout(absl::Milliseconds(5000)));
+  env.FastForward(absl::Seconds(15));
+
+  ASSERT_TRUE(response.server_done.WaitForNotificationWithTimeout(
+      absl::Milliseconds(5000)));
+  EXPECT_EQ(response.server_status, Response::Status::kFailed);
+}
+
+TEST(EncryptionRunnerTest, ClientTimesOut) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto from_server_to_client = CreatePipe();
+  auto from_client_to_server = CreatePipe();
+  absl::Notification read_started;
+  User user_b(/*reader=*/from_server_to_client.first.get(),
+              /*writer=*/from_client_to_server.second.get(), &read_started);
+  Response response;
+
+  user_b.crypto.StartClient(
+      &user_b.client, "endpoint_id", user_b.channel,
+      {
+          .on_success_cb =
+              [&response](const std::string& endpoint_id,
+                          std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                          const std::string& auth_token,
+                          const ByteArray& raw_auth_token) {
+                response.client_status = Response::Status::kDone;
+                response.client_done.Notify();
+              },
+          .on_failure_cb =
+              [&response](const std::string& endpoint_id) {
+                response.client_status = Response::Status::kFailed;
+                response.client_done.Notify();
+              },
+      });
+
+  ASSERT_TRUE(
+      read_started.WaitForNotificationWithTimeout(absl::Milliseconds(5000)));
+  env.FastForward(absl::Seconds(15));
+
+  ASSERT_TRUE(response.client_done.WaitForNotificationWithTimeout(
+      absl::Milliseconds(5000)));
+  EXPECT_EQ(response.client_status, Response::Status::kFailed);
 }
 
 }  // namespace

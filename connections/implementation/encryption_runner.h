@@ -24,7 +24,6 @@
 #include "connections/implementation/endpoint_channel.h"
 #include "internal/platform/atomic_boolean.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
 
 namespace nearby {
@@ -75,7 +74,10 @@ class EncryptionRunner {
 
  private:
   AtomicBoolean is_stopped_{false};
-  ScheduledExecutor alarm_executor_;
+  // `client_executor_` and `server_executor_` must be shut down (and destroyed)
+  // before `alarm_executor_` because their runnables schedule `ThreadTimer`s on
+  // `alarm_executor_`.
+  SingleThreadExecutor alarm_executor_;
   SingleThreadExecutor server_executor_;
   SingleThreadExecutor client_executor_;
 };
