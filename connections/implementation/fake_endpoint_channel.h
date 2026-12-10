@@ -48,6 +48,9 @@ class FakeEndpointChannel : public EndpointChannel {
     read_timestamp_ = SystemClock::ElapsedRealtime();
     return read_output_;
   }
+  ExceptionOr<ByteArray> ReadWithTimeout(absl::Duration timeout) override {
+    return Read();
+  }
   Exception Write(absl::string_view data)
       ABSL_LOCKS_EXCLUDED(write_mutex_) override {
     write_timestamp_ = SystemClock::ElapsedRealtime();
