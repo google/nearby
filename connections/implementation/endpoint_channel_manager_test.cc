@@ -15,6 +15,7 @@
 #include "connections/implementation/endpoint_channel_manager.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -52,6 +53,8 @@ using ::nearby::analytics::SafeDisconnectionResult;
 using EncryptionContext = BaseEndpointChannel::EncryptionContext;
 
 constexpr size_t kChunkSize = 64 * 1024;
+constexpr std::int64_t kClientIdA = 1;
+constexpr std::int64_t kClientIdB = 2;
 constexpr absl::string_view kEndpointId = "EndpointId";
 constexpr absl::string_view kMonitorA = "MonitorA";
 constexpr absl::string_view kMonitorB = "MonitorB";
@@ -116,53 +119,47 @@ DoDhKeyExchange(std::shared_ptr<EndpointChannel> channel_a,
   std::unique_ptr<EncryptionContext> context_b;
   EncryptionRunner crypto_a;
   EncryptionRunner crypto_b;
-  ClientProxy proxy_a;
-  ClientProxy proxy_b;
   auto latch_a = std::make_shared<absl::Notification>();
   auto latch_b = std::make_shared<absl::Notification>();
   crypto_a.StartClient(
-      &proxy_a, std::string(kEndpointId), channel_a,
+      kClientIdA, std::string(kEndpointId), channel_a,
       {
-          .on_success_cb =
-              [latch_a, &context_a](
-                  const std::string& endpoint_id,
-                  std::unique_ptr<securegcm::UKey2Handshake> ukey2,
-                  const std::string& auth_token,
-                  const ByteArray& raw_auth_token) {
-                LOG(INFO) << "client-A side key negotiation done";
-                EXPECT_TRUE(ukey2->VerifyHandshake());
-                auto context = ukey2->ToConnectionContext();
-                EXPECT_NE(context, nullptr);
-                context_a = std::move(context);
-                latch_a->Notify();
-              },
-          .on_failure_cb =
-              [latch_a](const std::string& endpoint_id) {
-                LOG(INFO) << "client-A side key negotiation failed";
-                latch_a->Notify();
-              },
+          .on_success_cb = [latch_a, &context_a](
+                               const std::string& endpoint_id,
+                               std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                               const std::string& auth_token,
+                               const ByteArray& raw_auth_token) {
+            LOG(INFO) << "client-A side key negotiation done";
+            EXPECT_TRUE(ukey2->VerifyHandshake());
+            auto context = ukey2->ToConnectionContext();
+            EXPECT_NE(context, nullptr);
+            context_a = std::move(context);
+            latch_a->Notify();
+          },
+          .on_failure_cb = [latch_a](const std::string& endpoint_id) {
+            LOG(INFO) << "client-A side key negotiation failed";
+            latch_a->Notify();
+          },
       });
   crypto_b.StartServer(
-      &proxy_b, std::string(kEndpointId), channel_b,
+      kClientIdB, std::string(kEndpointId), channel_b,
       {
-          .on_success_cb =
-              [latch_b, &context_b](
-                  const std::string& endpoint_id,
-                  std::unique_ptr<securegcm::UKey2Handshake> ukey2,
-                  const std::string& auth_token,
-                  const ByteArray& raw_auth_token) {
-                LOG(INFO) << "client-B side key negotiation done";
-                EXPECT_TRUE(ukey2->VerifyHandshake());
-                auto context = ukey2->ToConnectionContext();
-                EXPECT_NE(context, nullptr);
-                context_b = std::move(context);
-                latch_b->Notify();
-              },
-          .on_failure_cb =
-              [latch_b](const std::string& endpoint_id) {
-                LOG(INFO) << "client-B side key negotiation failed";
-                latch_b->Notify();
-              },
+          .on_success_cb = [latch_b, &context_b](
+                               const std::string& endpoint_id,
+                               std::unique_ptr<securegcm::UKey2Handshake> ukey2,
+                               const std::string& auth_token,
+                               const ByteArray& raw_auth_token) {
+            LOG(INFO) << "client-B side key negotiation done";
+            EXPECT_TRUE(ukey2->VerifyHandshake());
+            auto context = ukey2->ToConnectionContext();
+            EXPECT_NE(context, nullptr);
+            context_b = std::move(context);
+            latch_b->Notify();
+          },
+          .on_failure_cb = [latch_b](const std::string& endpoint_id) {
+            LOG(INFO) << "client-B side key negotiation failed";
+            latch_b->Notify();
+          },
       });
   EXPECT_TRUE(
       latch_a->WaitForNotificationWithTimeout(absl::Milliseconds(5000)));

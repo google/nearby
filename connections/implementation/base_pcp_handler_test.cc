@@ -826,12 +826,10 @@ class BasePcpHandlerTest
               MockContext{flag},
           }));
     }
-    auto other_client = std::make_unique<ClientProxy>();
-
     // Run peer crypto in advance, if channel_b is provided.
     // Otherwise stay in not-encrypted state.
     if (channel_b != nullptr) {
-      encryption_runner->StartServer(other_client.get(), endpoint_id, channel_b,
+      encryption_runner->StartServer(/*client_id=*/1, endpoint_id, channel_b,
                                      {});
     }
     EXPECT_EQ(pcp_handler->RequestConnection(client, endpoint_id, info,
@@ -906,13 +904,11 @@ class BasePcpHandlerTest
               MockContext{flag},
           }));
     }
-    auto other_client = std::make_unique<ClientProxy>();
-
     // Run peer crypto in advance, if channel_b is provided.
     // Otherwise stay in not-encrypted state.
     if (channel_b != nullptr) {
       encryption_runner->StartServer(
-          other_client.get(), remote_device.GetEndpointId(), channel_b, {});
+          /*client_id=*/1, remote_device.GetEndpointId(), channel_b, {});
     }
     EXPECT_EQ(pcp_handler->RequestConnectionV3(client, remote_device, info,
                                                connection_options),
@@ -986,12 +982,10 @@ class BasePcpHandlerTest
               MockContext{flag},
           }));
     }
-    auto other_client = std::make_unique<ClientProxy>();
-
     // Run peer crypto in advance, if channel_b is provided.
     // Otherwise stay in not-encrypted state.
     if (channel_b != nullptr) {
-      encryption_runner->StartServer(other_client.get(), endpoint_id, channel_b,
+      encryption_runner->StartServer(/*client_id=*/1, endpoint_id, channel_b,
                                      {});
     }
     EXPECT_EQ(pcp_handler->RequestConnection(client, endpoint_id, info,
@@ -3436,9 +3430,8 @@ TEST_F(BasePcpHandlerTest,
   client_channel_1->Write(
       CreateConnectionRequestFrame(kEndpointId, kSameNonce));
 
-  ClientProxy remote_client_1;
   EncryptionRunner remote_crypto_1;
-  remote_crypto_1.StartClient(&remote_client_1, std::string(kEndpointId),
+  remote_crypto_1.StartClient(/*client_id=*/1, std::string(kEndpointId),
                               client_channel_1, {});
 
   EXPECT_TRUE(pcp_handler
@@ -3516,9 +3509,8 @@ TEST_F(BasePcpHandlerTest,
   client_channel_1->Write(
       CreateConnectionRequestFrame(kEndpointId, kLowerNonce));
 
-  ClientProxy remote_client_1;
   EncryptionRunner remote_crypto_1;
-  remote_crypto_1.StartClient(&remote_client_1, std::string(kEndpointId),
+  remote_crypto_1.StartClient(/*client_id=*/1, std::string(kEndpointId),
                               client_channel_1, {});
 
   ASSERT_TRUE(pcp_handler
@@ -3600,9 +3592,8 @@ TEST_F(BasePcpHandlerTest,
   client_channel_1->Write(
       CreateConnectionRequestFrame(kEndpointId, kHigherNonce));
 
-  ClientProxy remote_client_1;
   EncryptionRunner remote_crypto_1;
-  remote_crypto_1.StartClient(&remote_client_1, std::string(kEndpointId),
+  remote_crypto_1.StartClient(/*client_id=*/1, std::string(kEndpointId),
                               client_channel_1, {});
 
   ASSERT_TRUE(pcp_handler

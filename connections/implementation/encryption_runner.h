@@ -15,12 +15,12 @@
 #ifndef CORE_INTERNAL_ENCRYPTION_RUNNER_H_
 #define CORE_INTERNAL_ENCRYPTION_RUNNER_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
 #include "securegcm/ukey2_handshake.h"
 #include "absl/functional/any_invocable.h"
-#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "internal/platform/atomic_boolean.h"
 #include "internal/platform/byte_array.h"
@@ -61,11 +61,11 @@ class EncryptionRunner {
   };
 
   // @AnyThread
-  void StartServer(ClientProxy* client, const std::string& endpoint_id,
+  void StartServer(std::int64_t client_id, const std::string& endpoint_id,
                    std::shared_ptr<EndpointChannel> endpoint_channel,
                    ResultListener result_listener);
   // @AnyThread
-  void StartClient(ClientProxy* client, const std::string& endpoint_id,
+  void StartClient(std::int64_t client_id, const std::string& endpoint_id,
                    std::shared_ptr<EndpointChannel> endpoint_channel,
                    ResultListener result_listener);
 

@@ -359,6 +359,7 @@ cc_library(
         "//internal/platform/implementation:wifi_utils",
         "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -612,7 +613,6 @@ cc_test(
         "encryption_runner_test.cc",
     ],
     deps = [
-        ":client_proxy",
         ":endpoint_channel",
         ":internal",
         "//connections/implementation/analytics",

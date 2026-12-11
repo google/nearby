@@ -20,9 +20,10 @@
 #include <utility>
 
 #include "securegcm/ukey2_handshake.h"
+#include "absl/base/nullability.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "internal/platform/base64_utils.h"
 #include "internal/platform/byte_array.h"
@@ -69,7 +70,7 @@ bool HandleEncryptionSuccess(const std::string& endpoint_id,
 }
 
 void HandleEncryptionTimeout(
-    int64_t client_id, const std::string& endpoint_id,
+    std::int64_t client_id, absl::string_view endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel) {
   LOG(INFO) << "Timing out encryption for client " << client_id
             << " to endpoint_id=" << endpoint_id << " after "
@@ -79,11 +80,12 @@ void HandleEncryptionTimeout(
 
 class ServerRunnable final {
  public:
-  ServerRunnable(ClientProxy* client, SingleThreadExecutor* alarm_executor,
+  ServerRunnable(std::int64_t client_id,
+                 SingleThreadExecutor* absl_nonnull alarm_executor,
                  const std::string& endpoint_id,
                  std::shared_ptr<EndpointChannel> channel,
                  EncryptionRunner::ResultListener listener)
-      : client_(client),
+      : client_id_(client_id),
         alarm_executor_(alarm_executor),
         endpoint_id_(endpoint_id),
         weak_channel_(channel),
@@ -100,7 +102,7 @@ class ServerRunnable final {
     }
     ThreadTimer timeout_timer(
         *alarm_executor_, "EncryptionRunner.StartServer() timeout", kTimeout,
-        [client_id = client_->GetClientId(), endpoint_id = endpoint_id_,
+        [client_id = client_id_, endpoint_id = endpoint_id_,
          weak_channel = weak_channel_]() {
           if (auto channel = weak_channel.lock()) {
             HandleEncryptionTimeout(client_id, endpoint_id, channel);
@@ -210,14 +212,14 @@ class ServerRunnable final {
       std::shared_ptr<EndpointChannel> channel) const {
     Exception write_exception = channel->Write(*parse_result.alert_to_send);
     if (!write_exception.Ok()) {
-      LOG(WARNING) << "In StartServer(), client " << client_->GetClientId()
+      LOG(WARNING) << "In StartServer(), client " << client_id_
                    << " failed to pass the alert error message to endpoint(id="
                    << endpoint_id_ << ").";
     }
   }
 
-  ClientProxy* client_;
-  SingleThreadExecutor* alarm_executor_;
+  const std::int64_t client_id_;
+  SingleThreadExecutor* absl_nonnull const alarm_executor_;
   const std::string endpoint_id_;
   std::weak_ptr<EndpointChannel> weak_channel_;
   EncryptionRunner::ResultListener listener_;
@@ -225,11 +227,12 @@ class ServerRunnable final {
 
 class ClientRunnable final {
  public:
-  ClientRunnable(ClientProxy* client, SingleThreadExecutor* alarm_executor,
+  ClientRunnable(std::int64_t client_id,
+                 SingleThreadExecutor* absl_nonnull alarm_executor,
                  const std::string& endpoint_id,
                  std::shared_ptr<EndpointChannel> channel,
                  EncryptionRunner::ResultListener listener)
-      : client_(client),
+      : client_id_(client_id),
         alarm_executor_(alarm_executor),
         endpoint_id_(endpoint_id),
         weak_channel_(channel),
@@ -247,7 +250,7 @@ class ClientRunnable final {
 
     ThreadTimer timeout_timer(
         *alarm_executor_, "EncryptionRunner.StartClient() timeout", kTimeout,
-        [client_id = client_->GetClientId(), endpoint_id = endpoint_id_,
+        [client_id = client_id_, endpoint_id = endpoint_id_,
          weak_channel = weak_channel_]() {
           if (auto channel = weak_channel.lock()) {
             HandleEncryptionTimeout(client_id, endpoint_id, channel);
@@ -356,14 +359,14 @@ class ClientRunnable final {
       std::shared_ptr<EndpointChannel> channel) const {
     Exception write_exception = channel->Write(*parse_result.alert_to_send);
     if (!write_exception.Ok()) {
-      LOG(WARNING) << "In StartClient(), client " << client_->GetClientId()
+      LOG(WARNING) << "In StartClient(), client " << client_id_
                    << " failed to pass the alert error message to endpoint(id="
                    << endpoint_id_ << ").";
     }
   }
 
-  ClientProxy* client_;
-  SingleThreadExecutor* alarm_executor_;
+  const std::int64_t client_id_;
+  SingleThreadExecutor* absl_nonnull const alarm_executor_;
   const std::string endpoint_id_;
   std::weak_ptr<EndpointChannel> weak_channel_;
   EncryptionRunner::ResultListener listener_;
@@ -374,19 +377,19 @@ class ClientRunnable final {
 EncryptionRunner::~EncryptionRunner() { Shutdown(); }
 
 void EncryptionRunner::StartServer(
-    ClientProxy* client, const std::string& endpoint_id,
+    std::int64_t client_id, const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     EncryptionRunner::ResultListener listener) {
-  ServerRunnable runnable(client, &alarm_executor_, endpoint_id,
+  ServerRunnable runnable(client_id, &alarm_executor_, endpoint_id,
                           endpoint_channel, std::move(listener));
   server_executor_.Execute("encryption-server", std::move(runnable));
 }
 
 void EncryptionRunner::StartClient(
-    ClientProxy* client, const std::string& endpoint_id,
+    std::int64_t client_id, const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     EncryptionRunner::ResultListener listener) {
-  ClientRunnable runnable(client, &alarm_executor_, endpoint_id,
+  ClientRunnable runnable(client_id, &alarm_executor_, endpoint_id,
                           endpoint_channel, std::move(listener));
   client_executor_.Execute("encryption-client", std::move(runnable));
 }
