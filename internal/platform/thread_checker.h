@@ -15,7 +15,7 @@
 #ifndef THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_THREAD_CHECKER_H_
 #define THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_THREAD_CHECKER_H_
 
-#include "absl/base/attributes.h"
+#include "absl/base/thread_annotations.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/logging.h"
 
@@ -27,76 +27,37 @@
 #define NEARBY_DCHECK_IS_ON() 0
 #endif
 
-namespace nearby {
+namespace nearby::thread_checker_internal {
 
-// Verifies at runtime (when `DCHECK` is enabled) that code is currently
-// executing on a given `SingleThreadExecutor`.
+// Implementation detail of `NEARBY_DCHECK_ON_EXECUTOR`.
 //
-// Stores a non-owning reference to the executor; the `ThreadChecker` must not
-// outlive the `SingleThreadExecutor` passed to its constructor.
-//
-// When `DCHECK` is enabled, a failed check terminates the process and logs the
-// callsite file and line number. When `DCHECK` is disabled, all checks compile
-// to no-ops and do not evaluate `IsRunningOnExecutor()` or macro arguments.
-//
-// Prefer using the `NEARBY_DCHECK_ON_THREAD` or `NEARBY_DCHECK_ON_EXECUTOR`
-// macros so that the callsite's `__FILE__` and `__LINE__` are captured
-// automatically and arguments are not evaluated when `DCHECK` is disabled.
-class ThreadChecker {
- public:
-  explicit ThreadChecker(
-      const api::SingleThreadExecutor& executor ABSL_ATTRIBUTE_LIFETIME_BOUND)
-      : executor_(executor) {}
-  ThreadChecker(const ThreadChecker&) = delete;
-  ThreadChecker& operator=(const ThreadChecker&) = delete;
-
-  // Verifies that the calling thread is currently running on the bound
-  // executor, logging `file` and `line` on failure.
-  void Check(const char* file, int line) const { Check(executor_, file, line); }
-
-  // Verifies that the calling thread is currently running on `executor`,
-  // logging `file` and `line` on failure.
-  static void Check(const api::SingleThreadExecutor& executor, const char* file,
-                    int line) {
-    DCHECK(executor.IsRunningOnExecutor())
-        << "Not running on expected SingleThreadExecutor (called from "
-        << (file != nullptr ? file : "<unknown>") << ":" << line << ")";
-  }
-
- private:
-  const api::SingleThreadExecutor& executor_;
-};
-
-}  // namespace nearby
-
-// Verifies when `DCHECK` is enabled that the current thread is executing on the
-// `SingleThreadExecutor` bound to `checker`, logging the callsite file and
-// line number on failure. No-op when `DCHECK` is disabled.
+// Verifies at runtime (when `DCHECK` is enabled) that the calling thread is
+// currently running on `executor`, logging `file` and `line` on failure, and
+// asserts `executor` for Clang thread-safety analysis
+// (`ABSL_ASSERT_EXCLUSIVE_LOCK`).
+inline void CheckOnExecutor(const api::SingleThreadExecutor& executor,
+                            const char* file, int line)
+    ABSL_ASSERT_EXCLUSIVE_LOCK(executor) {
 #if NEARBY_DCHECK_IS_ON()
-#define NEARBY_DCHECK_ON_THREAD(checker) (checker).Check(__FILE__, __LINE__)
+  DCHECK(executor.IsRunningOnExecutor())
+      << "Not running on expected SingleThreadExecutor (called from "
+      << (file != nullptr ? file : "<unknown>") << ":" << line << ")";
 #else
-#define NEARBY_DCHECK_ON_THREAD(checker)       \
-  do {                                         \
-    if (false) {                               \
-      (checker).Check(__FILE__, __LINE__);     \
-    }                                          \
-  } while (false)
+  (void)executor;
+  (void)file;
+  (void)line;
 #endif
+}
+
+}  // namespace nearby::thread_checker_internal
 
 // Verifies when `DCHECK` is enabled that the current thread is executing on
 // `executor` (a `nearby::SingleThreadExecutor` or
 // `nearby::api::SingleThreadExecutor`), logging the callsite file and line
-// number on failure. No-op when `DCHECK` is disabled.
-#if NEARBY_DCHECK_IS_ON()
-#define NEARBY_DCHECK_ON_EXECUTOR(executor) \
-  ::nearby::ThreadChecker::Check((executor), __FILE__, __LINE__)
-#else
-#define NEARBY_DCHECK_ON_EXECUTOR(executor)                        \
-  do {                                                             \
-    if (false) {                                                   \
-      ::nearby::ThreadChecker::Check((executor), __FILE__, __LINE__); \
-    }                                                              \
-  } while (false)
-#endif
+// number on failure. No-op at runtime when `DCHECK` is disabled while still
+// asserting `executor` for Clang thread-safety analysis.
+#define NEARBY_DCHECK_ON_EXECUTOR(executor)                                \
+  ::nearby::thread_checker_internal::CheckOnExecutor((executor), __FILE__, \
+                                                     __LINE__)
 
 #endif  // THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_THREAD_CHECKER_H_

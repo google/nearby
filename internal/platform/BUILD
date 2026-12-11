@@ -598,6 +598,7 @@ cc_test(
         ":types",
         "//internal/platform/implementation:platform_impl",
         "//internal/platform/implementation:types",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",

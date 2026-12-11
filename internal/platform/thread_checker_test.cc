@@ -17,6 +17,7 @@
 #include <atomic>
 
 #include "gtest/gtest.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -51,11 +52,9 @@ class CountingFakeExecutor final : public api::SingleThreadExecutor {
 
 TEST(ThreadCheckerTest, SucceedsWhenRunningOnExecutor) {
   SingleThreadExecutor executor;
-  ThreadChecker checker(executor);
   absl::Notification done;
 
   ASSERT_TRUE(executor.Execute([&]() {
-    NEARBY_DCHECK_ON_THREAD(checker);
     NEARBY_DCHECK_ON_EXECUTOR(executor);
     done.Notify();
   }));
@@ -66,12 +65,49 @@ TEST(ThreadCheckerTest, SucceedsWhenRunningOnExecutor) {
 
 TEST(ThreadCheckerTest, SucceedsInsideDelayedExecute) {
   SingleThreadExecutor executor;
-  ThreadChecker checker(executor);
   absl::Notification done;
 
   ASSERT_TRUE(executor.DelayedExecute(absl::Milliseconds(10), [&]() {
-    NEARBY_DCHECK_ON_THREAD(checker);
     NEARBY_DCHECK_ON_EXECUTOR(executor);
+    done.Notify();
+  }));
+
+  EXPECT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  executor.Shutdown();
+}
+
+TEST(ThreadCheckerTest, SatisfiesThreadSafetyAnalysis) {
+  class GuardedState {
+   public:
+    explicit GuardedState(const api::SingleThreadExecutor& executor)
+        : executor_(executor) {}
+
+    void Update(int value) {
+      NEARBY_DCHECK_ON_EXECUTOR(executor_);
+      SetGuarded(value);
+    }
+
+    int Get() const {
+      NEARBY_DCHECK_ON_EXECUTOR(executor_);
+      return guarded_;
+    }
+
+   private:
+    void SetGuarded(int value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor_) {
+      guarded_ = value;
+    }
+
+    const api::SingleThreadExecutor& executor_;
+    int guarded_ ABSL_GUARDED_BY(executor_) = 0;
+  };
+
+  SingleThreadExecutor executor;
+  GuardedState state(executor);
+  absl::Notification done;
+
+  ASSERT_TRUE(executor.Execute([&]() {
+    state.Update(22);
+    EXPECT_EQ(state.Get(), 22);
     done.Notify();
   }));
 
@@ -81,11 +117,10 @@ TEST(ThreadCheckerTest, SucceedsInsideDelayedExecute) {
 
 #if NEARBY_DCHECK_IS_ON()
 TEST(ThreadCheckerDeathTest, FailsWhenNotRunningOnExecutor) {
-  const int expected_line = __LINE__ + 4;
+  const int expected_line = __LINE__ + 3;
   auto call_check = []() {
     SingleThreadExecutor executor;
-    ThreadChecker checker(executor);
-    NEARBY_DCHECK_ON_THREAD(checker);
+    NEARBY_DCHECK_ON_EXECUTOR(executor);
   };
 
   EXPECT_DEATH(call_check(),
@@ -110,35 +145,23 @@ TEST(ThreadCheckerDeathTest, FailsOnDifferentExecutor) {
 
 TEST(ThreadCheckerDeathTest, DirectCheckLogsProvidedFileAndLine) {
   CountingFakeExecutor fake_executor(/*is_running=*/false);
-  EXPECT_DEATH(ThreadChecker::Check(fake_executor, "custom_caller.cc", 4242),
+  EXPECT_DEATH(thread_checker_internal::CheckOnExecutor(
+                   fake_executor, "custom_caller.cc", 4242),
                "custom_caller\\.cc:4242");
 }
 
 TEST(ThreadCheckerDeathTest, HandlesNullFileName) {
   CountingFakeExecutor fake_executor(/*is_running=*/false);
-  EXPECT_DEATH(ThreadChecker::Check(fake_executor, nullptr, 123),
-               "<unknown>:123");
+  EXPECT_DEATH(
+      thread_checker_internal::CheckOnExecutor(fake_executor, nullptr, 123),
+      "<unknown>:123");
 }
 #else
 TEST(ThreadCheckerTest, IsNoOpWhenDcheckDisabled) {
   CountingFakeExecutor fake_executor(/*is_running=*/false);
-  ThreadChecker checker(fake_executor);
-  int checker_eval_count = 0;
-  int executor_eval_count = 0;
-  auto get_checker = [&]() -> const ThreadChecker& {
-    ++checker_eval_count;
-    return checker;
-  };
-  auto get_executor = [&]() -> const api::SingleThreadExecutor& {
-    ++executor_eval_count;
-    return fake_executor;
-  };
 
-  NEARBY_DCHECK_ON_THREAD(get_checker());
-  NEARBY_DCHECK_ON_EXECUTOR(get_executor());
+  NEARBY_DCHECK_ON_EXECUTOR(fake_executor);
 
-  EXPECT_EQ(checker_eval_count, 0);
-  EXPECT_EQ(executor_eval_count, 0);
   EXPECT_EQ(fake_executor.call_count(), 0);
 }
 #endif

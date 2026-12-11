@@ -15,6 +15,7 @@
 #ifndef PLATFORM_API_SINGLE_THREAD_EXECUTOR_H_
 #define PLATFORM_API_SINGLE_THREAD_EXECUTOR_H_
 
+#include "absl/base/thread_annotations.h"
 #include "absl/time/time.h"
 #include "internal/platform/implementation/executor.h"
 #include "internal/platform/runnable.h"
@@ -22,7 +23,7 @@
 namespace nearby::api {
 
 // An Executor that executes submitted and delayed tasks sequentially.
-class SingleThreadExecutor : public Executor {
+class ABSL_LOCKABLE SingleThreadExecutor : public Executor {
  public:
   ~SingleThreadExecutor() override = default;
 
