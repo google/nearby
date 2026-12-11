@@ -22,6 +22,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -38,6 +39,8 @@
 #include "internal/platform/input_stream.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/output_stream.h"
+#include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby::connections {
 
@@ -50,6 +53,70 @@ using ::location::nearby::proto::connections::DisconnectionReason;
 Exception WriteInt(OutputStream* writer, std::int32_t value) {
   return Base64Utils::WriteInt(writer, value);
 }
+
+// RAII guard that closes `channel` if not cancelled within `timeout`.
+// `CancelAndWait()` (also invoked by the destructor) prevents a not-yet-started
+// timeout callback from touching `channel` and blocks until any already-started
+// `Close()` callback completes.
+class ScopedChannelTimeout {
+ public:
+  ScopedChannelTimeout(SingleThreadExecutor& executor,
+                       BaseEndpointChannel* channel,
+                       absl::string_view operation_name, absl::Duration timeout)
+      : state_(std::make_shared<State>()),
+        timer_(executor, absl::StrCat("BaseEndpointChannel::", operation_name),
+               timeout,
+               [channel, operation_name = std::string(operation_name), timeout,
+                state = state_]() {
+                 {
+                   absl::MutexLock lock(state->mutex);
+                   if (state->cancelled) {
+                     return;
+                   }
+                   state->started = true;
+                 }
+                 LOG(WARNING)
+                     << operation_name << ": Timed out on "
+                     << channel->GetType() << " channel after "
+                     << absl::FormatDuration(timeout) << "; closing channel.";
+                 channel->Close();
+                 {
+                   absl::MutexLock lock(state->mutex);
+                   state->finished = true;
+                 }
+               }) {}
+  ScopedChannelTimeout(const ScopedChannelTimeout&) = delete;
+  ScopedChannelTimeout& operator=(const ScopedChannelTimeout&) = delete;
+  ~ScopedChannelTimeout() { CancelAndWait(); }
+
+  // Cancels the timeout if it has not started, or waits for an in-flight
+  // timeout callback to finish. Returns true if the timeout fired.
+  bool CancelAndWait() {
+    bool timed_out = false;
+    {
+      absl::MutexLock lock(state_->mutex);
+      if (state_->started) {
+        timed_out = true;
+        state_->mutex.Await(absl::Condition(&state_->finished));
+      } else {
+        state_->cancelled = true;
+      }
+    }
+    timer_.Cancel();
+    return timed_out;
+  }
+
+ private:
+  struct State {
+    absl::Mutex mutex;
+    bool cancelled ABSL_GUARDED_BY(mutex) = false;
+    bool started ABSL_GUARDED_BY(mutex) = false;
+    bool finished ABSL_GUARDED_BY(mutex) = false;
+  };
+
+  std::shared_ptr<State> state_;
+  ThreadTimer timer_;
+};
 
 }  // namespace
 
@@ -180,6 +247,25 @@ ExceptionOr<ByteArray> BaseEndpointChannel::Read() {
     last_read_timestamp_ = SystemClock::ElapsedRealtime();
   }
   return ExceptionOr<ByteArray>(result);
+}
+
+ExceptionOr<ByteArray> BaseEndpointChannel::ReadWithTimeout(
+    absl::Duration timeout) {
+  ScopedChannelTimeout timeout_guard(GetTimeoutExecutor(), this,
+                                     "ReadWithTimeout", timeout);
+  ExceptionOr<ByteArray> result = Read();
+  if (timeout_guard.CancelAndWait() && !result.ok()) {
+    return ExceptionOr<ByteArray>(Exception::kTimeout);
+  }
+  return result;
+}
+
+SingleThreadExecutor& BaseEndpointChannel::GetTimeoutExecutor() {
+  absl::MutexLock lock(timeout_executor_mutex_);
+  if (timeout_executor_ == nullptr) {
+    timeout_executor_ = std::make_unique<SingleThreadExecutor>();
+  }
+  return *timeout_executor_;
 }
 
 Exception BaseEndpointChannel::Write(absl::string_view data) {

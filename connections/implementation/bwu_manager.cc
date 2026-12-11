@@ -40,7 +40,9 @@
 #include "connections/medium_selector.h"
 #include "connections/strategy.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/platform/byte_array.h"
 #include "internal/platform/cancelable_alarm.h"
+#include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/implementation/system_clock.h"
@@ -1328,20 +1330,18 @@ bool BwuManager::ReadClientIntroductionFrame(
             << channel->GetName() << ", medium: "
             << location::nearby::proto::connections::Medium_Name(
                    channel->GetMedium());
-  CancelableAlarm timeout_alarm(
-      "BwuManager::ReadClientIntroductionFrame",
-      [channel]() {
-        LOG(ERROR) << "In BwuManager, failed to read the "
-                      "ClientIntroductionFrame after "
-                   << absl::FormatDuration(kReadClientIntroductionFrameTimeout)
-                   << ". Timing out and closing EndpointChannel "
-                   << channel->GetType();
-        channel->Close();
-      },
-      kReadClientIntroductionFrameTimeout, &alarm_executor_);
-  auto data = channel->Read();
-  timeout_alarm.Cancel();
-  if (!data.ok()) return false;
+  ExceptionOr<ByteArray> data =
+      channel->ReadWithTimeout(kReadClientIntroductionFrameTimeout);
+  if (!data.ok()) {
+    if (data.exception() == Exception::kTimeout) {
+      LOG(ERROR) << "In BwuManager, failed to read the "
+                    "ClientIntroductionFrame after "
+                 << absl::FormatDuration(kReadClientIntroductionFrameTimeout)
+                 << ". Timed out and closed EndpointChannel "
+                 << channel->GetType();
+    }
+    return false;
+  }
   auto transfer(parser::FromBytes(data.result().AsStringView()));
   if (!transfer.ok()) {
     LOG(ERROR) << "In ReadClientIntroductionFrame, attempted to read a "
@@ -1378,21 +1378,18 @@ bool BwuManager::ReadClientIntroductionAckFrame(EndpointChannel* channel) {
             << channel->GetName() << ", medium: "
             << location::nearby::proto::connections::Medium_Name(
                    channel->GetMedium());
-  CancelableAlarm timeout_alarm(
-      "BwuManager::ReadClientIntroductionAckFrame",
-      [channel]() {
-        LOG(ERROR)
-            << "In BwuManager, failed to read the ClientIntroductionAckFrame "
-               "after "
-            << absl::FormatDuration(kReadClientIntroductionFrameTimeout)
-            << ". Timing out and closing EndpointChannel "
-            << channel->GetType();
-        channel->Close();
-      },
-      kReadClientIntroductionFrameTimeout, &alarm_executor_);
-  auto data = channel->Read();
-  timeout_alarm.Cancel();
-  if (!data.ok()) return false;
+  ExceptionOr<ByteArray> data =
+      channel->ReadWithTimeout(kReadClientIntroductionFrameTimeout);
+  if (!data.ok()) {
+    if (data.exception() == Exception::kTimeout) {
+      LOG(ERROR) << "In BwuManager, failed to read the "
+                    "ClientIntroductionAckFrame after "
+                 << absl::FormatDuration(kReadClientIntroductionFrameTimeout)
+                 << ". Timed out and closed EndpointChannel "
+                 << channel->GetType();
+    }
+    return false;
+  }
   auto transfer(parser::FromBytes(data.result().AsStringView()));
   if (!transfer.ok()) return false;
   OfflineFrame frame = transfer.result();

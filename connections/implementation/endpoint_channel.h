@@ -37,6 +37,10 @@ class EndpointChannel {
   virtual ExceptionOr<ByteArray>
   Read() = 0;  // throws Exception::IO, Exception::INTERRUPTED
 
+  // Reads a message from the channel, closing the channel and returning
+  // `Exception::kTimeout` if the read does not complete within `timeout`.
+  virtual ExceptionOr<ByteArray> ReadWithTimeout(absl::Duration timeout) = 0;
+
   virtual Exception Write(absl::string_view data) = 0;  // throws Exception::IO
 
   // Closes this EndpointChannel, without tracking the closure in analytics.

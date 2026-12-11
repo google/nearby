@@ -3726,5 +3726,85 @@ TEST_F(
   EXPECT_EQ(result.written_frames, 1);
 }
 
+TEST_F(
+    BwuManagerTest,
+    OnIncomingConnectionClosesChannelWhenReadClientIntroductionFrameTimesOut) {
+  ReinitBwuManager(BooleanMediumSelector{.web_rtc = true});
+  FakeEndpointChannel* initial_channel = CreateInitialEndpoint(
+      &client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
+                                       Medium::WEB_RTC);
+
+  absl::Duration read_timeout = absl::ZeroDuration();
+  bool channel_closed = false;
+  auto upgraded_channel = std::make_unique<FakeEndpointChannel>(
+      Medium::WEB_RTC, std::string(kServiceIdA));
+  upgraded_channel->set_read_output(Exception::kTimeout);
+  upgraded_channel->set_on_read_with_timeout_callback(
+      [&read_timeout](absl::Duration timeout) { read_timeout = timeout; });
+  upgraded_channel->set_on_close_callback(
+      [&channel_closed]() { channel_closed = true; });
+
+  bwu_manager_->InvokeOnIncomingConnectionForTesting(
+      &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
+                    std::move(upgraded_channel)));
+
+  EXPECT_EQ(read_timeout, absl::Seconds(5));
+  EXPECT_TRUE(channel_closed);
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), initial_channel);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(
+    BwuManagerTest,
+    ProcessBwuPathAvailableEventFailsUpgradeWhenReadClientIntroductionAckFrameTimesOut) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_lan = true});
+  FakeEndpointChannel* initial_channel = CreateInitialEndpoint(
+      &client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
+
+  absl::Duration read_timeout = absl::ZeroDuration();
+  bool channel_closed = false;
+  fake_wifi_lan_bwu_handler_->set_on_create_channel_callback(
+      [&read_timeout, &channel_closed](FakeEndpointChannel* channel) {
+        channel->set_read_output(Exception::kTimeout);
+        channel->set_on_read_with_timeout_callback(
+            [&read_timeout](absl::Duration timeout) {
+              read_timeout = timeout;
+            });
+        channel->set_on_close_callback(
+            [&channel_closed]() { channel_closed = true; });
+      });
+
+  ExceptionOr<OfflineFrame> path_available =
+      parser::FromBytes(parser::ForBwuWifiLanPathAvailable(
+          {ServiceAddress{.address = {'A', 'B', 'C', 'D'}, .port = 1234}}));
+  ASSERT_TRUE(path_available.ok());
+  path_available.result()
+      .mutable_v1()
+      ->mutable_bandwidth_upgrade_negotiation()
+      ->mutable_upgrade_path_info()
+      ->set_supports_client_introduction_ack(true);
+
+  bwu_manager_->OnIncomingFrame(path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+
+  EXPECT_EQ(read_timeout, absl::Seconds(5));
+  EXPECT_TRUE(channel_closed);
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), initial_channel);
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> failure_frame =
+      parser::FromBytes(initial_channel->GetWrittenFrames()[0]);
+  ASSERT_TRUE(failure_frame.ok());
+  EXPECT_EQ(
+      failure_frame.result().v1().bandwidth_upgrade_negotiation().event_type(),
+      BandwidthUpgradeNegotiationFrame::UPGRADE_FAILURE);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
 }  // namespace
 }  // namespace nearby::connections
