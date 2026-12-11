@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -76,6 +77,7 @@
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/output_stream.h"
 #include "internal/platform/pipe.h"
+#include "internal/platform/thread_checker.h"
 #include "proto/connections_enums.pb.h"
 #include "proto/connections_enums.proto.h"
 
@@ -282,20 +284,63 @@ class MockPcpHandler : public BasePcpHandler {
   }
 
   // Mock adapters for protected non-virtual methods of a base class.
-  void OnEndpointFound(ClientProxy* client,
-                       std::shared_ptr<DiscoveredEndpoint> endpoint)
-      ABSL_NO_THREAD_SAFETY_ANALYSIS {
-    BasePcpHandler::OnEndpointFound(client, std::move(endpoint));
+  template <typename Fn>
+  auto RunSyncOnPcpHandlerThread(const std::string& name, Fn&& fn) {
+    using ReturnType = std::invoke_result_t<Fn&>;
+    if (GetPcpHandlerThread()->IsRunningOnExecutor()) {
+      return [&fn]() ABSL_NO_THREAD_SAFETY_ANALYSIS -> ReturnType {
+        return fn();
+      }();
+    }
+    absl::Notification done;
+    if constexpr (std::is_void_v<ReturnType>) {
+      if (RunOnPcpHandlerThread(
+              name, [this, &fn, &done]() RUN_ON_PCP_HANDLER_THREAD() {
+                NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+                fn();
+                done.Notify();
+              })) {
+        done.WaitForNotification();
+      }
+    } else {
+      ReturnType result{};
+      if (RunOnPcpHandlerThread(
+              name, [this, &fn, &result, &done]() RUN_ON_PCP_HANDLER_THREAD() {
+                NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+                result = fn();
+                done.Notify();
+              })) {
+        done.WaitForNotification();
+      }
+      return result;
+    }
   }
-  void OnEndpointLost(ClientProxy* client, const DiscoveredEndpoint& endpoint)
-      ABSL_NO_THREAD_SAFETY_ANALYSIS {
-    BasePcpHandler::OnEndpointLost(client, endpoint);
+
+  void OnEndpointFound(ClientProxy* client,
+                       std::shared_ptr<DiscoveredEndpoint> endpoint) {
+    RunSyncOnPcpHandlerThread(
+        "OnEndpointFound", [this, client, endpoint = std::move(endpoint)]()
+                               RUN_ON_PCP_HANDLER_THREAD() mutable {
+                                 BasePcpHandler::OnEndpointFound(
+                                     client, std::move(endpoint));
+                               });
+  }
+  void OnEndpointLost(ClientProxy* client, const DiscoveredEndpoint& endpoint) {
+    RunSyncOnPcpHandlerThread(
+        "OnEndpointLost",
+        [this, client, &endpoint]() RUN_ON_PCP_HANDLER_THREAD() {
+          BasePcpHandler::OnEndpointLost(client, endpoint);
+        });
   }
   void OnInstantLost(ClientProxy* client,
-                     std::shared_ptr<DiscoveredEndpoint> endpoint)
-      ABSL_NO_THREAD_SAFETY_ANALYSIS {
-    BasePcpHandler::OnInstantLost(client, endpoint->endpoint_id,
-                                  endpoint->endpoint_info);
+                     std::shared_ptr<DiscoveredEndpoint> endpoint) {
+    RunSyncOnPcpHandlerThread(
+        "OnInstantLost",
+        [this, client, endpoint = std::move(endpoint)]()
+            RUN_ON_PCP_HANDLER_THREAD() {
+              BasePcpHandler::OnInstantLost(client, endpoint->endpoint_id,
+                                            endpoint->endpoint_info);
+            });
   }
   bool HasDiscoveredEndpoint(absl::string_view endpoint_id) {
     return BasePcpHandler::HasDiscoveredEndpoint(endpoint_id);
@@ -400,12 +445,20 @@ class MockPcpHandler : public BasePcpHandler {
     BasePcpHandler::StripOutWifiHotspotMedium(connection_info);
   }
 
-  bool HasOutgoingConnections(ClientProxy* client) const override {
-    return BasePcpHandler::HasOutgoingConnections(client);
+  bool HasOutgoingConnectionsForTest(ClientProxy* client) {
+    return RunSyncOnPcpHandlerThread(
+        "HasOutgoingConnections",
+        [this, client]() RUN_ON_PCP_HANDLER_THREAD() {
+          return BasePcpHandler::HasOutgoingConnections(client);
+        });
   }
 
-  bool HasIncomingConnections(ClientProxy* client) const override {
-    return BasePcpHandler::HasIncomingConnections(client);
+  bool HasIncomingConnectionsForTest(ClientProxy* client) {
+    return RunSyncOnPcpHandlerThread(
+        "HasIncomingConnections",
+        [this, client]() RUN_ON_PCP_HANDLER_THREAD() {
+          return BasePcpHandler::HasIncomingConnections(client);
+        });
   }
 };
 
@@ -1354,8 +1407,8 @@ TEST_P(BasePcpHandlerTest, RequestConnectionChangesState) {
   RequestConnection("1234", std::move(channel_a), channel_b, client_.get(),
                     &pcp_handler, connect_medium);
   LOG(INFO) << "RequestConnection complete";
-  EXPECT_TRUE(pcp_handler.HasOutgoingConnections(client_.get()));
-  EXPECT_FALSE(pcp_handler.HasIncomingConnections(client_.get()));
+  EXPECT_TRUE(pcp_handler.HasOutgoingConnectionsForTest(client_.get()));
+  EXPECT_FALSE(pcp_handler.HasIncomingConnectionsForTest(client_.get()));
   channel_b->Close();
   bwu.Shutdown();
   pcp_handler.DisconnectFromEndpointManager();
@@ -2665,8 +2718,8 @@ TEST_F(BasePcpHandlerTest, TestDeviceFilterForConnectionsWithUnknown) {
                       std::move(channel_pair.second), Medium::BLUETOOTH,
                       NearbyDevice::Type::kConnectionsDevice)
                   .Ok());
-  EXPECT_TRUE(pcp_handler.HasIncomingConnections(client_.get()));
-  EXPECT_FALSE(pcp_handler.HasOutgoingConnections(client_.get()));
+  EXPECT_TRUE(pcp_handler.HasIncomingConnectionsForTest(client_.get()));
+  EXPECT_FALSE(pcp_handler.HasOutgoingConnectionsForTest(client_.get()));
   env_.Stop();
 }
 

@@ -26,6 +26,7 @@
 #include "connections/implementation/p2p_star_pcp_handler.h"
 #include "connections/implementation/pcp.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/platform/thread_checker.h"
 
 namespace nearby {
 namespace connections {
@@ -82,6 +83,7 @@ P2pPointToPointPcpHandler::GetConnectionMediumsByPriority() {
 
 bool P2pPointToPointPcpHandler::CanSendOutgoingConnection(
     ClientProxy* client) const {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   // For point to point, we can only send an outgoing connection while we have
   // no other connections.
   return !this->HasOutgoingConnections(client) &&
@@ -90,6 +92,7 @@ bool P2pPointToPointPcpHandler::CanSendOutgoingConnection(
 
 bool P2pPointToPointPcpHandler::CanReceiveIncomingConnection(
     ClientProxy* client) const {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   // For point to point, we can only receive an incoming connection while we
   // have no other connections.
   return !this->HasOutgoingConnections(client) &&

@@ -93,10 +93,12 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       ClientProxy* client, const std::string& service_id,
       const std::string& local_endpoint_id,
       const ByteArray& local_endpoint_info,
-      const AdvertisingOptions& advertising_options) override;
+      const AdvertisingOptions& advertising_options)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
-  Status StopAdvertisingImpl(ClientProxy* client) override;
+  Status StopAdvertisingImpl(ClientProxy* client)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
   BasePcpHandler::StartOperationResult StartDiscoveryImpl(
@@ -109,30 +111,33 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
-  Status InjectEndpointImpl(
-      ClientProxy* client, const std::string& service_id,
-      const OutOfBandConnectionMetadata& metadata) override;
+  Status InjectEndpointImpl(ClientProxy* client, const std::string& service_id,
+                            const OutOfBandConnectionMetadata& metadata)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
   BasePcpHandler::ConnectImplResult ConnectImpl(
-      ClientProxy* client,
-      BasePcpHandler::DiscoveredEndpoint* endpoint) override;
+      ClientProxy* client, BasePcpHandler::DiscoveredEndpoint* endpoint)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
   BasePcpHandler::StartOperationResult StartListeningForIncomingConnectionsImpl(
       ClientProxy* client_proxy, absl::string_view service_id,
       absl::string_view local_endpoint_id,
-      v3::ConnectionListeningOptions options) override;
+      v3::ConnectionListeningOptions options)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
-  void StopListeningForIncomingConnectionsImpl(ClientProxy* client) override;
+  void StopListeningForIncomingConnectionsImpl(ClientProxy* client)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
   BasePcpHandler::StartOperationResult UpdateAdvertisingOptionsImpl(
       ClientProxy* client, absl::string_view service_id,
       absl::string_view local_endpoint_id,
       absl::string_view local_endpoint_info,
-      const AdvertisingOptions& advertising_options) override;
+      const AdvertisingOptions& advertising_options)
+      RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
   BasePcpHandler::StartOperationResult UpdateDiscoveryOptionsImpl(

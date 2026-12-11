@@ -68,6 +68,7 @@
 #include "internal/platform/runnable.h"
 #include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
 namespace nearby {
@@ -325,11 +326,15 @@ class BasePcpHandler : public PcpHandler,
       NearbyDevice::Type listening_device_type)
       RUN_ON_PCP_HANDLER_THREAD();  // throws Exception::IO
 
-  virtual bool HasOutgoingConnections(ClientProxy* client) const;
-  virtual bool HasIncomingConnections(ClientProxy* client) const;
+  virtual bool HasOutgoingConnections(ClientProxy* client) const
+      RUN_ON_PCP_HANDLER_THREAD();
+  virtual bool HasIncomingConnections(ClientProxy* client) const
+      RUN_ON_PCP_HANDLER_THREAD();
 
-  virtual bool CanSendOutgoingConnection(ClientProxy* client) const;
-  virtual bool CanReceiveIncomingConnection(ClientProxy* client) const;
+  virtual bool CanSendOutgoingConnection(ClientProxy* client) const
+      RUN_ON_PCP_HANDLER_THREAD();
+  virtual bool CanReceiveIncomingConnection(ClientProxy* client) const
+      RUN_ON_PCP_HANDLER_THREAD();
 
   virtual StartOperationResult StartAdvertisingImpl(
       ClientProxy* client, const std::string& service_id,
@@ -424,7 +429,7 @@ class BasePcpHandler : public PcpHandler,
   std::vector<ConnectionInfoVariant> GetConnectionInfoFromResult(
       absl::string_view service_id, StartOperationResult result);
 
-  SingleThreadExecutor* GetPcpHandlerThread()
+  const SingleThreadExecutor* GetPcpHandlerThread() const
       ABSL_LOCK_RETURNED(serial_executor_) {
     return &serial_executor_;
   }
@@ -442,6 +447,7 @@ class BasePcpHandler : public PcpHandler,
 
   // Test only.
   int GetEndpointLostByMediumAlarmsCount() RUN_ON_PCP_HANDLER_THREAD() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
     return endpoint_lost_by_medium_alarms_.size();
   }
 
@@ -537,21 +543,24 @@ class BasePcpHandler : public PcpHandler,
       const std::string& endpoint_id,
       std::unique_ptr<securegcm::UKey2Handshake> ukey2,
       const std::string& auth_token, const ByteArray& raw_auth_token,
-      std::shared_ptr<EndpointChannel> endpoint_channel);
+      std::shared_ptr<EndpointChannel> endpoint_channel)
+      RUN_ON_PCP_HANDLER_THREAD();
   void OnEncryptionSuccessRunnableV3(
       const NearbyDevice& remote_device,
       std::unique_ptr<::securegcm::UKey2Handshake> ukey2,
       absl::string_view auth_token, const ByteArray& raw_auth_token,
       std::shared_ptr<EndpointChannel> endpoint_channel,
-      const NearbyDeviceProvider& device_provider);
+      const NearbyDeviceProvider& device_provider) RUN_ON_PCP_HANDLER_THREAD();
   void OnEncryptionFailureRunnable(
       const std::string& endpoint_id,
-      std::shared_ptr<EndpointChannel> endpoint_channel);
+      std::shared_ptr<EndpointChannel> endpoint_channel)
+      RUN_ON_PCP_HANDLER_THREAD();
   void RegisterDeviceAfterEncryptionSuccess(
       std::string_view endpoint_id,
       std::unique_ptr<::securegcm::UKey2Handshake> ukey2,
       std::string_view auth_token, const ByteArray& raw_auth_token,
-      BasePcpHandler::PendingConnectionInfo& pending_connection_info);
+      BasePcpHandler::PendingConnectionInfo& pending_connection_info)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   static Exception WriteConnectionRequestFrame(
       NearbyDevice::Type device_type, absl::string_view device_proto_bytes,
@@ -573,12 +582,14 @@ class BasePcpHandler : public PcpHandler,
   // happens when an incoming connection arrives while we have an outgoing
   // connection to the same endpoint and we need to stop one connection.
   bool BreakTie(ClientProxy* client, const std::string& endpoint_id,
-                std::int32_t incoming_nonce, EndpointChannel* channel);
+                std::int32_t incoming_nonce, EndpointChannel* channel)
+      RUN_ON_PCP_HANDLER_THREAD();
   // We're not sure how far our outgoing connection has gotten. We may (or may
   // not) have called ClientProxy::OnConnectionInitiated. Therefore, we'll
   // call both preInit and preResult failures.
   void ProcessTieBreakLoss(ClientProxy* client, const std::string& endpoint_id,
-                           PendingConnectionInfo* pending_connection_info);
+                           PendingConnectionInfo* pending_connection_info)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   // Returns true if the bluetooth endpoint based on remote bluetooth mac
   // address is created and appended into discovered_endpoints_ with key
@@ -586,16 +597,19 @@ class BasePcpHandler : public PcpHandler,
   bool AppendRemoteBluetoothMacAddressEndpoint(
       const std::string& endpoint_id, MacAddress remote_bluetooth_mac_address,
       const DiscoveryOptions& local_discovery_options)
-      ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_);
+      RUN_ON_PCP_HANDLER_THREAD()
+          ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_);
 
   Status VerifyConnectionRequest(const std::string& endpoint_id,
-                                 ClientProxy* client);
+                                 ClientProxy* client)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   // Returns true if the webrtc endpoint is created and appended into
   // discovered_endpoints_ with key endpoint_id.
   bool AppendWebRTCEndpoint(const std::string& endpoint_id,
                             const DiscoveryOptions& local_discovery_options)
-      ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_);
+      RUN_ON_PCP_HANDLER_THREAD()
+          ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_);
 
   void ProcessPreConnectionInitiationFailure(
       ClientProxy* client, Medium medium, const std::string& endpoint_id,
@@ -603,11 +617,12 @@ class BasePcpHandler : public PcpHandler,
       absl::Time start_time, Status status,
       location::nearby::proto::connections::OperationResultCode
           operation_result_code,
-      Future<Status>* result);
+      Future<Status>* result) RUN_ON_PCP_HANDLER_THREAD();
   void ProcessPreConnectionResultFailure(ClientProxy* client,
                                          const std::string& endpoint_id,
                                          bool should_call_disconnect_endpoint,
-                                         const DisconnectionReason& reason);
+                                         const DisconnectionReason& reason)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   // Called when either side accepts/rejects the connection, but only takes
   // effect after both have accepted or one side has rejected.
@@ -620,7 +635,8 @@ class BasePcpHandler : public PcpHandler,
   // delay (because they will also close the connection).
   void EvaluateConnectionResult(ClientProxy* client,
                                 const std::string& endpoint_id,
-                                bool can_close_immediately);
+                                bool can_close_immediately)
+      RUN_ON_PCP_HANDLER_THREAD();
 
   ExceptionOr<location::nearby::connections::OfflineFrame>
   ReadConnectionRequestFrame(EndpointChannel* channel);
@@ -689,7 +705,8 @@ class BasePcpHandler : public PcpHandler,
   // both sides to accept before allowing payloads through. Once the fate of
   // the connection is decided (either accepted or rejected), it should be
   // removed from this map.
-  absl::flat_hash_map<std::string, PendingConnectionInfo> pending_connections_;
+  absl::flat_hash_map<std::string, PendingConnectionInfo> pending_connections_
+      ABSL_GUARDED_BY(GetPcpHandlerThread());
   // A map of endpoint id -> DiscoveredEndpoint.
   absl::btree_multimap<std::string, std::shared_ptr<DiscoveredEndpoint>>
       discovered_endpoints_ ABSL_GUARDED_BY(discovered_endpoint_mutex_);
@@ -700,11 +717,12 @@ class BasePcpHandler : public PcpHandler,
   // as it's no longer needed), but this alarm is the fallback in case that
   // doesn't happen.
   absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
-      pending_alarms_;
+      pending_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // The active ClientProxy's connection lifecycle listener. Non-null while
   // advertising.
-  ConnectionListener advertising_listener_;
+  ConnectionListener advertising_listener_
+      ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // Mapping from endpoint_id -> CancelableAlarm for triggering endpoint loss
   // while discovery options are updated.

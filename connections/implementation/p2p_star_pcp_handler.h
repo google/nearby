@@ -17,6 +17,7 @@
 
 #include <vector>
 
+#include "connections/implementation/base_pcp_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel_manager.h"
 #include "connections/implementation/endpoint_manager.h"
@@ -48,8 +49,10 @@ class P2pStarPcpHandler : public P2pClusterPcpHandler {
   location::nearby::proto::connections::Medium GetDefaultUpgradeMedium()
       override;
 
-  bool CanSendOutgoingConnection(ClientProxy* client) const override;
-  bool CanReceiveIncomingConnection(ClientProxy* client) const override;
+  bool CanSendOutgoingConnection(ClientProxy* client) const
+      RUN_ON_PCP_HANDLER_THREAD() override;
+  bool CanReceiveIncomingConnection(ClientProxy* client) const
+      RUN_ON_PCP_HANDLER_THREAD() override;
 };
 
 }  // namespace connections

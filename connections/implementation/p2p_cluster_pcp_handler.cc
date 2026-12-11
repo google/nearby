@@ -75,6 +75,7 @@
 #include "internal/platform/mac_address.h"
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/os_name.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/types.h"
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
@@ -179,6 +180,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
     ClientProxy* client, const std::string& service_id,
     const std::string& local_endpoint_id, const ByteArray& local_endpoint_info,
     const AdvertisingOptions& advertising_options) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   std::vector<Medium> mediums_started_successfully;
   std::vector<OperationResultWithMedium> operation_result_with_mediums;
 
@@ -336,6 +338,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
 }
 
 Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   if (client->GetClientId() == bluetooth_classic_advertiser_client_id_) {
     bluetooth_medium_.TurnOffDiscoverability();
     if (api::ImplementationPlatform::GetCurrentOS() == api::OSName::kChromeOS ||
@@ -536,6 +539,7 @@ bool P2pClusterPcpHandler::RetireBluetoothEndpoints(
     ClientProxy* client, absl::string_view service_id, MacAddress mac_address,
     std::uintptr_t device_identity, BluetoothEndpointRetirementScope scope,
     absl::string_view reason) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   if (!mac_address.IsSet() && device_identity == 0) {
     return false;
   }
@@ -1140,6 +1144,7 @@ void P2pClusterPcpHandler::WifiLanServiceLostHandler(
 BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
     ClientProxy* client, const std::string& service_id,
     const DiscoveryOptions& discovery_options) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   // If this is an out-of-band connection, do not start actual discovery, since
   // this connection is intended to be completed via InjectEndpointImpl().
   if (discovery_options.is_out_of_band_connection) {
@@ -1264,6 +1269,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
 }
 
 Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   wifi_lan_medium_.StopDiscovery(client->GetDiscoveryServiceId());
   if (NearbyFlags::GetInstance().GetBoolFlag(
           config_package_nearby::nearby_connections_feature::
@@ -1298,6 +1304,7 @@ Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
 Status P2pClusterPcpHandler::InjectEndpointImpl(
     ClientProxy* client, const std::string& service_id,
     const OutOfBandConnectionMetadata& metadata) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   switch (metadata.medium) {
     case BLUETOOTH:
       return InjectBluetoothEndpoint(client, service_id, metadata);
@@ -1312,6 +1319,7 @@ Status P2pClusterPcpHandler::InjectEndpointImpl(
 
 BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::ConnectImpl(
     ClientProxy* client, BasePcpHandler::DiscoveredEndpoint* endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   if (!endpoint) {
     return BasePcpHandler::ConnectImplResult{
         .status = {Status::kError},
@@ -1371,6 +1379,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
     ClientProxy* client_proxy, absl::string_view service_id,
     absl::string_view local_endpoint_id,
     v3::ConnectionListeningOptions options) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
   std::vector<Medium> started_mediums;
@@ -1527,6 +1536,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
 
 void P2pClusterPcpHandler::StopListeningForIncomingConnectionsImpl(
     ClientProxy* client) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   if (wifi_lan_medium_.IsAcceptingConnections(
           client->GetListeningForIncomingConnectionsServiceId())) {
     if (!wifi_lan_medium_.StopAcceptingConnections(
@@ -1564,6 +1574,7 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
     ClientProxy* client, absl::string_view service_id,
     absl::string_view local_endpoint_id, absl::string_view local_endpoint_info,
     const AdvertisingOptions& advertising_options) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   AdvertisingOptions old_options = client->GetAdvertisingOptions();
   bool needs_restart = old_options.low_power != advertising_options.low_power;
   // ble
@@ -1807,6 +1818,7 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
     ClientProxy* client, absl::string_view service_id,
     absl::string_view local_endpoint_id, absl::string_view local_endpoint_info,
     const DiscoveryOptions& discovery_options) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   DiscoveryOptions old_options = client->GetDiscoveryOptions();
   bool needs_restart = old_options.low_power != discovery_options.low_power;
   // ble

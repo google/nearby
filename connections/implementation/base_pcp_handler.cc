@@ -84,6 +84,7 @@
 #include "internal/platform/mac_address.h"
 #include "internal/platform/prng.h"
 #include "internal/platform/runnable.h"
+#include "internal/platform/thread_checker.h"
 #include "internal/platform/wifi.h"
 #include "internal/platform/wifi_aware_connection_info.h"
 #include "internal/platform/wifi_lan_connection_info.h"
@@ -759,6 +760,7 @@ void BasePcpHandler::OnEncryptionSuccessRunnableV3(
     absl::string_view auth_token, const ByteArray& raw_auth_token,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     const NearbyDeviceProvider& device_provider) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // Quick fail if we've been removed from pending connections while we were
   // busy running UKEY2.
   // TODO(b/316421187): Add test coverage
@@ -835,6 +837,7 @@ void BasePcpHandler::OnEncryptionSuccessRunnable(
     const std::string& endpoint_id, std::unique_ptr<UKey2Handshake> ukey2,
     const std::string& auth_token, const ByteArray& raw_auth_token,
     std::shared_ptr<EndpointChannel> endpoint_channel) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // Quick fail if we've been removed from pending connections while we were
   // busy running UKEY2.
   // TODO(b/316421187): Add test coverage
@@ -877,6 +880,7 @@ void BasePcpHandler::RegisterDeviceAfterEncryptionSuccess(
     std::string_view endpoint_id, std::unique_ptr<UKey2Handshake> ukey2,
     std::string_view auth_token, const ByteArray& raw_auth_token,
     BasePcpHandler::PendingConnectionInfo& pending_connection_info) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   pending_connection_info.SetCryptoContext(std::move(ukey2));
   pending_connection_info.connection_token =
       GetHashedConnectionToken(raw_auth_token);
@@ -919,6 +923,7 @@ void BasePcpHandler::RegisterDeviceAfterEncryptionSuccess(
 void BasePcpHandler::OnEncryptionFailureRunnable(
     const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   auto it = pending_connections_.find(endpoint_id);
   if (it == pending_connections_.end()) {
     LOG(INFO)
@@ -1486,6 +1491,7 @@ std::string GetEndpointLostByMediumAlarmKey(absl::string_view endpoint_id,
 
 void BasePcpHandler::StartEndpointLostByMediumAlarms(
     ClientProxy* client, location::nearby::proto::connections::Medium medium) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   auto discovered_endpoints_medium = GetDiscoveredEndpoints(medium);
   for (const auto* discovered_endpoint : discovered_endpoints_medium) {
     std::string endpoint_id = discovered_endpoint->endpoint_id;
@@ -1517,6 +1523,7 @@ void BasePcpHandler::StartEndpointLostByMediumAlarms(
 void BasePcpHandler::StopEndpointLostByMediumAlarm(
     absl::string_view endpoint_id,
     location::nearby::proto::connections::Medium medium) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   std::string key = GetEndpointLostByMediumAlarmKey(endpoint_id, medium);
   if (endpoint_lost_by_medium_alarms_.contains(key)) {
     endpoint_lost_by_medium_alarms_[key]->Cancel();
@@ -1551,6 +1558,7 @@ void BasePcpHandler::StripOutWifiHotspotMedium(
 }
 
 bool BasePcpHandler::HasOutgoingConnections(ClientProxy* client) const {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   for (const auto& item : pending_connections_) {
     auto& connection = item.second;
     if (!connection.is_incoming) {
@@ -1561,6 +1569,7 @@ bool BasePcpHandler::HasOutgoingConnections(ClientProxy* client) const {
 }
 
 bool BasePcpHandler::HasIncomingConnections(ClientProxy* client) const {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   for (const auto& item : pending_connections_) {
     auto& connection = item.second;
     if (connection.is_incoming) {
@@ -1571,10 +1580,12 @@ bool BasePcpHandler::HasIncomingConnections(ClientProxy* client) const {
 }
 
 bool BasePcpHandler::CanSendOutgoingConnection(ClientProxy* client) const {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   return true;
 }
 
 bool BasePcpHandler::CanReceiveIncomingConnection(ClientProxy* client) const {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   return true;
 }
 
@@ -1608,6 +1619,7 @@ void BasePcpHandler::ProcessPreConnectionInitiationFailure(
     EndpointChannel* channel, bool is_incoming, bool log_failure,
     absl::Time start_time, Status status,
     OperationResultCode operation_result_code, Future<Status>* result) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   if (channel != nullptr) {
     channel->Close();
   }
@@ -1630,6 +1642,7 @@ void BasePcpHandler::ProcessPreConnectionInitiationFailure(
 void BasePcpHandler::ProcessPreConnectionResultFailure(
     ClientProxy* client, const std::string& endpoint_id,
     bool should_call_disconnect_endpoint, const DisconnectionReason& reason) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   auto item = pending_connections_.extract(endpoint_id);
   if (should_call_disconnect_endpoint) {
     endpoint_manager_->DiscardEndpoint(client, endpoint_id, reason);
@@ -1864,6 +1877,7 @@ BluetoothDevice BasePcpHandler::GetRemoteBluetoothDevice(
 
 void BasePcpHandler::OnEndpointFound(
     ClientProxy* client, std::shared_ptr<DiscoveredEndpoint> endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // Check if we've seen this endpoint ID before.
   std::string& endpoint_id = endpoint->endpoint_id;
   LOG(INFO) << "OnEndpointFound: id=" << endpoint_id << ", medium="
@@ -1939,6 +1953,7 @@ void BasePcpHandler::OnEndpointFound(
 
 void BasePcpHandler::OnEndpointLost(
     ClientProxy* client, const BasePcpHandler::DiscoveredEndpoint& endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // Look up the DiscoveredEndpoint we have in our cache.
   LOG(INFO) << "OnEndpointLost: id=" << endpoint.endpoint_id << " on medium="
             << location::nearby::proto::connections::Medium_Name(
@@ -1983,6 +1998,7 @@ void BasePcpHandler::OnEndpointLost(
 void BasePcpHandler::OnInstantLost(ClientProxy* client,
                                    const std::string& endpoint_id,
                                    const ByteArray& endpoint_info) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   LOG(INFO) << "OnInstantLost: id=" << endpoint_id;
   std::vector<BasePcpHandler::DiscoveredEndpoint*> discovered_endpoints =
       GetDiscoveredEndpoints(endpoint_id);
@@ -2101,6 +2117,7 @@ Exception BasePcpHandler::OnIncomingConnection(
     std::unique_ptr<EndpointChannel> channel,
     location::nearby::proto::connections::Medium medium,
     NearbyDevice::Type listening_device_type) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   absl::Time start_time = SystemClock::ElapsedRealtime();
 
   //  Fixes an NPE in ClientProxy.OnConnectionAccepted. The crash happened when
@@ -2323,6 +2340,7 @@ bool BasePcpHandler::BreakTie(ClientProxy* client,
                               const std::string& endpoint_id,
                               std::int32_t incoming_nonce,
                               EndpointChannel* endpoint_channel) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   auto it = pending_connections_.find(endpoint_id);
   if (it != pending_connections_.end()) {
     BasePcpHandler::PendingConnectionInfo& pending_connection_info = it->second;
@@ -2383,6 +2401,7 @@ bool BasePcpHandler::BreakTie(ClientProxy* client,
 
 Status BasePcpHandler::VerifyConnectionRequest(const std::string& endpoint_id,
                                                ClientProxy* client) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // If we already have a pending connection, then we shouldn't allow any
   // more outgoing connections to this endpoint.
   if (pending_connections_.count(endpoint_id)) {
@@ -2408,6 +2427,7 @@ Status BasePcpHandler::VerifyConnectionRequest(const std::string& endpoint_id,
 void BasePcpHandler::ProcessTieBreakLoss(
     ClientProxy* client, const std::string& endpoint_id,
     BasePcpHandler::PendingConnectionInfo* pending_connection_info) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   ProcessPreConnectionInitiationFailure(
       client, pending_connection_info->medium, endpoint_id,
       pending_connection_info->channel.get(),
@@ -2423,6 +2443,7 @@ void BasePcpHandler::ProcessTieBreakLoss(
 bool BasePcpHandler::AppendRemoteBluetoothMacAddressEndpoint(
     const std::string& endpoint_id, MacAddress remote_bluetooth_mac_address,
     const DiscoveryOptions& local_discovery_options) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   if (!local_discovery_options.allowed.bluetooth) {
     return false;
   }
@@ -2471,6 +2492,7 @@ bool BasePcpHandler::AppendRemoteBluetoothMacAddressEndpoint(
 bool BasePcpHandler::AppendWebRTCEndpoint(
     const std::string& endpoint_id,
     const DiscoveryOptions& local_discovery_options) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   if (!local_discovery_options.allowed.web_rtc) {
     return false;
   }
@@ -2501,6 +2523,7 @@ bool BasePcpHandler::AppendWebRTCEndpoint(
 void BasePcpHandler::EvaluateConnectionResult(ClientProxy* client,
                                               const std::string& endpoint_id,
                                               bool can_close_immediately) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // Short-circuit immediately if we're not in an actionable state yet. We will
   // be called again once the other side has made their decision.
   bool is_connection_accepted = client->IsConnectionAccepted(endpoint_id);
