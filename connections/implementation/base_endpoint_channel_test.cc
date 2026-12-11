@@ -25,6 +25,7 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -39,9 +40,11 @@
 #include "internal/platform/exception.h"
 #include "internal/platform/input_stream.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/medium_environment.h"
 #include "internal/platform/multi_thread_executor.h"
 #include "internal/platform/output_stream.h"
 #include "internal/platform/pipe.h"
+#include "internal/platform/single_thread_executor.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby {
@@ -535,6 +538,213 @@ TEST_F(BaseEndpointChannelTest, ReadUnencryptedFrameOnEncryptedChannel) {
   // Shutdown test environment.
   channel_a->Close(DisconnectionReason::LOCAL_DISCONNECTION);
   channel_b->Close(DisconnectionReason::REMOTE_DISCONNECTION);
+}
+
+class NotifyingInputStream : public InputStream {
+ public:
+  explicit NotifyingInputStream(InputStream* delegate,
+                                absl::Notification* read_started = nullptr)
+      : delegate_(delegate), read_started_(read_started) {}
+
+  void SetNotification(absl::Notification* read_started) {
+    read_started_ = read_started;
+  }
+
+  ExceptionOr<ByteArray> Read(std::int64_t size) override {
+    if (read_started_ != nullptr && !read_started_->HasBeenNotified()) {
+      read_started_->Notify();
+    }
+    return delegate_->Read(size);
+  }
+
+  Exception Close() override { return delegate_->Close(); }
+
+ private:
+  InputStream* delegate_;
+  absl::Notification* read_started_;
+};
+
+TEST_F(BaseEndpointChannelTest, ReadWithTimeoutSucceedsBeforeTimeout) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto pipe_a = CreatePipe();  // channel_a writes to pipe_a, reads from pipe_b.
+  auto pipe_b = CreatePipe();  // channel_b writes to pipe_b, reads from pipe_a.
+  TestEndpointChannel channel_a(pipe_b.first.get(), pipe_a.second.get());
+  TestEndpointChannel channel_b(pipe_a.first.get(), pipe_b.second.get());
+
+  EXPECT_CALL(channel_b, CloseImpl()).Times(0);
+
+  channel_a.Write(kTestData);
+  ExceptionOr<ByteArray> result = channel_b.ReadWithTimeout(absl::Seconds(5));
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(result.result().AsStringView(), kTestData);
+  EXPECT_FALSE(channel_b.IsClosed());
+}
+
+TEST_F(BaseEndpointChannelTest, ReadWithTimeoutClosesChannelOnTimeout) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto pipe = CreatePipe();
+  absl::Notification read_started;
+  NotifyingInputStream notifying_input(pipe.first.get(), &read_started);
+  TestEndpointChannel channel(&notifying_input, pipe.second.get());
+
+  EXPECT_CALL(channel, CloseImpl()).Times(1);
+
+  ExceptionOr<ByteArray> result;
+  absl::Notification read_done;
+  SingleThreadExecutor reader_executor;
+  reader_executor.Execute([&]() {
+    result = channel.ReadWithTimeout(absl::Seconds(5));
+    read_done.Notify();
+  });
+
+  ASSERT_TRUE(read_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  env.FastForward(absl::Seconds(5));
+
+  ASSERT_TRUE(read_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_FALSE(result.ok());
+  EXPECT_EQ(result.exception(), Exception::kTimeout);
+  EXPECT_TRUE(channel.IsClosed());
+}
+
+TEST_F(BaseEndpointChannelTest,
+       ReadWithTimeoutPropagatesErrorWhenStreamClosedBeforeTimeout) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto [input, output] = CreatePipe();
+  TestEndpointChannel channel(input.get(), output.get());
+
+  EXPECT_CALL(channel, CloseImpl()).Times(0);
+
+  output->Close();
+
+  ExceptionOr<ByteArray> result = channel.ReadWithTimeout(absl::Seconds(5));
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.exception(), Exception::kNoData);
+  EXPECT_FALSE(channel.IsClosed());
+}
+
+TEST_F(BaseEndpointChannelTest, ReadWithTimeoutSucceedsThenTimesOut) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto pipe_a = CreatePipe();  // channel_a writes to pipe_a, reads from pipe_b.
+  auto pipe_b = CreatePipe();  // channel_b writes to pipe_b, reads from pipe_a.
+  NotifyingInputStream notifying_input(pipe_a.first.get());
+  TestEndpointChannel channel_a(pipe_b.first.get(), pipe_a.second.get());
+  TestEndpointChannel channel_b(&notifying_input, pipe_b.second.get());
+
+  // First read succeeds before timeout.
+  channel_a.Write(kTestData);
+  ExceptionOr<ByteArray> first_result =
+      channel_b.ReadWithTimeout(absl::Seconds(5));
+  ASSERT_TRUE(first_result.ok());
+  EXPECT_EQ(first_result.result().AsStringView(), kTestData);
+  EXPECT_FALSE(channel_b.IsClosed());
+
+  // Second read on the same channel blocks and times out.
+  absl::Notification second_read_started;
+  notifying_input.SetNotification(&second_read_started);
+  EXPECT_CALL(channel_b, CloseImpl()).Times(1);
+  ExceptionOr<ByteArray> second_result;
+  absl::Notification read_done;
+  SingleThreadExecutor reader_executor;
+  reader_executor.Execute([&]() {
+    second_result = channel_b.ReadWithTimeout(absl::Seconds(5));
+    read_done.Notify();
+  });
+
+  ASSERT_TRUE(
+      second_read_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  env.FastForward(absl::Seconds(5));
+
+  ASSERT_TRUE(read_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_FALSE(second_result.ok());
+  EXPECT_EQ(second_result.exception(), Exception::kTimeout);
+  EXPECT_TRUE(channel_b.IsClosed());
+}
+
+TEST_F(BaseEndpointChannelTest,
+       ReadWithTimeoutNonPositiveTimeoutClosesChannelImmediately) {
+  auto pipe_a = CreatePipe();  // channel_a writes to pipe_a, reads from pipe_b.
+  auto pipe_b = CreatePipe();  // channel_b writes to pipe_b, reads from pipe_a.
+  TestEndpointChannel channel_a(pipe_b.first.get(), pipe_a.second.get());
+  TestEndpointChannel channel_b(pipe_a.first.get(), pipe_b.second.get());
+
+  // Even when data is already available, a zero timeout closes immediately.
+  channel_a.Write(kTestData);
+  EXPECT_CALL(channel_b, CloseImpl()).Times(1);
+
+  ExceptionOr<ByteArray> result =
+      channel_b.ReadWithTimeout(absl::ZeroDuration());
+  EXPECT_FALSE(result.ok());
+  EXPECT_EQ(result.exception(), Exception::kTimeout);
+  EXPECT_TRUE(channel_b.IsClosed());
+}
+
+TEST_F(BaseEndpointChannelTest, ReadWithTimeoutInfiniteDurationReadsNormally) {
+  auto pipe_a = CreatePipe();  // channel_a writes to pipe_a, reads from pipe_b.
+  auto pipe_b = CreatePipe();  // channel_b writes to pipe_b, reads from pipe_a.
+  TestEndpointChannel channel_a(pipe_b.first.get(), pipe_a.second.get());
+  TestEndpointChannel channel_b(pipe_a.first.get(), pipe_b.second.get());
+
+  EXPECT_CALL(channel_b, CloseImpl()).Times(0);
+
+  channel_a.Write(kTestData);
+  ExceptionOr<ByteArray> result =
+      channel_b.ReadWithTimeout(absl::InfiniteDuration());
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(result.result().AsStringView(), kTestData);
+  EXPECT_FALSE(channel_b.IsClosed());
+}
+
+TEST_F(BaseEndpointChannelTest,
+       ReadWithTimeoutWaitsForCloseImplBeforeReturning) {
+  auto& env = MediumEnvironment::Instance();
+  env.Start({.use_simulated_clock = true});
+  absl::Cleanup env_stop = [&env] { env.Stop(); };
+
+  auto pipe = CreatePipe();
+  absl::Notification read_started;
+  NotifyingInputStream notifying_input(pipe.first.get(), &read_started);
+  TestEndpointChannel channel(&notifying_input, pipe.second.get());
+
+  absl::Notification close_started;
+  absl::Notification allow_close_finish;
+  EXPECT_CALL(channel, CloseImpl()).WillOnce([&]() {
+    close_started.Notify();
+    allow_close_finish.WaitForNotification();
+  });
+
+  ExceptionOr<ByteArray> result;
+  absl::Notification read_done;
+  SingleThreadExecutor reader_executor;
+  reader_executor.Execute([&]() {
+    result = channel.ReadWithTimeout(absl::Seconds(5));
+    read_done.Notify();
+  });
+
+  ASSERT_TRUE(read_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  env.FastForward(absl::Seconds(5));
+
+  ASSERT_TRUE(close_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  // CloseIo() has already unblocked Read(), but ReadWithTimeout() must wait
+  // until CloseImpl() completes before returning.
+  EXPECT_FALSE(read_done.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+
+  allow_close_finish.Notify();
+  ASSERT_TRUE(read_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_FALSE(result.ok());
+  EXPECT_EQ(result.exception(), Exception::kTimeout);
+  EXPECT_TRUE(channel.IsClosed());
 }
 
 }  // namespace
