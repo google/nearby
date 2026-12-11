@@ -136,6 +136,7 @@ cc_library(
         "//internal/platform:base",
         "//internal/platform:comm",
         "//internal/platform:logging",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform:util",
         "//internal/platform:uuid",

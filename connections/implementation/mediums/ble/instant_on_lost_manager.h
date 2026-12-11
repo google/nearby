@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
@@ -26,8 +27,8 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
-#include "internal/platform/scheduled_executor.h"
+#include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby {
 namespace connections {
@@ -60,29 +61,36 @@ class InstantOnLostManager {
     }
   };
 
-  bool StartInstantOnLostAdvertisement();
-  bool StopOnLostAdvertising();
-  void RemoveExpiredOnLostAdvertisements();
-  std::list<std::string> GetOnLostHashesInternal();
+  bool StartInstantOnLostAdvertisement()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(service_thread_);
+  bool StopOnLostAdvertising() ABSL_EXCLUSIVE_LOCKS_REQUIRED(service_thread_);
+  void RemoveExpiredOnLostAdvertisements()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(service_thread_);
+  std::list<std::string> GetOnLostHashesInternal()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(service_thread_);
 
   void RunOnInstantOnLostThread(absl::string_view task_name,
                                 absl::AnyInvocable<void()> task);
 
-  bool is_shutdown_ = false;
-  ScheduledExecutor service_thread_;
-  std::unique_ptr<CancelableAlarm> stop_advertising_alarm_;
+  bool is_shutdown_ ABSL_GUARDED_BY(service_thread_) = false;
+  std::unique_ptr<ThreadTimer> stop_advertising_timer_
+      ABSL_GUARDED_BY(service_thread_);
 
   // BLE medium used for lost packet advertising.
-  BluetoothAdapter adapter_;
-  BleMedium ble_medium_ = BleMedium{adapter_};
-  bool is_on_lost_advertising_ = false;
-  absl::Time last_advertising_start_time_ = absl::InfinitePast();
+  BluetoothAdapter adapter_ ABSL_GUARDED_BY(service_thread_);
+  BleMedium ble_medium_ ABSL_GUARDED_BY(service_thread_) = BleMedium{adapter_};
 
   // Active on lost advertising, the maximum size is 5.
-  std::list<OnLostAdvertisementHashInfo> active_on_lost_advertising_list_;
+  std::list<OnLostAdvertisementHashInfo> active_on_lost_advertising_list_
+      ABSL_GUARDED_BY(service_thread_);
 
   // Map of service ID to advertisement data hash.
-  absl::flat_hash_map<std::string, ByteArray> active_advertising_map_;
+  absl::flat_hash_map<std::string, ByteArray> active_advertising_map_
+      ABSL_GUARDED_BY(service_thread_);
+
+  // Must be declared last so pending tasks and timers finish before members
+  // they access are destroyed.
+  SingleThreadExecutor service_thread_;
 };
 
 }  // namespace mediums

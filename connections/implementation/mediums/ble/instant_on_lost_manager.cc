@@ -30,11 +30,12 @@
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby {
 namespace connections {
@@ -52,6 +53,7 @@ void InstantOnLostManager::OnAdvertisingStarted(
     const std::string& service_id, const ByteArray& advertisement_data) {
   RunOnInstantOnLostThread("OnAdvertisingStarted", [this, service_id,
                                                     advertisement_data]() {
+    NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
     if (service_id.empty()) {
       LOG(WARNING) << __func__ << ": Invalid service ID.";
       return;
@@ -69,9 +71,6 @@ void InstantOnLostManager::OnAdvertisingStarted(
     for (auto& it : active_on_lost_advertising_list_) {
       if (it.hash == std::string(advertisement_hash)) {
         StopOnLostAdvertising();
-        if (stop_advertising_alarm_ != nullptr) {
-          stop_advertising_alarm_->Cancel();
-        }
 
         active_on_lost_advertising_list_.remove(it);
         if (!active_on_lost_advertising_list_.empty()) {
@@ -94,6 +93,7 @@ void InstantOnLostManager::OnAdvertisingStarted(
 
 void InstantOnLostManager::OnAdvertisingStopped(const std::string& service_id) {
   RunOnInstantOnLostThread("OnAdvertisingStopped", [this, service_id]() {
+    NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
     auto active_advertising = active_advertising_map_.extract(service_id);
 
     if (active_advertising.empty()) {
@@ -125,6 +125,7 @@ void InstantOnLostManager::OnAdvertisingStopped(const std::string& service_id) {
 bool InstantOnLostManager::Shutdown() {
   absl::Notification notification;
   RunOnInstantOnLostThread("Shutdown", [this, &notification]() {
+    NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
     if (is_shutdown_) {
       LOG(WARNING) << __func__ << ": InstantOnLostManager is already shutdown.";
       notification.Notify();
@@ -132,10 +133,6 @@ bool InstantOnLostManager::Shutdown() {
     }
 
     is_shutdown_ = true;
-
-    if (stop_advertising_alarm_ != nullptr) {
-      stop_advertising_alarm_->Cancel();
-    }
 
     StopOnLostAdvertising();
 
@@ -154,6 +151,7 @@ std::list<std::string> InstantOnLostManager::GetOnLostHashesForTesting() {
   std::list<std::string> result;
   RunOnInstantOnLostThread(
       "GetOnLostHashes", [&notification, &result, this]() {
+        NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
         result = GetOnLostHashesInternal();
         notification.Notify();
       });
@@ -170,7 +168,8 @@ bool InstantOnLostManager::IsOnLostAdvertisingForTesting() {
   RunOnInstantOnLostThread(
       "IsOnLostAdvertising",
       [&notification, &is_on_lost_advertising, this]() {
-        is_on_lost_advertising = is_on_lost_advertising_;
+        NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
+        is_on_lost_advertising = stop_advertising_timer_ != nullptr;
         notification.Notify();
       });
   if (notification.WaitForNotificationWithTimeout(kTestWaitDuration)) {
@@ -181,6 +180,7 @@ bool InstantOnLostManager::IsOnLostAdvertisingForTesting() {
 }
 
 bool InstantOnLostManager::StartInstantOnLostAdvertisement() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
   api::ble::BleAdvertisementData advertisement_data;
   api::ble::AdvertiseParameters advertise_parameters;
   advertise_parameters.is_connectable = false;
@@ -215,38 +215,19 @@ bool InstantOnLostManager::StartInstantOnLostAdvertisement() {
     return false;
   }
 
-  last_advertising_start_time_ = SystemClock::ElapsedRealtime();
-  if (stop_advertising_alarm_ != nullptr) {
-    stop_advertising_alarm_->Cancel();
-  }
-
   // Schedule to stop the advertising.
-  stop_advertising_alarm_ = std::make_unique<CancelableAlarm>(
-      "stop_instant_on_lost_advertising",
-      [this, start_time = last_advertising_start_time_]() {
-        // It is running on timer thread, so we need to run it on instant on
-        // lost thread.
-        RunOnInstantOnLostThread(
-            "stop_instant_on_lost_advertising", [this, start_time]() {
-              if (start_time != last_advertising_start_time_) {
-                LOG(WARNING)
-                    << "Skip to stop instant on lost advertising due to "
-                       "the start time is changed.";
-                return;
-              }
+  stop_advertising_timer_ = std::make_unique<ThreadTimer>(
+      service_thread_, "stop_instant_on_lost_advertising",
+      kInstantOnLostAdvertiseDuration, [this]() {
+        NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
+        LOG(INFO) << "Stop instant on lost advertising after duration.";
 
-              LOG(INFO) << "Stop instant on lost advertising after duration.";
+        StopOnLostAdvertising();
+        // All hashes already advertised for enough time, we should clear
+        // the list.
+        active_on_lost_advertising_list_.clear();
+      });
 
-              StopOnLostAdvertising();
-              // All hashes already advertised for enough time, we should clear
-              // the list.
-              active_on_lost_advertising_list_.clear();
-              is_on_lost_advertising_ = false;
-            });
-      },
-      kInstantOnLostAdvertiseDuration, &service_thread_);
-
-  is_on_lost_advertising_ = true;
   LOG(INFO) << __func__
             << ": Started instant on lost advertising with hashes count: "
             << active_on_lost_advertising_list_.size();
@@ -254,21 +235,23 @@ bool InstantOnLostManager::StartInstantOnLostAdvertisement() {
 }
 
 bool InstantOnLostManager::StopOnLostAdvertising() {
-  if (!is_on_lost_advertising_) {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
+  if (stop_advertising_timer_ == nullptr) {
     return true;
   }
 
+  stop_advertising_timer_.reset();
   if (!ble_medium_.StopAdvertising()) {
     LOG(ERROR) << __func__ << ": Failed to stop on lost advertising.";
     return false;
   }
 
-  is_on_lost_advertising_ = false;
   LOG(INFO) << __func__ << ": Stopped instant on lost advertising";
   return true;
 }
 
 void InstantOnLostManager::RemoveExpiredOnLostAdvertisements() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
   absl::Time now = SystemClock::ElapsedRealtime();
   auto it = active_on_lost_advertising_list_.begin();
   while (it != active_on_lost_advertising_list_.end()) {
@@ -281,6 +264,7 @@ void InstantOnLostManager::RemoveExpiredOnLostAdvertisements() {
 }
 
 std::list<std::string> InstantOnLostManager::GetOnLostHashesInternal() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
   std::list<std::string> result;
   for (auto& it : active_on_lost_advertising_list_) {
     result.push_back(it.hash);
@@ -292,6 +276,7 @@ void InstantOnLostManager::RunOnInstantOnLostThread(
     absl::string_view task_name, absl::AnyInvocable<void()> task) {
   service_thread_.Execute(
       [this, name = std::string(task_name), task = std::move(task)]() mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
         if (is_shutdown_) {
           LOG(WARNING) << "Skip to run InstantOnLost task " << name
                        << " due to InstantOnLost is closed";
