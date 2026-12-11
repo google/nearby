@@ -37,11 +37,13 @@
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mock_device.h"
 #include "connections/implementation/simulation_user.h"
+#include "connections/listeners.h"
 #include "connections/medium_selector.h"
 #include "connections/out_of_band_connection_metadata.h"
 #include "connections/status.h"
 #include "connections/strategy.h"
 #include "connections/v3/connection_listening_options.h"
+#include "connections/v3/listeners.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/medium_environment.h"
 
@@ -457,6 +459,332 @@ TEST_F(PcpManagerTest,
   EXPECT_FALSE(client_bt.IsDiscovering());
   EXPECT_FALSE(
       mediums_b.GetBluetoothClassic().IsDiscovering(kBluetoothServiceId));
+}
+
+TEST_F(PcpManagerTest, CancelPendingConnectionsCancelsPending) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  absl::Notification discovered;
+  absl::Notification initiated_a;
+  absl::Notification initiated_b;
+  std::string endpoint_id;
+
+  ClientProxy client_a;
+  ClientProxy client_b;
+  Mediums mediums_a;
+  EndpointChannelManager ecm_a;
+  EndpointManager em_a(&ecm_a);
+  BwuManager bwu_a(mediums_a, em_a, ecm_a, {}, {});
+  InjectedBluetoothDeviceStore ibds_a;
+  PcpManager pcp_manager_a(mediums_a, ecm_a, em_a, bwu_a, ibds_a);
+  absl::Cleanup stop_a = [&]() {
+    pcp_manager_a.StopAdvertising(&client_a);
+    pcp_manager_a.DisconnectFromEndpointManager();
+    bwu_a.Shutdown();
+  };
+
+  Mediums mediums_b;
+  EndpointChannelManager ecm_b;
+  EndpointManager em_b(&ecm_b);
+  BwuManager bwu_b(mediums_b, em_b, ecm_b, {}, {});
+  InjectedBluetoothDeviceStore ibds_b;
+  PcpManager pcp_manager_b(mediums_b, ecm_b, em_b, bwu_b, ibds_b);
+  absl::Cleanup stop_b = [&]() {
+    pcp_manager_b.StopDiscovery(&client_b);
+    pcp_manager_b.DisconnectFromEndpointManager();
+    bwu_b.Shutdown();
+  };
+
+  const BooleanMediumSelector ble_only{.ble = true};
+  AdvertisingOptions adv_options{{Strategy::kP2pCluster, ble_only}};
+  DiscoveryOptions disc_options{{Strategy::kP2pCluster, ble_only}};
+  ConnectionOptions conn_options{{Strategy::kP2pCluster, ble_only}};
+
+  ASSERT_EQ(pcp_manager_a.StartAdvertising(
+                &client_a, kServiceId, adv_options,
+                {
+                    .endpoint_info = ByteArray(kDeviceA),
+                    .listener = {
+                        .initiated_cb = [&initiated_a](
+                                            const std::string&,
+                                            const ConnectionResponseInfo&) {
+                          if (!initiated_a.HasBeenNotified()) {
+                            initiated_a.Notify();
+                          }
+                        },
+                    },
+                }),
+            Status{Status::kSuccess});
+
+  ASSERT_EQ(
+      pcp_manager_b.StartDiscovery(
+          &client_b, kServiceId, disc_options,
+          {
+              .endpoint_found_cb = [&](const std::string& id, const ByteArray&,
+                                       const std::string&) {
+                if (!discovered.HasBeenNotified()) {
+                  endpoint_id = id;
+                  discovered.Notify();
+                }
+              },
+          }),
+      Status{Status::kSuccess});
+  ASSERT_TRUE(discovered.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  client_b.AddCancellationFlag(endpoint_id);
+  ASSERT_EQ(pcp_manager_b.RequestConnection(
+                &client_b, endpoint_id,
+                {
+                    .endpoint_info = ByteArray(kDeviceB),
+                    .listener = {
+                        .initiated_cb = [&initiated_b](
+                                            const std::string&,
+                                            const ConnectionResponseInfo&) {
+                          if (!initiated_b.HasBeenNotified()) {
+                            initiated_b.Notify();
+                          }
+                        },
+                    },
+                },
+                conn_options),
+            Status{Status::kSuccess});
+  ASSERT_TRUE(initiated_a.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  ASSERT_TRUE(initiated_b.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Active delegation cancels client_b's pending connection across handlers_.
+  pcp_manager_b.CancelPendingConnections(&client_b);
+  EXPECT_EQ(pcp_manager_b.AcceptConnection(&client_b, endpoint_id, {}),
+            Status{Status::kEndpointUnknown});
+}
+
+TEST_F(PcpManagerTest,
+       StopAdvertisingRoutesToOriginatingHandlerAfterStrategySwitch) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ClientProxy client_a;
+  ClientProxy client_b;
+  Mediums mediums;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(mediums, em, ecm, {}, {});
+  InjectedBluetoothDeviceStore ibds;
+  PcpManager pcp_manager(mediums, ecm, em, bwu, ibds);
+  absl::Cleanup cleanup = [&]() {
+    pcp_manager.StopDiscovery(&client_b);
+    pcp_manager.DisconnectFromEndpointManager();
+    bwu.Shutdown();
+  };
+
+  const BooleanMediumSelector bt_only{.bluetooth = true};
+  AdvertisingOptions adv_options{{Strategy::kP2pCluster, bt_only}};
+  DiscoveryOptions disc_options{{Strategy::kP2pStar, bt_only}};
+
+  ASSERT_EQ(
+      pcp_manager.StartAdvertising(&client_a, "service_a", adv_options,
+                                   {.endpoint_info = ByteArray(kDeviceA)}),
+      Status{Status::kSuccess});
+  EXPECT_TRUE(client_a.IsAdvertising());
+  EXPECT_TRUE(
+      mediums.GetBluetoothClassic().IsAcceptingConnections("service_a"));
+
+  // Switch PcpManager::current_ to P2P_STAR via another client.
+  ASSERT_EQ(
+      pcp_manager.StartDiscovery(&client_b, "service_b", disc_options, {}),
+      Status{Status::kSuccess});
+  EXPECT_TRUE(client_b.IsDiscovering());
+
+  // StopAdvertising must still route to P2pClusterPcpHandler for client_a.
+  pcp_manager.StopAdvertising(&client_a);
+  EXPECT_FALSE(client_a.IsAdvertising());
+  EXPECT_FALSE(
+      mediums.GetBluetoothClassic().IsAcceptingConnections("service_a"));
+}
+
+TEST_F(PcpManagerTest,
+       StopListeningRoutesToOriginatingHandlerAfterStrategySwitch) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ClientProxy client_a;
+  ClientProxy client_b;
+  Mediums mediums;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(mediums, em, ecm, {}, {});
+  InjectedBluetoothDeviceStore ibds;
+  PcpManager pcp_manager(mediums, ecm, em, bwu, ibds);
+  absl::Cleanup cleanup = [&]() {
+    pcp_manager.StopDiscovery(&client_b);
+    pcp_manager.DisconnectFromEndpointManager();
+    bwu.Shutdown();
+  };
+
+  v3::ConnectionListeningOptions listening_options{
+      .strategy = Strategy::kP2pCluster,
+      .enable_ble_listening = false,
+      .enable_bluetooth_listening = true,
+      .enable_wlan_listening = false,
+      .enable_wifi_aware_listening = false,
+  };
+  auto [status, _] = pcp_manager.StartListeningForIncomingConnections(
+      &client_a, "service_a", v3::ConnectionListener{}, listening_options);
+  ASSERT_EQ(status, Status{Status::kSuccess});
+  EXPECT_TRUE(client_a.IsListeningForIncomingConnections());
+  EXPECT_TRUE(
+      mediums.GetBluetoothClassic().IsAcceptingConnections("service_a"));
+
+  // Switch PcpManager::current_ to P2P_STAR via another client.
+  const BooleanMediumSelector bt_only{.bluetooth = true};
+  DiscoveryOptions disc_options{{Strategy::kP2pStar, bt_only}};
+  ASSERT_EQ(
+      pcp_manager.StartDiscovery(&client_b, "service_b", disc_options, {}),
+      Status{Status::kSuccess});
+
+  // StopListeningForIncomingConnections must route to the originating handler.
+  pcp_manager.StopListeningForIncomingConnections(&client_a);
+  EXPECT_FALSE(client_a.IsListeningForIncomingConnections());
+  EXPECT_FALSE(
+      mediums.GetBluetoothClassic().IsAcceptingConnections("service_a"));
+}
+
+TEST_F(PcpManagerTest,
+       UpdateAdvertisingOptionsRoutesToOriginatingHandlerAfterStrategySwitch) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  absl::Notification initiated_a;
+  ClientProxy client_a;
+  ClientProxy client_b;
+  Mediums mediums;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(mediums, em, ecm, {}, {});
+  InjectedBluetoothDeviceStore ibds;
+  PcpManager pcp_manager(mediums, ecm, em, bwu, ibds);
+  absl::Cleanup cleanup = [&]() {
+    pcp_manager.StopAdvertising(&client_a);
+    pcp_manager.StopDiscovery(&client_b);
+    pcp_manager.CancelPendingConnections(&client_a);
+    em.UnregisterEndpointsForClient(&client_a);
+    pcp_manager.DisconnectFromEndpointManager();
+    bwu.Shutdown();
+  };
+
+  const BooleanMediumSelector bt_only{.bluetooth = true};
+  const BooleanMediumSelector wifi_only{.wifi_lan = true};
+  AdvertisingOptions initial_adv_options{{Strategy::kP2pCluster, bt_only}};
+  DiscoveryOptions star_disc_options{{Strategy::kP2pStar, bt_only}};
+  AdvertisingOptions updated_adv_options{{Strategy::kP2pCluster, wifi_only}};
+
+  ASSERT_EQ(
+      pcp_manager.StartAdvertising(
+          &client_a, "service_a", initial_adv_options,
+          {
+              .endpoint_info = ByteArray(kDeviceA),
+              .listener = {
+                  .initiated_cb = [&initiated_a](
+                                      const std::string&,
+                                      const ConnectionResponseInfo&) {
+                    if (!initiated_a.HasBeenNotified()) {
+                      initiated_a.Notify();
+                    }
+                  },
+              },
+          }),
+      Status{Status::kSuccess});
+  EXPECT_TRUE(
+      mediums.GetBluetoothClassic().IsAcceptingConnections("service_a"));
+
+  // Switch PcpManager::current_ to P2P_STAR via another client.
+  ASSERT_EQ(
+      pcp_manager.StartDiscovery(&client_b, "service_b", star_disc_options, {}),
+      Status{Status::kSuccess});
+
+  // UpdateAdvertisingOptions must still route to P2pClusterPcpHandler for
+  // client_a, so incoming connections over the updated medium are accepted on
+  // P2pClusterPcpHandler and StopAdvertising cleans up the updated medium.
+  ASSERT_EQ(pcp_manager.UpdateAdvertisingOptions(&client_a, "service_a",
+                                                 updated_adv_options),
+            Status{Status::kSuccess});
+  EXPECT_FALSE(
+      mediums.GetBluetoothClassic().IsAcceptingConnections("service_a"));
+  EXPECT_TRUE(mediums.GetWifiLan().IsAcceptingConnections("service_a"));
+
+  // Verify a P2P_CLUSTER peer can discover and connect to client_a on the
+  // updated Wi-Fi LAN medium (confirming active_advertising_client_ids_ match).
+  {
+    absl::Notification found;
+    absl::Notification initiated_peer;
+    SimulationUser peer(kDeviceB, wifi_only);
+    absl::Cleanup stop_peer = [&]() {
+      peer.StopDiscovery();
+      env_.Sync();
+      peer.Stop();
+    };
+    peer.StartDiscovery("service_a", &found);
+    ASSERT_TRUE(found.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    peer.RequestConnection(&initiated_peer);
+    EXPECT_TRUE(initiated_a.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    EXPECT_TRUE(
+        initiated_peer.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  }
+
+  pcp_manager.StopAdvertising(&client_a);
+  EXPECT_FALSE(client_a.IsAdvertising());
+  EXPECT_FALSE(mediums.GetWifiLan().IsAcceptingConnections("service_a"));
+}
+
+TEST_F(PcpManagerTest,
+       UpdateDiscoveryOptionsRoutesToOriginatingHandlerAfterStrategySwitch) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  ClientProxy client_a;
+  ClientProxy client_b;
+  Mediums mediums;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(mediums, em, ecm, {}, {});
+  InjectedBluetoothDeviceStore ibds;
+  PcpManager pcp_manager(mediums, ecm, em, bwu, ibds);
+  absl::Cleanup cleanup = [&]() {
+    pcp_manager.StopDiscovery(&client_a);
+    pcp_manager.StopAdvertising(&client_b);
+    pcp_manager.DisconnectFromEndpointManager();
+    bwu.Shutdown();
+  };
+
+  const BooleanMediumSelector bt_only{.bluetooth = true};
+  const BooleanMediumSelector wifi_only{.wifi_lan = true};
+  DiscoveryOptions initial_disc_options{{Strategy::kP2pCluster, bt_only}};
+  AdvertisingOptions star_adv_options{{Strategy::kP2pStar, bt_only}};
+  DiscoveryOptions updated_disc_options{{Strategy::kP2pCluster, wifi_only}};
+
+  ASSERT_EQ(
+      pcp_manager.StartDiscovery(&client_a, "service_a", initial_disc_options,
+                                 {}),
+      Status{Status::kSuccess});
+  EXPECT_TRUE(mediums.GetBluetoothClassic().IsDiscovering("service_a"));
+
+  // Switch PcpManager::current_ to P2P_STAR via another client.
+  ASSERT_EQ(
+      pcp_manager.StartAdvertising(&client_b, "service_b", star_adv_options,
+                                   {.endpoint_info = ByteArray(kDeviceB)}),
+      Status{Status::kSuccess});
+
+  // UpdateDiscoveryOptions must still route to P2pClusterPcpHandler for
+  // client_a.
+  ASSERT_EQ(pcp_manager.UpdateDiscoveryOptions(&client_a, "service_a",
+                                               updated_disc_options),
+            Status{Status::kSuccess});
+  EXPECT_FALSE(mediums.GetBluetoothClassic().IsDiscovering("service_a"));
+  EXPECT_TRUE(mediums.GetWifiLan().IsDiscovering("service_a"));
+
+  pcp_manager.StopDiscovery(&client_a);
+  EXPECT_FALSE(client_a.IsDiscovering());
+  EXPECT_FALSE(mediums.GetWifiLan().IsDiscovering("service_a"));
 }
 
 }  // namespace

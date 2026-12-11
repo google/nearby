@@ -16,11 +16,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/bind_front.h"
 #include "absl/strings/str_cat.h"
@@ -46,6 +48,7 @@
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/runnable.h"
+#include "internal/platform/thread_timer.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby {
@@ -208,10 +211,11 @@ void BwuManager::Shutdown() {
   // After worker threads are down we became exclusive owners of data and
   // may access it from current thread.
   for (auto& item : previous_endpoint_channels_) {
-    EndpointChannel* channel = item.second.get();
+    EndpointChannel* channel = item.second.channel.get();
     if (!channel) continue;
     channel->Close(DisconnectionReason::SHUTDOWN);
   }
+  previous_endpoint_channels_.clear();
 
   CancelAllRetryUpgradeAlarms();
   medium_ = Medium::UNKNOWN_MEDIUM;
@@ -241,6 +245,110 @@ void BwuManager::InvokeOnIncomingConnectionForTesting(
 void BwuManager::ShutdownExecutors() {
   alarm_executor_.Shutdown();
   serial_executor_.Shutdown();
+}
+
+void BwuManager::CancelUpgradesForClient(ClientProxy* absl_nonnull client) {
+  const int64_t client_id = client->GetClientId();
+  // Pass 1: Drain queued tasks and cancel any retry timers and in-progress
+  // upgrades owned by `client`.
+  absl::Notification pass1_done;
+  if (!RunOnBwuManagerThread(
+          "bwu-cancel-client-upgrades",
+          [this, client, client_id, &pass1_done]() {
+            CancelUpgradesForClientInternal(client, client_id);
+            pass1_done.Notify();
+          })) {
+    return;
+  }
+  pass1_done.WaitForNotification();
+
+  // Pass 2: Drain any trailing `bwu-init` task that a previously queued task
+  // (e.g., `TryNextBestUpgradeMediums` or `ProcessUpgradePathRequest`) may have
+  // posted right before Pass 1, and clean up any state it created.
+  absl::Notification pass2_done;
+  if (!RunOnBwuManagerThread(
+          "bwu-drain-client-upgrades",
+          [this, client, client_id, &pass2_done]() {
+            CancelUpgradesForClientInternal(client, client_id);
+            pass2_done.Notify();
+          })) {
+    return;
+  }
+  pass2_done.WaitForNotification();
+}
+
+void BwuManager::CancelUpgradesForClientInternal(
+    ClientProxy* absl_nonnull client, int64_t client_id) {
+  for (auto it = retry_upgrade_alarms_.begin();
+       it != retry_upgrade_alarms_.end();) {
+    if (it->second.client_id == client_id) {
+      const std::string endpoint_id = it->first;
+      LOG(INFO) << "Cancelling BWU retry alarm for client " << client_id
+                << "; endpoint_id=" << endpoint_id;
+      if (it->second.timer != nullptr) {
+        it->second.timer->Cancel();
+      }
+      retry_delays_.erase(endpoint_id);
+      retry_upgrade_alarms_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+
+  std::vector<std::pair<std::string, std::string>> endpoints_to_clean;
+  for (const auto& [endpoint_id, upgrade] : in_progress_upgrades_) {
+    if (upgrade.client_id == client_id) {
+      endpoints_to_clean.emplace_back(endpoint_id, upgrade.service_id);
+    }
+  }
+  for (const auto& [endpoint_id, stored_service_id] : endpoints_to_clean) {
+    Medium medium = GetBwuMediumForEndpoint(endpoint_id);
+    BwuHandler* handler = GetHandlerForMedium(medium);
+    if (handler != nullptr) {
+      handler->OnEndpointDisconnect(client, endpoint_id);
+    }
+
+    std::string service_id = stored_service_id.empty()
+                                 ? std::string(kUnknownServiceId)
+                                 : stored_service_id;
+    auto prev_item = previous_endpoint_channels_.extract(endpoint_id);
+    if (!prev_item.empty() && prev_item.mapped().channel != nullptr) {
+      service_id = prev_item.mapped().channel->GetServiceId();
+      prev_item.mapped().channel->Close(DisconnectionReason::SHUTDOWN);
+    } else if (auto channel =
+                   channel_manager_->GetChannelForEndpoint(endpoint_id);
+               channel != nullptr) {
+      service_id = channel->GetServiceId();
+    }
+
+    in_progress_upgrades_.erase(endpoint_id);
+    endpoints_in_upgrade_protocol_.erase(endpoint_id);
+    endpoint_role_switch_states_.erase(endpoint_id);
+    retry_delays_.erase(endpoint_id);
+    CancelRetryUpgradeAlarm(endpoint_id);
+    successfully_upgraded_endpoints_.erase(endpoint_id);
+
+    if (FeatureFlags::GetInstance().GetFlags().support_multiple_bwu_mediums ||
+        channel_manager_->GetConnectedEndpointsCount() <= 1) {
+      RevertBwuMediumForEndpoint(service_id, endpoint_id);
+    }
+  }
+
+  // Clean up any remaining displaced channels owned by `client_id` (even if
+  // `endpoint_id` was already erased from `in_progress_upgrades_`) so
+  // `BwuManager::Shutdown()` cannot later close a channel whose
+  // `AnalyticsRecorder*` belonged to a destroyed `ClientProxy`.
+  for (auto it = previous_endpoint_channels_.begin();
+       it != previous_endpoint_channels_.end();) {
+    if (it->second.client_id == client_id) {
+      if (it->second.channel != nullptr) {
+        it->second.channel->Close(DisconnectionReason::SHUTDOWN);
+      }
+      previous_endpoint_channels_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void BwuManager::InitiateBwuForEndpoint(ClientProxy* client,
@@ -487,7 +595,11 @@ void BwuManager::InitializeLocalUpgradeForEndpoint(
             << endpoint_id << " to medium "
             << location::nearby::proto::connections::Medium_Name(
                    proposed_medium);
-  in_progress_upgrades_.emplace(endpoint_id, client);
+  in_progress_upgrades_.emplace(
+      endpoint_id,
+      InProgressUpgrade{.client = client,
+                        .client_id = client->GetClientId(),
+                        .service_id = service_id});
 }
 
 bool BwuManager::IsRoleSwitched(const std::string& endpoint_id) const {
@@ -521,13 +633,14 @@ void BwuManager::OnIncomingFrame(OfflineFrame& frame,
         });
   } else {
     absl::Notification notification;
-    RunOnBwuManagerThread(
-        "bwu-on-incoming-frame",
-        [this, client, endpoint_id, bwu_frame, &notification]() {
-          OnBwuNegotiationFrame(client, bwu_frame, endpoint_id);
-          notification.Notify();
-        });
-    notification.WaitForNotification();
+    if (RunOnBwuManagerThread(
+            "bwu-on-incoming-frame",
+            [this, client, endpoint_id, bwu_frame, &notification]() {
+              OnBwuNegotiationFrame(client, bwu_frame, endpoint_id);
+              notification.Notify();
+            })) {
+      notification.WaitForNotification();
+    }
   }
 }
 
@@ -538,42 +651,43 @@ void BwuManager::OnEndpointDisconnect(
   LOG(INFO) << "BwuManager has processed endpoint disconnection for endpoint "
             << endpoint_id << " with reason "
             << DisconnectionReason_Name(reason);
-  RunOnBwuManagerThread(
-      "bwu-on-endpoint-disconnect",
-      [this, client, service_id, endpoint_id,
-       barrier = std::move(barrier)]() {
-        Medium medium = GetBwuMediumForEndpoint(endpoint_id);
-        BwuHandler* handler = GetHandlerForMedium(medium);
-        if (handler) {
-          handler->OnEndpointDisconnect(client, endpoint_id);
-        }
+  if (!RunOnBwuManagerThread(
+          "bwu-on-endpoint-disconnect",
+          [this, client, service_id, endpoint_id, barrier]() {
+            Medium medium = GetBwuMediumForEndpoint(endpoint_id);
+            BwuHandler* handler = GetHandlerForMedium(medium);
+            if (handler) {
+              handler->OnEndpointDisconnect(client, endpoint_id);
+            }
 
-        auto item = previous_endpoint_channels_.extract(endpoint_id);
-        if (!item.empty()) {
-          auto old_channel = item.mapped();
-          if (old_channel != nullptr) {
-            old_channel->Close(DisconnectionReason::SHUTDOWN);
-          }
-        }
-        in_progress_upgrades_.erase(endpoint_id);
-        endpoints_in_upgrade_protocol_.erase(endpoint_id);
-        endpoint_role_switch_states_.erase(endpoint_id);
-        retry_delays_.erase(endpoint_id);
-        CancelRetryUpgradeAlarm(endpoint_id);
-        successfully_upgraded_endpoints_.erase(endpoint_id);
+            auto item = previous_endpoint_channels_.extract(endpoint_id);
+            if (!item.empty()) {
+              auto old_channel = item.mapped().channel;
+              if (old_channel != nullptr) {
+                old_channel->Close(DisconnectionReason::SHUTDOWN);
+              }
+            }
+            in_progress_upgrades_.erase(endpoint_id);
+            endpoints_in_upgrade_protocol_.erase(endpoint_id);
+            endpoint_role_switch_states_.erase(endpoint_id);
+            retry_delays_.erase(endpoint_id);
+            CancelRetryUpgradeAlarm(endpoint_id);
+            successfully_upgraded_endpoints_.erase(endpoint_id);
 
-        // Note(nohle): I'm skeptical of the "<= 1", which seems like it should
-        // be
-        // "== 0". Luckily, we will enable the flag by default, and it won't
-        // matter.
-        if (FeatureFlags::GetInstance()
-                .GetFlags()
-                .support_multiple_bwu_mediums ||
-            channel_manager_->GetConnectedEndpointsCount() <= 1) {
-          RevertBwuMediumForEndpoint(service_id, endpoint_id);
-        }
-        barrier->Notify();
-      });
+            // Note(nohle): I'm skeptical of the "<= 1", which seems like it
+            // should be
+            // "== 0". Luckily, we will enable the flag by default, and it won't
+            // matter.
+            if (FeatureFlags::GetInstance()
+                    .GetFlags()
+                    .support_multiple_bwu_mediums ||
+                channel_manager_->GetConnectedEndpointsCount() <= 1) {
+              RevertBwuMediumForEndpoint(service_id, endpoint_id);
+            }
+            barrier->Notify();
+          })) {
+    barrier->Notify();
+  }
 }
 
 void BwuManager::RevertBwuMediumForEndpoint(const std::string& service_id,
@@ -606,20 +720,21 @@ void BwuManager::RevertBwuMediumForEndpoint(const std::string& service_id,
               << location::nearby::proto::connections::Medium_Name(medium);
     return;
   }
-  // If |service_id| isn't of the INITIATOR-upgrade format--for example, if this
-  // is called by the RESPONDER--there is no need to call RevertInitiatorState
-  // unless the BWU Medium is Hotspot or Wi-Fi Aware.
-  // For Hotspot, the client needs to disconnect from Hotspot to restore the
-  // previous AP connection. For Wi-Fi Aware, any publishing/accepting
-  // connections state created for the upgrade service ID must be torn down to
-  // release medium resources, in addition to reverting responder state.
+  // If |service_id| isn't of the INITIATOR-upgrade format, this may be either:
+  // (a) the INITIATOR disconnecting while an upgrade is still in progress
+  //     (before the channel switched to the wrapped upgrade service ID), or
+  // (b) the RESPONDER disconnecting.
+  // Releasing initiator state via the wrapped service ID is a no-op on the
+  // responder (which never registered initiator state) and tears down in-flight
+  // initiator listening sockets/state on the initiator. For Hotspot, Wi-Fi
+  // Direct, and Wi-Fi Aware, also revert responder state.
   if (!IsInitiatorUpgradeServiceId(service_id)) {
-    if (medium == Medium::WIFI_HOTSPOT || medium == Medium::WIFI_DIRECT) {
-      handler->RevertResponderState(service_id);
-    } else if (medium == Medium::WIFI_AWARE ||
-               medium == Medium::WIFI_AWARE_R4) {
+    if (service_id != kUnknownServiceId) {
       handler->RevertInitiatorState(WrapInitiatorUpgradeServiceId(service_id),
                                     endpoint_id);
+    }
+    if (medium == Medium::WIFI_HOTSPOT || medium == Medium::WIFI_DIRECT ||
+        medium == Medium::WIFI_AWARE || medium == Medium::WIFI_AWARE_R4) {
       handler->RevertResponderState(service_id);
     }
     return;
@@ -629,11 +744,18 @@ void BwuManager::RevertBwuMediumForEndpoint(const std::string& service_id,
 }
 
 bool BwuManager::IsUpgradeOngoing(const std::string& endpoint_id) {
+  bool is_ongoing = false;
   absl::Notification notification;
-  RunOnBwuManagerThread("is_upgrade_ongoing",
-                        [&notification]() { notification.Notify(); });
+  if (!RunOnBwuManagerThread(
+          "is_upgrade_ongoing",
+          [this, &endpoint_id, &is_ongoing, &notification]() {
+            is_ongoing = in_progress_upgrades_.contains(endpoint_id);
+            notification.Notify();
+          })) {
+    return false;
+  }
   notification.WaitForNotification();
-  return in_progress_upgrades_.contains(endpoint_id);
+  return is_ongoing;
 }
 
 Medium BwuManager::GetBwuMediumForEndpoint(
@@ -796,10 +918,13 @@ void BwuManager::OnIncomingConnection(
           }
         }
 
-        ClientProxy* mapped_client;
         const auto item = in_progress_upgrades_.find(endpoint_id);
-        if (item == in_progress_upgrades_.end()) return;
-        mapped_client = item->second;
+        if (item == in_progress_upgrades_.end()) {
+          channel->Close();
+          return;
+        }
+        const InProgressUpgrade& mapped = item->second;
+        ClientProxy* mapped_client = mapped.client;
         if (endpoints_in_upgrade_protocol_.contains(endpoint_id)) {
           LOG(WARNING) << "BwuManager ignoring duplicate incoming connection "
                           "for endpoint "
@@ -808,15 +933,22 @@ void BwuManager::OnIncomingConnection(
           channel->Close();
           return;
         }
-        CancelRetryUpgradeAlarm(endpoint_id);
-        if (mapped_client == nullptr) {
+        const Medium expected_medium = GetBwuMediumForEndpoint(endpoint_id);
+        const bool medium_matches =
+            expected_medium == Medium::UNKNOWN_MEDIUM ||
+            channel->GetMedium() == expected_medium ||
+            ((channel->GetMedium() == Medium::WIFI_AWARE ||
+              channel->GetMedium() == Medium::WIFI_AWARE_R4) &&
+             (expected_medium == Medium::WIFI_AWARE ||
+              expected_medium == Medium::WIFI_AWARE_R4));
+        if (mapped_client == nullptr || client != mapped_client ||
+            mapped.client_id != client->GetClientId() || !medium_matches) {
           // This was never a fully EstablishedConnection, no need to provide a
           // closure reason.
           channel->Close();
           return;
         }
-
-        CHECK(client == mapped_client);
+        CancelRetryUpgradeAlarm(endpoint_id);
 
         // The ConnectionAttempt has now succeeded, so record it as such.
         std::unique_ptr<ConnectionAttemptMetadataParams>
@@ -859,14 +991,14 @@ void BwuManager::OnIncomingConnection(
       });
 }
 
-void BwuManager::RunOnBwuManagerThread(const std::string& name,
+bool BwuManager::RunOnBwuManagerThread(const std::string& name,
                                        Runnable runnable) {
   if (is_single_threaded_for_testing_) {
     runnable();
-    return;
+    return true;
   }
 
-  serial_executor_.Execute(name, std::move(runnable));
+  return serial_executor_.Execute(name, std::move(runnable));
 }
 
 void BwuManager::RunUpgradeProtocol(
@@ -926,7 +1058,9 @@ void BwuManager::RunUpgradeProtocol(
   // continue when we receive a corresponding
   // BANDWIDTH_UPGRADE_NEGOTIATION.LAST_WRITE_TO_PRIOR_CHANNEL OfflineFrame from
   // the remote device, so for now, just store that previous EndpointChannel.
-  previous_endpoint_channels_.emplace(endpoint_id, old_channel);
+  previous_endpoint_channels_.emplace(
+      endpoint_id, PreviousEndpointChannel{.client_id = client->GetClientId(),
+                                           .channel = old_channel});
 
   // If we already read LAST_WRITE on the old endpoint channel, then we can
   // safely close it now.
@@ -993,7 +1127,7 @@ void BwuManager::ProcessBwuPathAvailableEvent(
     auto item = previous_endpoint_channels_.extract(endpoint_id);
     if (!item.empty()) {
       std::shared_ptr<EndpointChannel> previous_endpoint_channel =
-          item.mapped();
+          item.mapped().channel;
       if (previous_endpoint_channel) {
         previous_endpoint_channel->Close(DisconnectionReason::UNFINISHED);
       }
@@ -1099,7 +1233,14 @@ void BwuManager::ProcessBwuPathAvailableEvent(
     return;
   }
 
-  in_progress_upgrades_.emplace(endpoint_id, client);
+  const std::string service_id =
+      current_channel ? current_channel->GetServiceId()
+                      : channel->GetServiceId();
+  in_progress_upgrades_.emplace(
+      endpoint_id,
+      InProgressUpgrade{.client = client,
+                        .client_id = client->GetClientId(),
+                        .service_id = service_id});
   bool local_requires_encryption =
       client->GetAdvertisingOptions().strategy.RequiresEncryption() ||
       client->GetDiscoveryOptions().strategy.RequiresEncryption();
@@ -1432,7 +1573,7 @@ void BwuManager::ProcessLastWriteToPriorChannelEvent(
     successfully_upgraded_endpoints_.emplace(endpoint_id);
     return;
   }
-  EndpointChannel* previous_endpoint_channel = it->second.get();
+  EndpointChannel* previous_endpoint_channel = it->second.channel.get();
   if (!previous_endpoint_channel) {
     LOG(ERROR) << "previous_endpoint_channel is null for endpoint "
                << endpoint_id;
@@ -1497,7 +1638,7 @@ void BwuManager::ProcessSafeToClosePriorChannelEvent(
         << endpoint_id << ", can't complete the upgrade protocol.";
     return;
   }
-  auto& previous_endpoint_channel = item.mapped();
+  auto& previous_endpoint_channel = item.mapped().channel;
   if (previous_endpoint_channel == nullptr) {
     LOG(ERROR)
         << "BwuManager received a BWU_NEGOTIATION.SAFE_TO_CLOSE_PRIOR_CHANNEL "
@@ -1590,6 +1731,10 @@ void BwuManager::ProcessUpgradeFailureEvent(
                        upgrade_info.medium()));
   // The remote device failed to upgrade to the new medium we set up for them.
   // That's alright! We'll just try the next available medium (if there is one).
+  auto prev_item = previous_endpoint_channels_.extract(endpoint_id);
+  if (!prev_item.empty() && prev_item.mapped().channel != nullptr) {
+    prev_item.mapped().channel->Close(DisconnectionReason::UNFINISHED);
+  }
   in_progress_upgrades_.erase(endpoint_id);
   endpoints_in_upgrade_protocol_.erase(endpoint_id);
 
@@ -1614,8 +1759,8 @@ void BwuManager::ProcessUpgradeFailureEvent(
     return;
   }
 
-  EndpointChannel* channel =
-      channel_manager_->GetChannelForEndpoint(endpoint_id).get();
+  std::shared_ptr<EndpointChannel> channel =
+      channel_manager_->GetChannelForEndpoint(endpoint_id);
   std::string service_id =
       channel ? channel->GetServiceId() : std::string(kUnknownServiceId);
   // Revert the existing upgrade medium for now.
@@ -1840,23 +1985,19 @@ void BwuManager::RetryUpgradesAfterDelay(ClientProxy* client,
                                          const std::string& endpoint_id) {
   absl::Duration delay = CalculateNextRetryDelay(endpoint_id);
   CancelRetryUpgradeAlarm(endpoint_id);
-  auto alarm = std::make_unique<CancelableAlarm>(
-      "BWU alarm",
-      [this, client, endpoint_id]() {
-        RunOnBwuManagerThread(
-            "bwu-retry-upgrade", [this, client, endpoint_id]() {
-              if (!client->IsConnectedToEndpoint(endpoint_id)) {
-                return;
-              }
-              TryNextBestUpgradeMediums(
-                  client, endpoint_id,
-                  client->GetUpgradeMediums(endpoint_id).GetMediums(true));
-            });
-      },
-      delay, &alarm_executor_);
+  auto timer = std::make_unique<ThreadTimer>(
+      serial_executor_, "BWU alarm", delay, [this, client, endpoint_id]() {
+        if (!client->IsConnectedToEndpoint(endpoint_id)) {
+          return;
+        }
+        TryNextBestUpgradeMediums(
+            client, endpoint_id,
+            client->GetUpgradeMediums(endpoint_id).GetMediums(true));
+      });
 
-  retry_upgrade_alarms_.emplace(endpoint_id,
-                                std::make_pair(std::move(alarm), delay));
+  retry_upgrade_alarms_.emplace(
+      endpoint_id, RetryUpgradeAlarm{.client_id = client->GetClientId(),
+                                     .timer = std::move(timer)});
   retry_delays_[endpoint_id] = delay;
   LOG(INFO) << "Retry bandwidth upgrade after " << absl::FormatDuration(delay);
 }
@@ -1867,7 +2008,7 @@ void BwuManager::AttemptToRecordBandwidthUpgradeErrorForUnknownEndpoint(
   if (in_progress_upgrades_.size() == 1) {
     auto it = in_progress_upgrades_.begin();
     std::string endpoint_id = it->first;
-    ClientProxy* client = it->second;
+    ClientProxy* client = it->second.client;
     // Note: Even though we know this is an error, we cannot clear state yet.
     // We've sent the remote device the credentials they need and it's up to
     // them if they want to repeatedly attempt to connect or if they want to
@@ -2106,17 +2247,19 @@ void BwuManager::CancelRetryUpgradeAlarm(const std::string& endpoint_id) {
   LOG(INFO) << "CancelRetryUpgradeAlarm for endpoint " << endpoint_id;
   auto item = retry_upgrade_alarms_.extract(endpoint_id);
   if (item.empty()) return;
-  auto& pair = item.mapped();
-  pair.first->Cancel();
+  if (item.mapped().timer != nullptr) {
+    item.mapped().timer->Cancel();
+  }
 }
 
 void BwuManager::CancelAllRetryUpgradeAlarms() {
   LOG(INFO) << "CancelAllRetryUpgradeAlarms invoked";
   for (auto& item : retry_upgrade_alarms_) {
     const std::string& endpoint_id = item.first;
-    CancelableAlarm* cancellable_alarm = item.second.first.get();
     LOG(INFO) << "CancelRetryUpgradeAlarm for endpoint " << endpoint_id;
-    cancellable_alarm->Cancel();
+    if (item.second.timer != nullptr) {
+      item.second.timer->Cancel();
+    }
   }
   retry_upgrade_alarms_.clear();
   retry_delays_.clear();

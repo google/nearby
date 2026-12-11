@@ -15,11 +15,13 @@
 #ifndef CORE_INTERNAL_BWU_MANAGER_H_
 #define CORE_INTERNAL_BWU_MANAGER_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/synchronization/notification.h"
@@ -34,11 +36,11 @@
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/medium_selector.h"
 #include "internal/flags/nearby_flags.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/runnable.h"
 #include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby {
 namespace connections {
@@ -122,6 +124,15 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // ClientProxy objects are deleted.
   void ShutdownExecutors();
 
+  // Cancels any in-progress bandwidth upgrades and retry timers for `client`
+  // and synchronously drains queued/trailing `BwuManager` tasks for `client`
+  // without shutting down the executors, so subsequent sessions and other
+  // clients can continue performing bandwidth upgrades. Callers tearing down
+  // `client` should invoke this after
+  // `EndpointManager::UnregisterEndpointsForClient(client)` so no reader
+  // thread can enqueue additional BWU frames for `client`.
+  void CancelUpgradesForClient(ClientProxy* absl_nonnull client);
+
   // Check if BWU is on going for a specific Endpoint
   bool IsUpgradeOngoing(const std::string& endpoint_id);
   Config GetConfig() const { return config_; }
@@ -148,7 +159,9 @@ class BwuManager : public EndpointManager::FrameProcessor {
       absl::Seconds(5);
 
   void InitBwuHandlers();
-  void RunOnBwuManagerThread(const std::string& name, Runnable runnable);
+  bool RunOnBwuManagerThread(const std::string& name, Runnable runnable);
+  void CancelUpgradesForClientInternal(ClientProxy* absl_nonnull client,
+                                       int64_t client_id);
   void InitiateBwuForEndpoint(ClientProxy* client,
                               const std::string& endpoint_id, Medium new_medium,
                               bool allow_role_switch);
@@ -298,7 +311,11 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // Stores each upgraded endpoint's previous EndpointChannel (that was
   // displaced in favor of a new EndpointChannel) temporarily, until it can
   // safely be shut down for good in processLastWriteToPriorChannelEvent().
-  absl::flat_hash_map<std::string, std::shared_ptr<EndpointChannel>>
+  struct PreviousEndpointChannel {
+    int64_t client_id = 0;
+    std::shared_ptr<EndpointChannel> channel;
+  };
+  absl::flat_hash_map<std::string, PreviousEndpointChannel>
       previous_endpoint_channels_;
   absl::flat_hash_set<std::string> successfully_upgraded_endpoints_;
 
@@ -309,10 +326,15 @@ class BwuManager : public EndpointManager::FrameProcessor {
   absl::flat_hash_map<std::string, RoleSwitchState>
       endpoint_role_switch_states_;
 
-  // Maps endpointId -> ClientProxy for which
-  // initiateBwuForEndpoint() has been called but which have not
-  // yet completed the upgrade via onIncomingConnection().
-  absl::flat_hash_map<std::string, ClientProxy*> in_progress_upgrades_;
+  // Maps endpointId -> in-progress upgrade state for endpoints where
+  // initiateBwuForEndpoint() or ProcessBwuPathAvailableEvent() has started an
+  // upgrade that has not yet completed.
+  struct InProgressUpgrade {
+    ClientProxy* client = nullptr;
+    int64_t client_id = 0;
+    std::string service_id;
+  };
+  absl::flat_hash_map<std::string, InProgressUpgrade> in_progress_upgrades_;
   // Tracks endpoints currently in RunUpgradeProtocol() (from replacing the
   // channel with the paused upgraded channel until SAFE_TO_CLOSE_PRIOR_CHANNEL
   // or failure/disconnect) so duplicate OnIncomingConnection() calls cannot
@@ -320,9 +342,11 @@ class BwuManager : public EndpointManager::FrameProcessor {
   absl::flat_hash_set<std::string> endpoints_in_upgrade_protocol_;
   // Maps endpointId -> timestamp of when the SAFE_TO_CLOSE message was written.
   absl::flat_hash_map<std::string, absl::Time> safe_to_close_write_timestamps_;
-  absl::flat_hash_map<
-      std::string, std::pair<std::unique_ptr<CancelableAlarm>, absl::Duration>>
-      retry_upgrade_alarms_;
+  struct RetryUpgradeAlarm {
+    int64_t client_id = 0;
+    std::unique_ptr<ThreadTimer> timer;
+  };
+  absl::flat_hash_map<std::string, RetryUpgradeAlarm> retry_upgrade_alarms_;
   // Maps endpointId -> duration of delay before bwu retry.
   // When bwu failed, retry_upgrade_alarms_ will clear the entry before the
   // retry happen, then we can not find the last delay used in the alarm. Thus

@@ -15,11 +15,13 @@
 #ifndef CORE_INTERNAL_PCP_MANAGER_H_
 #define CORE_INTERNAL_PCP_MANAGER_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "connections/advertising_options.h"
@@ -94,6 +96,8 @@ class PcpManager {
                           PayloadListener payload_listener);
   Status RejectConnection(ClientProxy* client, const std::string& endpoint_id);
 
+  void CancelPendingConnections(ClientProxy* absl_nonnull client);
+
   Status UpdateAdvertisingOptions(
       ClientProxy* client, absl::string_view service_id,
       const AdvertisingOptions& advertising_options);
@@ -113,10 +117,13 @@ class PcpManager {
   AtomicBoolean shutdown_{false};
   absl::flat_hash_map<Pcp, std::unique_ptr<BasePcpHandler>> handlers_;
   PcpHandler* current_ = nullptr;
-  // Maps an active discovering ClientProxy to the PcpHandler that started its
-  // discovery so StopDiscovery routes to the originating handler even if
-  // `current_` switches strategies.
-  absl::flat_hash_map<ClientProxy*, PcpHandler*> discovering_handler_by_client_;
+  // Maps an active advertising, discovering, or listening client ID to the
+  // PcpHandler that started the operation so StopAdvertising, StopDiscovery,
+  // StopListeningForIncomingConnections, and Update*Options route to the
+  // originating handler even if `current_` switches strategies.
+  absl::flat_hash_map<std::int64_t, PcpHandler*> advertising_handler_by_client_;
+  absl::flat_hash_map<std::int64_t, PcpHandler*> discovering_handler_by_client_;
+  absl::flat_hash_map<std::int64_t, PcpHandler*> listening_handler_by_client_;
 };
 
 }  // namespace connections

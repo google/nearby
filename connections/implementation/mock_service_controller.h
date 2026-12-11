@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gmock/gmock.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/service_controller.h"
 #include "connections/listeners.h"
 #include "connections/v3/connection_listening_options.h"
@@ -37,6 +38,7 @@ namespace connections {
 class MockServiceController : public ServiceController {
  public:
   MOCK_METHOD(void, Stop, (), (override));
+  MOCK_METHOD(void, FinishClientSession, (ClientProxy * client), (override));
   MOCK_METHOD(Status, StartAdvertising,
               (ClientProxy * client, const std::string& service_id,
                const AdvertisingOptions& advertising_options,

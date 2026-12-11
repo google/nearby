@@ -118,11 +118,13 @@ ServiceControllerRouter::ServiceControllerRouter(
 ServiceControllerRouter::~ServiceControllerRouter() {
   LOG(INFO) << "ServiceControllerRouter going down.";
 
+  // Drain all queued router tasks (including StopAllEndpoints /
+  // FinishClientSession) before stopping `service_controller_` so in-flight
+  // teardowns are not bypassed by `OfflineServiceController::stop_`.
+  serializer_.Shutdown();
   if (service_controller_) {
     service_controller_->Stop();
   }
-  // And make sure that cleanup is the last thing we do.
-  serializer_.Shutdown();
 }
 
 void ServiceControllerRouter::StartAdvertising(
@@ -702,7 +704,9 @@ void ServiceControllerRouter::StopAllEndpoints(ClientProxy* client,
         LOG(INFO) << "Client " << client->GetClientId()
                   << " has requested us to stop all endpoints. We will "
                      "now reset the client.";
-        FinishClientSession(client);
+        GetServiceController()->FinishClientSession(client);
+        // Finally, clear all state maintained by this client.
+        client->Reset();
         callback({Status::kSuccess});
       });
 }
@@ -754,25 +758,6 @@ ServiceController* ServiceControllerRouter::GetServiceController() {
     }
   }
   return service_controller_.get();
-}
-
-void ServiceControllerRouter::FinishClientSession(ClientProxy* client) {
-  // Disconnect from all the connected endpoints tied to this clientProxy.
-  for (auto& endpoint_id : client->GetPendingConnectedEndpoints()) {
-    GetServiceController()->DisconnectFromEndpoint(client, endpoint_id);
-  }
-
-  for (auto& endpoint_id : client->GetConnectedEndpoints()) {
-    GetServiceController()->DisconnectFromEndpoint(client, endpoint_id);
-  }
-
-  // Stop any advertising and discovery that may be underway due to this client.
-  GetServiceController()->StopAdvertising(client);
-  GetServiceController()->StopDiscovery(client);
-  GetServiceController()->ShutdownBwuManagerExecutors();
-
-  // Finally, clear all state maintained by this client.
-  client->Reset();
 }
 
 void ServiceControllerRouter::RouteToServiceController(const std::string& name,

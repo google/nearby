@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -227,6 +228,10 @@ class MockPcpHandler : public BasePcpHandler {
 
   ~MockPcpHandler() override { Shutdown(); }
 
+  void Shutdown() { BasePcpHandler::Shutdown(); }
+
+  void ShutdownSerialExecutor() { ShutdownSerialExecutorForTesting(); }
+
   // Expose protected inner types of a base type for mocking.
   using BasePcpHandler::ConnectImplResult;
   using BasePcpHandler::DiscoveredEndpoint;
@@ -366,6 +371,40 @@ class MockPcpHandler : public BasePcpHandler {
     return alarms_count.Get().result();
   }
 
+  int GetPendingAlarmsCountForTesting() {
+    Future<int> alarms_count;
+    RunOnPcpHandlerThread(
+        "GetPendingAlarmsCountForTesting",
+        [this, alarms_count]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+          alarms_count.Set(BasePcpHandler::GetPendingAlarmsCountForTesting());
+        });
+    return alarms_count.Get().result();
+  }
+
+  bool IsAcceptingIncomingConnections(std::int64_t client_id) {
+    Future<bool> accepting;
+    RunOnPcpHandlerThread(
+        "IsAcceptingIncomingConnections",
+        [this, client_id, accepting]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+          accepting.Set(
+              BasePcpHandler::IsAcceptingIncomingConnections(client_id));
+        });
+    return accepting.Get().result();
+  }
+
+  void ScheduleDelayedCloseAlarm(ClientProxy* client,
+                                 absl::string_view endpoint_id) {
+    absl::Notification done;
+    RunOnPcpHandlerThread(
+        "ScheduleDelayedCloseAlarm",
+        [this, client, endpoint_id = std::string(endpoint_id), &done]()
+            RUN_ON_PCP_HANDLER_THREAD() {
+              BasePcpHandler::ScheduleDelayedCloseAlarm(client, endpoint_id);
+              done.Notify();
+            });
+    done.WaitForNotification();
+  }
+
   void StartEndpointLostByMediumAlarms(
       ClientProxy* client,
       location::nearby::proto::connections::Medium medium) {
@@ -377,13 +416,14 @@ class MockPcpHandler : public BasePcpHandler {
   }
 
   void StopEndpointLostByMediumAlarm(
-      absl::string_view endpoint_id,
+      std::int64_t client_id, absl::string_view endpoint_id,
       location::nearby::proto::connections::Medium medium) {
     RunOnPcpHandlerThread("StopEndpointLostByMediumAlarm",
-                          [this, endpoint_id = std::string(endpoint_id),
+                          [this, client_id,
+                           endpoint_id = std::string(endpoint_id),
                            medium]() RUN_ON_PCP_HANDLER_THREAD() {
                             BasePcpHandler::StopEndpointLostByMediumAlarm(
-                                endpoint_id, medium);
+                                client_id, endpoint_id, medium);
                           });
   }
 
@@ -2323,7 +2363,8 @@ TEST_F(BasePcpHandlerTest, TestStartStopEndpointLostAlarm) {
   EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 0);
   pcp_handler.StartEndpointLostByMediumAlarms(client_.get(), Medium::BLUETOOTH);
   EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
-  pcp_handler.StopEndpointLostByMediumAlarm(endpoint_id, Medium::BLUETOOTH);
+  pcp_handler.StopEndpointLostByMediumAlarm(client_->GetClientId(), endpoint_id,
+                                            Medium::BLUETOOTH);
   EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 0);
   env_.Stop();
 }
@@ -3776,6 +3817,727 @@ TEST_F(BasePcpHandlerTest,
   RequestConnectionWithNullChannel(
       OperationResultCode::CONNECTIVITY_BT_CLIENT_SOCKET_CREATION_FAILURE);
   ASSERT_TRUE(attempt_logged.WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
+TEST_F(
+    BasePcpHandlerTest,
+    CancelPendingConnectionsClosesChannelAndPreventsUafAfterClientDestroyed) {
+  env_.Start();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartAdvertising(client_.get(), &pcp_handler, allowed);
+  EXPECT_CALL(pcp_handler, CanReceiveIncomingConnection)
+      .WillRepeatedly(Return(true));
+
+  constexpr absl::string_view kEndpointId = "ABCD";
+  auto channel_pair =
+      SetupConnection(Medium::BLUETOOTH, /*drop_first_write=*/false);
+  std::shared_ptr<MockEndpointChannel> client_channel =
+      std::move(channel_pair.first);
+  auto& server_channel = channel_pair.second;
+  MockEndpointChannel* server_channel_ptr = server_channel.get();
+
+  client_channel->Write(CreateConnectionRequestFrame(kEndpointId, /*nonce=*/1));
+
+  EXPECT_CALL(*server_channel_ptr, CloseImpl());
+  EXPECT_CALL(mock_connection_listener_.initiated_cb, Call).Times(0);
+
+  ASSERT_TRUE(pcp_handler
+                  .OnIncomingConnection(
+                      client_.get(), ByteArray("remote_endpoint_name"),
+                      std::move(server_channel), Medium::BLUETOOTH,
+                      NearbyDevice::Type::kConnectionsDevice)
+                  .Ok());
+
+  pcp_handler.CancelPendingConnections(client_.get());
+  em.UnregisterEndpointsForClient(client_.get());
+  client_.reset();
+
+  client_channel->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest,
+       ShutdownClosesPendingConnectionsBeforeEncryptionRunnerShutdown) {
+  env_.Start();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartAdvertising(client_.get(), &pcp_handler, allowed);
+  EXPECT_CALL(pcp_handler, CanReceiveIncomingConnection)
+      .WillRepeatedly(Return(true));
+
+  constexpr absl::string_view kEndpointId = "ABCD";
+  auto channel_pair =
+      SetupConnection(Medium::BLUETOOTH, /*drop_first_write=*/false);
+  std::shared_ptr<MockEndpointChannel> client_channel =
+      std::move(channel_pair.first);
+  auto& server_channel = channel_pair.second;
+  MockEndpointChannel* server_channel_ptr = server_channel.get();
+
+  client_channel->Write(CreateConnectionRequestFrame(kEndpointId, /*nonce=*/1));
+
+  EXPECT_CALL(*server_channel_ptr, CloseImpl());
+  ASSERT_TRUE(pcp_handler
+                  .OnIncomingConnection(
+                      client_.get(), ByteArray("remote_endpoint_name"),
+                      std::move(server_channel), Medium::BLUETOOTH,
+                      NearbyDevice::Type::kConnectionsDevice)
+                  .Ok());
+
+  pcp_handler.Shutdown();
+  client_channel->Close();
+  bwu.Shutdown();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest,
+       StopDiscoveryCancelsEndpointLostByMediumAlarmsAndPreventsUaf) {
+  env_.Start({.use_simulated_clock = true});
+  std::string service_id{"service"};
+  std::string endpoint_id{"ABCD"};
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartDiscovery(client_.get(), &pcp_handler, allowed);
+
+  EXPECT_CALL(mock_discovery_listener_.endpoint_found_cb, Call).Times(1);
+  EXPECT_CALL(mock_discovery_listener_.endpoint_lost_cb, Call).Times(0);
+  pcp_handler.OnEndpointFound(
+      client_.get(),
+      std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+          {
+              endpoint_id,
+              /*endpoint_info=*/ByteArray{"ABCD"},
+              service_id,
+              Medium::BLUETOOTH,
+              WebRtcState::kUndefined,
+          },
+          MockContext{nullptr},
+      }));
+
+  pcp_handler.StartEndpointLostByMediumAlarms(client_.get(), Medium::BLUETOOTH);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  EXPECT_CALL(pcp_handler, StopDiscoveryImpl(client_.get())).Times(1);
+  pcp_handler.StopDiscovery(client_.get());
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 0);
+  client_.reset();
+
+  env_.FastForward(absl::Seconds(11));
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest,
+       CancelPendingConnectionsCancelsRejectedConnectionDelayedCloseAlarm) {
+  env_.Start({.use_simulated_clock = true});
+  std::string endpoint_id{"1234"};
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartDiscovery(client_.get(), &pcp_handler, allowed);
+  auto channel_pair = SetupConnection(Medium::BLUETOOTH);
+  MockEndpointChannel* channel_a_ptr = channel_pair.first.get();
+  std::shared_ptr<MockEndpointChannel> channel_b =
+      std::move(channel_pair.second);
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(1);
+  EXPECT_CALL(*channel_a_ptr, CloseImpl()).Times(1);
+  RequestConnection(endpoint_id, std::move(channel_pair.first), channel_b,
+                    client_.get(), &pcp_handler, Medium::BLUETOOTH);
+
+  EXPECT_EQ(pcp_handler.RejectConnection(client_.get(), endpoint_id),
+            Status{Status::kSuccess});
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+  // RejectConnection removed the endpoint from ClientProxy::connections_ while
+  // scheduling a delayed close alarm in pending_alarms_ and leaving the
+  // EndpointManager workers active. CancelPendingConnections must cancel the
+  // alarm and unregister the endpoint before ClientProxy is destroyed.
+  pcp_handler.CancelPendingConnections(client_.get());
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 0);
+  em.UnregisterEndpointsForClient(client_.get());
+  client_.reset();
+
+  env_.FastForward(absl::Seconds(5));
+  channel_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest, DelayedCloseRejectedConnectionCleansUpPendingAlarm) {
+  env_.Start({.use_simulated_clock = true});
+  std::string endpoint_id{"1234"};
+  absl::Notification channel_closed;
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartDiscovery(client_.get(), &pcp_handler, allowed);
+  auto channel_pair = SetupConnection(Medium::BLUETOOTH);
+  MockEndpointChannel* channel_a_ptr = channel_pair.first.get();
+  std::shared_ptr<MockEndpointChannel> channel_b =
+      std::move(channel_pair.second);
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(1);
+  EXPECT_CALL(*channel_a_ptr, CloseImpl()).WillOnce([&channel_closed]() {
+    channel_closed.Notify();
+  });
+  RequestConnection(endpoint_id, std::move(channel_pair.first), channel_b,
+                    client_.get(), &pcp_handler, Medium::BLUETOOTH);
+
+  EXPECT_EQ(pcp_handler.RejectConnection(client_.get(), endpoint_id),
+            Status{Status::kSuccess});
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+
+  // Let the 2-second delayed close alarm fire normally and verify it erases
+  // the entry from pending_alarms_ so a later CancelPendingConnections() does
+  // not see a stale entry.
+  env_.FastForward(absl::Seconds(3));
+  ASSERT_TRUE(channel_closed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 0);
+
+  // Flush EndpointManager's serial executor so the in-flight DiscardEndpoint
+  // task completes before destroying client_.
+  pcp_handler.CancelPendingConnections(client_.get());
+  em.UnregisterEndpointsForClient(client_.get());
+  client_.reset();
+
+  channel_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest, CancelPendingConnectionsIsolatesOtherClients) {
+  env_.Start({.use_simulated_clock = true});
+  std::atomic<bool> server_pending_a_closed{false};
+  std::atomic<bool> channel_rejected_a_closed{false};
+  std::atomic<bool> server_pending_b_closed{false};
+  absl::Notification channel_rejected_b_closed;
+  absl::Notification endpoint_b_lost;
+  ClientProxy* client_a = client_.get();
+  auto client_b = std::make_unique<ClientProxy>();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  // Use BLUETOOTH for advertising/discovery so RequestConnection only registers
+  // A222/B222 on BLUETOOTH, leaving BLE and WIFI_LAN exclusively for the
+  // per-client endpoint_lost_by_medium_alarms_ below.
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartAdvertising(client_a, &pcp_handler, allowed);
+  StartAdvertising(client_b.get(), &pcp_handler, allowed);
+  StartDiscovery(client_a, &pcp_handler, allowed);
+  StartDiscovery(client_b.get(), &pcp_handler, allowed);
+  EXPECT_CALL(pcp_handler, CanReceiveIncomingConnection)
+      .WillRepeatedly(Return(true));
+
+  // 1. Pre-initiation pending connections for both clients.
+  auto pending_pair_a =
+      SetupConnection(Medium::BLUETOOTH, /*drop_first_write=*/false);
+  std::shared_ptr<MockEndpointChannel> peer_pending_a =
+      std::move(pending_pair_a.first);
+  EXPECT_CALL(*pending_pair_a.second, CloseImpl())
+      .WillOnce([&server_pending_a_closed]() {
+        server_pending_a_closed.store(true, std::memory_order_release);
+      });
+  peer_pending_a->Write(CreateConnectionRequestFrame("AAAA", /*nonce=*/1));
+  ASSERT_TRUE(pcp_handler
+                  .OnIncomingConnection(client_a, ByteArray("remote_a"),
+                                        std::move(pending_pair_a.second),
+                                        Medium::BLUETOOTH,
+                                        NearbyDevice::Type::kConnectionsDevice)
+                  .Ok());
+
+  auto pending_pair_b =
+      SetupConnection(Medium::BLUETOOTH, /*drop_first_write=*/false);
+  std::shared_ptr<MockEndpointChannel> peer_pending_b =
+      std::move(pending_pair_b.first);
+  EXPECT_CALL(*pending_pair_b.second, CloseImpl())
+      .WillOnce([&server_pending_b_closed]() {
+        server_pending_b_closed.store(true, std::memory_order_release);
+      });
+  peer_pending_b->Write(CreateConnectionRequestFrame("BBBB", /*nonce=*/2));
+  ASSERT_TRUE(pcp_handler
+                  .OnIncomingConnection(client_b.get(), ByteArray("remote_b"),
+                                        std::move(pending_pair_b.second),
+                                        Medium::BLUETOOTH,
+                                        NearbyDevice::Type::kConnectionsDevice)
+                  .Ok());
+
+  // 2. Delayed-close pending_alarms_ for both clients.
+  auto rejected_pair_a = SetupConnection(Medium::BLUETOOTH);
+  std::shared_ptr<MockEndpointChannel> peer_rejected_a =
+      std::move(rejected_pair_a.second);
+  auto rejected_pair_b = SetupConnection(Medium::BLUETOOTH);
+  std::shared_ptr<MockEndpointChannel> peer_rejected_b =
+      std::move(rejected_pair_b.second);
+
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(2);
+  EXPECT_CALL(*rejected_pair_a.first, CloseImpl())
+      .WillOnce([&channel_rejected_a_closed]() {
+        channel_rejected_a_closed.store(true, std::memory_order_release);
+      });
+  EXPECT_CALL(*rejected_pair_b.first, CloseImpl())
+      .WillOnce([&channel_rejected_b_closed]() {
+        channel_rejected_b_closed.Notify();
+      });
+
+  RequestConnection("A222", std::move(rejected_pair_a.first), peer_rejected_a,
+                    client_a, &pcp_handler, Medium::BLUETOOTH);
+  EXPECT_EQ(pcp_handler.RejectConnection(client_a, "A222"),
+            Status{Status::kSuccess});
+
+  RequestConnection("B222", std::move(rejected_pair_b.first), peer_rejected_b,
+                    client_b.get(), &pcp_handler, Medium::BLUETOOTH);
+  EXPECT_EQ(pcp_handler.RejectConnection(client_b.get(), "B222"),
+            Status{Status::kSuccess});
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 2);
+
+  // 3. endpoint_lost_by_medium_alarms_ for both clients on distinct mediums.
+  EXPECT_CALL(mock_discovery_listener_.endpoint_found_cb, Call).Times(2);
+  pcp_handler.OnEndpointFound(
+      client_a, std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+                    {"A333", ByteArray{"A333"}, "service", Medium::BLE,
+                     WebRtcState::kUndefined},
+                    MockContext{nullptr},
+                }));
+  pcp_handler.OnEndpointFound(
+      client_b.get(),
+      std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+          {"B333", ByteArray{"B333"}, "service", Medium::WIFI_LAN,
+           WebRtcState::kUndefined},
+          MockContext{nullptr},
+      }));
+  pcp_handler.StartEndpointLostByMediumAlarms(client_a, Medium::BLE);
+  pcp_handler.StartEndpointLostByMediumAlarms(client_b.get(), Medium::WIFI_LAN);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 2);
+
+  // Cancel client_a only and free it. client_b's pending connection,
+  // delayed-close alarm, and endpoint-lost alarm must remain intact.
+  pcp_handler.CancelPendingConnections(client_a);
+  em.UnregisterEndpointsForClient(client_a);
+  client_.reset();
+
+  EXPECT_TRUE(server_pending_a_closed.load(std::memory_order_acquire));
+  EXPECT_TRUE(channel_rejected_a_closed.load(std::memory_order_acquire));
+  EXPECT_FALSE(server_pending_b_closed.load(std::memory_order_acquire));
+  EXPECT_FALSE(channel_rejected_b_closed.HasBeenNotified());
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  // Advancing simulated clock fires only client_b's alarms without touching the
+  // destroyed client_a.
+  EXPECT_CALL(mock_discovery_listener_.endpoint_lost_cb, Call("B333"))
+      .WillOnce([&endpoint_b_lost]() { endpoint_b_lost.Notify(); });
+  env_.FastForward(absl::Seconds(11));
+  ASSERT_TRUE(channel_rejected_b_closed.WaitForNotificationWithTimeout(
+      absl::Seconds(5)));
+  ASSERT_TRUE(endpoint_b_lost.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 0);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 0);
+
+  pcp_handler.CancelPendingConnections(client_b.get());
+  EXPECT_TRUE(server_pending_b_closed.load(std::memory_order_acquire));
+  em.UnregisterEndpointsForClient(client_b.get());
+  client_b.reset();
+
+  peer_pending_a->Close();
+  peer_pending_b->Close();
+  peer_rejected_a->Close();
+  peer_rejected_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest,
+       ReplacingAlarmsCancelsPreviousClientTimersAndFiresReplacements) {
+  env_.Start({.use_simulated_clock = true});
+  absl::Notification channel_b_closed;
+  absl::Notification endpoint_b_lost;
+  ClientProxy* client_a = client_.get();
+  auto client_b = std::make_unique<ClientProxy>();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartDiscovery(client_a, &pcp_handler, allowed);
+  StartDiscovery(client_b.get(), &pcp_handler, allowed);
+
+  // Register an endpoint for client_b on "1234" so a replacement delayed-close
+  // timer can close it when fired.
+  auto channel_pair = SetupConnection(Medium::BLUETOOTH);
+  std::shared_ptr<MockEndpointChannel> peer_channel =
+      std::move(channel_pair.second);
+  EXPECT_CALL(*channel_pair.first, CloseImpl()).WillOnce([&channel_b_closed]() {
+    channel_b_closed.Notify();
+  });
+  RequestConnection("1234", std::move(channel_pair.first), peer_channel,
+                    client_b.get(), &pcp_handler, Medium::BLUETOOTH);
+
+  // Inject a BLE endpoint "ABCD" for endpoint-lost timer testing.
+  EXPECT_CALL(mock_discovery_listener_.endpoint_found_cb, Call).Times(1);
+  pcp_handler.OnEndpointFound(
+      client_b.get(),
+      std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+          {"ABCD", ByteArray{"ABCD"}, "service", Medium::BLE,
+           WebRtcState::kUndefined},
+          MockContext{nullptr},
+      }));
+
+  // Arm both timers for client_a at t=0.
+  pcp_handler.StartEndpointLostByMediumAlarms(client_a, Medium::BLE);
+  pcp_handler.ScheduleDelayedCloseAlarm(client_a, "1234");
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+
+  // Advance to t=1s, then arm client_b's timers for the same endpoint/medium.
+  // `endpoint_lost_by_medium_alarms_` is keyed per (client_id, medium,
+  // endpoint_id) so both clients coexist (count = 2), while `pending_alarms_`
+  // is keyed by endpoint_id so client_b replaces client_a's entry (count = 1).
+  env_.FastForward(absl::Seconds(1));
+  pcp_handler.StartEndpointLostByMediumAlarms(client_b.get(), Medium::BLE);
+  pcp_handler.ScheduleDelayedCloseAlarm(client_b.get(), "1234");
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 2);
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+
+  // Cancel client_a's alarms and free client_a while keeping client_b's intact.
+  pcp_handler.CancelPendingConnections(client_a);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+  client_.reset();
+
+  // At t=2s, client_a's cancelled delayed-close timer must not touch freed
+  // client_a or erase/fire client_b's replacement timer. Also replace
+  // client_b's own endpoint-lost timer so it now expires at t=12s instead of
+  // t=11s.
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call("1234", _)).Times(1);
+  EXPECT_CALL(mock_discovery_listener_.endpoint_lost_cb, Call("ABCD"))
+      .WillOnce([&endpoint_b_lost]() { endpoint_b_lost.Notify(); });
+  env_.FastForward(absl::Seconds(1));
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+  EXPECT_FALSE(channel_b_closed.HasBeenNotified());
+  pcp_handler.StartEndpointLostByMediumAlarms(client_b.get(), Medium::BLE);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  // At t=3s, client_b's replacement delayed-close timer fires cleanly.
+  env_.FastForward(absl::Seconds(1));
+  ASSERT_TRUE(
+      channel_b_closed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 0);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  // At t=10s (client_a's cancelled timer) and t=11s (client_b's replaced first
+  // timer), neither expired timer fires or touches freed client_a.
+  env_.FastForward(absl::Seconds(8));
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+  EXPECT_FALSE(endpoint_b_lost.HasBeenNotified());
+
+  // At t=12s, client_b's replacement endpoint-lost timer fires cleanly.
+  env_.FastForward(absl::Seconds(1));
+  ASSERT_TRUE(endpoint_b_lost.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 0);
+
+  pcp_handler.CancelPendingConnections(client_b.get());
+  em.UnregisterEndpointsForClient(client_b.get());
+  client_b.reset();
+
+  peer_channel->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest, CancelPendingConnectionsDoesNotHangAfterShutdown) {
+  env_.Start({.use_simulated_clock = true});
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  pcp_handler.Shutdown();
+  pcp_handler.CancelPendingConnections(client_.get());
+
+  // Also cover the concurrent Shutdown() race where serial_executor_ is
+  // already shut down before closed_ is observed by RunOnPcpHandlerThread().
+  MockPcpHandler racing_handler(&m, &em, &ecm, &bwu);
+  racing_handler.ShutdownSerialExecutor();
+  racing_handler.CancelPendingConnections(client_.get());
+
+  racing_handler.Shutdown();
+  bwu.Shutdown();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest, PendingAlarmsMatchByClientIdNotPointerAddress) {
+  env_.Start({.use_simulated_clock = true});
+  std::optional<ClientProxy> client_slot;
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  ClientProxy* client_a = &client_slot.emplace();
+  const std::uintptr_t client_a_addr =
+      reinterpret_cast<std::uintptr_t>(client_a);
+  const std::int64_t client_a_id = client_a->GetClientId();
+  StartDiscovery(client_a, &pcp_handler, allowed);
+
+  EXPECT_CALL(mock_discovery_listener_.endpoint_found_cb, Call).Times(1);
+  pcp_handler.OnEndpointFound(
+      client_a,
+      std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+          {"ABCD", ByteArray{"ABCD"}, "service", Medium::BLE,
+           WebRtcState::kUndefined},
+          MockContext{nullptr},
+      }));
+  pcp_handler.StartEndpointLostByMediumAlarms(client_a, Medium::BLE);
+  pcp_handler.ScheduleDelayedCloseAlarm(client_a, "1234");
+  ASSERT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+  ASSERT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+
+  // Destroy client_a and construct a new ClientProxy at the exact same address.
+  // Because simulated time does not advance, client_a's timers do not fire.
+  client_slot.reset();
+  ClientProxy* client_b = &client_slot.emplace();
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(client_b), client_a_addr);
+  ASSERT_NE(client_b->GetClientId(), client_a_id);
+
+  // Neither StopEndpointLostByMediumAlarm, StopDiscovery, nor
+  // CancelPendingConnections for client_b should match client_a's alarms solely
+  // because the pointer address was reused.
+  pcp_handler.StopEndpointLostByMediumAlarm(client_b->GetClientId(), "ABCD",
+                                            Medium::BLE);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  StartDiscovery(client_b, &pcp_handler, allowed);
+  EXPECT_CALL(pcp_handler, StopDiscoveryImpl(client_b)).Times(1);
+  pcp_handler.StopDiscovery(client_b);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  pcp_handler.CancelPendingConnections(client_b);
+  EXPECT_EQ(pcp_handler.GetPendingAlarmsCountForTesting(), 1);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  pcp_handler.Shutdown();
+  client_slot.reset();
+  bwu.Shutdown();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest,
+       StopEndpointLostByMediumAlarmOnlyStopsMatchingClient) {
+  env_.Start({.use_simulated_clock = true});
+  absl::Notification endpoint_a_lost;
+  ClientProxy* client_a = client_.get();
+  auto client_b = std::make_unique<ClientProxy>();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartDiscovery(client_a, &pcp_handler, allowed);
+  StartDiscovery(client_b.get(), &pcp_handler, allowed);
+
+  EXPECT_CALL(mock_discovery_listener_.endpoint_found_cb, Call).Times(2);
+  pcp_handler.OnEndpointFound(
+      client_a,
+      std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+          {"ABCD", ByteArray{"ABCD"}, "service", Medium::BLE,
+           WebRtcState::kUndefined},
+          MockContext{nullptr},
+      }));
+  pcp_handler.OnEndpointFound(
+      client_a,
+      std::make_shared<MockDiscoveredEndpoint>(MockDiscoveredEndpoint{
+          {"EFGH", ByteArray{"EFGH"}, "service", Medium::BLE,
+           WebRtcState::kUndefined},
+          MockContext{nullptr},
+      }));
+
+  pcp_handler.StartEndpointLostByMediumAlarms(client_a, Medium::BLE);
+  ASSERT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 2);
+
+  // Stopping alarms for client_b must leave client_a's alarms untouched.
+  pcp_handler.StopEndpointLostByMediumAlarm(client_b->GetClientId(), "ABCD",
+                                            Medium::BLE);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 2);
+
+  // Stopping an alarm for client_a cancels only that endpoint's alarm.
+  pcp_handler.StopEndpointLostByMediumAlarm(client_a->GetClientId(), "EFGH",
+                                            Medium::BLE);
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 1);
+
+  // Advancing simulated clock fires only client_a's unstopped "ABCD" alarm.
+  EXPECT_CALL(mock_discovery_listener_.endpoint_lost_cb, Call("ABCD"))
+      .WillOnce([&endpoint_a_lost]() { endpoint_a_lost.Notify(); });
+  EXPECT_CALL(mock_discovery_listener_.endpoint_lost_cb, Call("EFGH")).Times(0);
+  env_.FastForward(absl::Seconds(11));
+  ASSERT_TRUE(endpoint_a_lost.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(pcp_handler.GetEndpointLostByMediumAlarmsCount(), 0);
+
+  pcp_handler.Shutdown();
+  client_b.reset();
+  bwu.Shutdown();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest, HasPendingConnectionsScopedToClient) {
+  env_.Start();
+  ClientProxy* client_a = client_.get();
+  auto client_b = std::make_unique<ClientProxy>();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartDiscovery(client_a, &pcp_handler, allowed);
+  StartAdvertising(client_b.get(), &pcp_handler, allowed);
+  EXPECT_CALL(pcp_handler, CanReceiveIncomingConnection)
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(AtLeast(0));
+
+  // Pending outgoing connection for client_a only.
+  auto outgoing_pair_a = SetupConnection(Medium::BLUETOOTH);
+  std::shared_ptr<MockEndpointChannel> peer_outgoing_a =
+      std::move(outgoing_pair_a.second);
+  EXPECT_CALL(*outgoing_pair_a.first, CloseImpl()).Times(AtLeast(0));
+  EXPECT_CALL(*peer_outgoing_a, CloseImpl()).Times(AtLeast(0));
+  RequestConnection("A111", std::move(outgoing_pair_a.first), peer_outgoing_a,
+                    client_a, &pcp_handler, Medium::BLUETOOTH);
+
+  EXPECT_TRUE(pcp_handler.HasOutgoingConnectionsForTest(client_a));
+  EXPECT_FALSE(pcp_handler.HasIncomingConnectionsForTest(client_a));
+  EXPECT_FALSE(pcp_handler.HasOutgoingConnectionsForTest(client_b.get()));
+  EXPECT_FALSE(pcp_handler.HasIncomingConnectionsForTest(client_b.get()));
+
+  // Pending incoming connection for client_b only.
+  auto incoming_pair_b =
+      SetupConnection(Medium::BLUETOOTH, /*drop_first_write=*/false);
+  std::shared_ptr<MockEndpointChannel> peer_incoming_b =
+      std::move(incoming_pair_b.first);
+  EXPECT_CALL(*incoming_pair_b.second, CloseImpl()).Times(AtLeast(0));
+  EXPECT_CALL(*peer_incoming_b, CloseImpl()).Times(AtLeast(0));
+  peer_incoming_b->Write(CreateConnectionRequestFrame("B111", /*nonce=*/1));
+  ASSERT_TRUE(pcp_handler
+                  .OnIncomingConnection(client_b.get(), ByteArray("remote_b"),
+                                        std::move(incoming_pair_b.second),
+                                        Medium::BLUETOOTH,
+                                        NearbyDevice::Type::kConnectionsDevice)
+                  .Ok());
+
+  EXPECT_TRUE(pcp_handler.HasOutgoingConnectionsForTest(client_a));
+  EXPECT_FALSE(pcp_handler.HasIncomingConnectionsForTest(client_a));
+  EXPECT_FALSE(pcp_handler.HasOutgoingConnectionsForTest(client_b.get()));
+  EXPECT_TRUE(pcp_handler.HasIncomingConnectionsForTest(client_b.get()));
+
+  // Cancelling client_a clears only client_a's pending outgoing connection.
+  pcp_handler.CancelPendingConnections(client_a);
+  EXPECT_FALSE(pcp_handler.HasOutgoingConnectionsForTest(client_a));
+  EXPECT_FALSE(pcp_handler.HasIncomingConnectionsForTest(client_a));
+  EXPECT_FALSE(pcp_handler.HasOutgoingConnectionsForTest(client_b.get()));
+  EXPECT_TRUE(pcp_handler.HasIncomingConnectionsForTest(client_b.get()));
+
+  pcp_handler.CancelPendingConnections(client_b.get());
+  em.UnregisterEndpointsForClient(client_b.get());
+  client_b.reset();
+
+  peer_outgoing_a->Close();
+  peer_incoming_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_F(BasePcpHandlerTest, ActiveIncomingClientsTrackedAcrossLifecycle) {
+  env_.Start();
+  ClientProxy* client_a = client_.get();
+  auto client_b = std::make_unique<ClientProxy>();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  const std::int64_t client_a_id = client_a->GetClientId();
+  const std::int64_t client_b_id = client_b->GetClientId();
+
+  EXPECT_FALSE(pcp_handler.IsAcceptingIncomingConnections(client_a_id));
+  EXPECT_FALSE(pcp_handler.IsAcceptingIncomingConnections(client_b_id));
+
+  BooleanMediumSelector allowed{.bluetooth = true};
+  StartAdvertising(client_a, &pcp_handler, allowed);
+  StartAdvertising(client_b.get(), &pcp_handler, allowed);
+  EXPECT_TRUE(pcp_handler.IsAcceptingIncomingConnections(client_a_id));
+  EXPECT_TRUE(pcp_handler.IsAcceptingIncomingConnections(client_b_id));
+
+  // Stopping advertising for client_a clears only client_a.
+  EXPECT_CALL(pcp_handler, StopAdvertisingImpl(client_a))
+      .WillOnce(Return(Status{Status::kSuccess}));
+  pcp_handler.StopAdvertising(client_a);
+  EXPECT_FALSE(pcp_handler.IsAcceptingIncomingConnections(client_a_id));
+  EXPECT_TRUE(pcp_handler.IsAcceptingIncomingConnections(client_b_id));
+
+  // V3 listening tracks client_a independently and clears on stop.
+  v3::ConnectionListeningOptions listening_options{
+      .strategy = Strategy::kP2pCluster,
+      .enable_bluetooth_listening = true,
+  };
+  EXPECT_CALL(pcp_handler, StartListeningForIncomingConnectionsImpl)
+      .WillOnce(Return(
+          MockPcpHandler::StartOperationResult{.status = {Status::kSuccess}}));
+  ASSERT_TRUE(pcp_handler
+                  .StartListeningForIncomingConnections(
+                      client_a, "service", listening_options, {})
+                  .first.Ok());
+  EXPECT_TRUE(pcp_handler.IsAcceptingIncomingConnections(client_a_id));
+
+  EXPECT_CALL(pcp_handler, StopListeningForIncomingConnectionsImpl(client_a));
+  pcp_handler.StopListeningForIncomingConnections(client_a);
+  EXPECT_FALSE(pcp_handler.IsAcceptingIncomingConnections(client_a_id));
+
+  // CancelPendingConnections also clears active incoming state for client_b
+  // even if StopAdvertising was not called on this handler.
+  pcp_handler.CancelPendingConnections(client_b.get());
+  EXPECT_FALSE(pcp_handler.IsAcceptingIncomingConnections(client_b_id));
+
+  client_b.reset();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
 }
 
 }  // namespace

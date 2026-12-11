@@ -1435,5 +1435,277 @@ TEST_F(EndpointManagerTest, KeepAliveTimeoutDisconnectsEndpoint) {
   EXPECT_TRUE(channel_closed->WaitForNotificationWithTimeout(absl::Seconds(5)));
 }
 
+TEST_F(EndpointManagerTest,
+       UnregisterEndpointsForClientDrainsTrailingWorkerExitBeforeReset) {
+  class NotifyingSingleThreadExecutor : public SingleThreadExecutor {
+   public:
+    using SingleThreadExecutor::Execute;
+
+    explicit NotifyingSingleThreadExecutor(absl::Notification* on_flush_queued)
+        : on_flush_queued_(on_flush_queued) {}
+
+    bool Execute(const std::string& name, Runnable&& runnable) override {
+      bool result = SingleThreadExecutor::Execute(name, std::move(runnable));
+      if (name == "unregister-client-endpoints" &&
+          on_flush_queued_ != nullptr && !on_flush_queued_->HasBeenNotified()) {
+        on_flush_queued_->Notify();
+      }
+      return result;
+    }
+
+   private:
+    absl::Notification* on_flush_queued_;
+  };
+
+  absl::Notification read_started;
+  absl::Notification channel_closed;
+  absl::Notification in_disconnect_processor;
+  absl::Notification allow_disconnect_finish;
+  absl::Notification unregister_queued;
+
+  EndpointChannelManager ecm;
+  MockFrameProcessor frame_processor;
+  TestEndpointManager em(&ecm, std::make_unique<NotifyingSingleThreadExecutor>(
+                                   &unregister_queued));
+  absl::Cleanup unblock_disconnect = [&]() {
+    if (!allow_disconnect_finish.HasBeenNotified()) {
+      allow_disconnect_finish.Notify();
+    }
+    em.UnregisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION,
+                                &frame_processor);
+  };
+
+  auto endpoint_channel = std::make_unique<MockEndpointChannel>();
+  EXPECT_CALL(*endpoint_channel, GetMedium())
+      .WillRepeatedly(Return(Medium::BLE));
+  EXPECT_CALL(*endpoint_channel, GetLastReadTimestamp())
+      .WillRepeatedly(Return(start_time_));
+  EXPECT_CALL(*endpoint_channel, GetLastWriteTimestamp())
+      .WillRepeatedly(Return(start_time_));
+  EXPECT_CALL(*endpoint_channel, Read())
+      .WillOnce([&read_started, &channel_closed]() {
+        read_started.Notify();
+        channel_closed.WaitForNotification();
+        return ExceptionOr<ByteArray>(Exception::kIo);
+      })
+      .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
+  EXPECT_CALL(*endpoint_channel, Write(_))
+      .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+  EXPECT_CALL(*endpoint_channel, Close(_))
+      .WillRepeatedly([&channel_closed](DisconnectionReason /*reason*/) {
+        if (!channel_closed.HasBeenNotified()) {
+          channel_closed.Notify();
+        }
+      });
+
+  EXPECT_CALL(frame_processor, OnEndpointDisconnect)
+      .WillOnce([&in_disconnect_processor, &allow_disconnect_finish](
+                    ClientProxy* /*client*/, const std::string& /*service_id*/,
+                    const std::string& /*endpoint_id*/,
+                    std::shared_ptr<absl::Notification> barrier,
+                    DisconnectionReason /*reason*/) {
+        in_disconnect_processor.Notify();
+        allow_disconnect_finish.WaitForNotification();
+        barrier->Notify();
+      });
+  em.RegisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION,
+                            &frame_processor);
+
+  EXPECT_CALL(mock_listener_.initiated_cb, Call).Times(1);
+  em.RegisterEndpoint(client_.get(), endpoint_id_, info_, connection_options_,
+                      std::move(endpoint_channel), listener_,
+                      connection_token_);
+  ASSERT_TRUE(read_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Queue an async DiscardEndpoint and wait until RemoveEndpoint is mid-flight
+  // (after closing the channel and before RemoveEndpointState joins
+  // reader_thread_ and keep_alive_thread_).
+  em.DiscardEndpoint(client_.get(), endpoint_id_,
+                     DisconnectionReason::UNFINISHED);
+  ASSERT_TRUE(
+      in_disconnect_processor.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Start UnregisterEndpointsForClient() from another thread while
+  // RemoveEndpoint is blocked so Pass 1 is queued BEFORE keep_alive_thread_ /
+  // reader_thread_ exit and enqueue trailing DiscardEndpoint(..., IO_ERROR)
+  // tasks.
+  absl::Notification unregister_done;
+  SingleThreadExecutor unregister_caller;
+  unregister_caller.Execute(
+      "call-unregister-client",
+      [&em, client = client_.get(), &unregister_done]() {
+        em.UnregisterEndpointsForClient(client);
+        unregister_done.Notify();
+      });
+  ASSERT_TRUE(
+      unregister_queued.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  allow_disconnect_finish.Notify();
+
+  ASSERT_TRUE(unregister_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  unregister_caller.Shutdown();
+
+  // Destroying ClientProxy immediately after UnregisterEndpointsForClient()
+  // must not UAF on any trailing worker-exit DiscardEndpoint(..., IO_ERROR)
+  // task.
+  client_.reset();
+  em.UnregisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION,
+                              &frame_processor);
+}
+
+TEST_F(EndpointManagerTest,
+       UnregisterEndpointsForClientJoinsActiveReaderAndKeepAliveWorkers) {
+  absl::Notification read_started;
+  absl::Notification channel_closed;
+  absl::Cleanup cleanup = [&]() {
+    if (client_ != nullptr) {
+      em_.UnregisterEndpointsForClient(client_.get());
+    }
+  };
+
+  auto endpoint_channel = std::make_unique<MockEndpointChannel>();
+  EXPECT_CALL(*endpoint_channel, GetMedium())
+      .WillRepeatedly(Return(Medium::BLE));
+  EXPECT_CALL(*endpoint_channel, GetLastReadTimestamp())
+      .WillRepeatedly(Return(start_time_));
+  EXPECT_CALL(*endpoint_channel, GetLastWriteTimestamp())
+      .WillRepeatedly(Return(start_time_));
+  EXPECT_CALL(*endpoint_channel, Read())
+      .WillOnce([&read_started, &channel_closed]() {
+        read_started.Notify();
+        channel_closed.WaitForNotification();
+        return ExceptionOr<ByteArray>(Exception::kIo);
+      })
+      .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
+  EXPECT_CALL(*endpoint_channel, Write(_))
+      .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+  EXPECT_CALL(*endpoint_channel, Close(_))
+      .WillRepeatedly([&channel_closed](DisconnectionReason /*reason*/) {
+        if (!channel_closed.HasBeenNotified()) {
+          channel_closed.Notify();
+        }
+      });
+
+  EXPECT_CALL(mock_listener_.initiated_cb, Call).Times(1);
+  em_.RegisterEndpoint(client_.get(), endpoint_id_, info_, connection_options_,
+                       std::move(endpoint_channel), listener_,
+                       connection_token_);
+  ASSERT_TRUE(read_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Simulate ClientProxy no longer tracking `endpoint_id_` (e.g. after
+  // OnConnectionRejected) while EndpointManager's reader_thread_ and
+  // keep_alive_thread_ are still running with a captured `ClientProxy*`.
+  EXPECT_CALL(mock_listener_.rejected_cb, Call).Times(1);
+  client_->OnConnectionRejected(endpoint_id_, {Status::kConnectionRejected});
+  ASSERT_TRUE(client_->GetPendingConnectedEndpoints().empty());
+  ASSERT_TRUE(client_->GetConnectedEndpoints().empty());
+
+  em_.UnregisterEndpointsForClient(client_.get());
+  EXPECT_TRUE(channel_closed.HasBeenNotified());
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(endpoint_id_), nullptr);
+
+  // Destroying ClientProxy immediately must not UAF in reader_thread_,
+  // keep_alive_thread_, or any trailing DiscardEndpoint task.
+  client_.reset();
+}
+
+TEST_F(EndpointManagerTest, UnregisterEndpointsForClientIsolatesOtherClients) {
+  auto client_b = std::make_unique<ClientProxy>();
+  const std::string endpoint_a = "EP_A";
+  const std::string endpoint_b = "EP_B";
+
+  absl::Notification read_a_started;
+  absl::Notification read_b_started;
+  absl::Notification channel_a_closed;
+  absl::Notification channel_b_closed;
+  absl::Cleanup cleanup = [&]() {
+    if (client_ != nullptr) {
+      em_.UnregisterEndpointsForClient(client_.get());
+    }
+    if (client_b != nullptr) {
+      em_.UnregisterEndpointsForClient(client_b.get());
+    }
+  };
+
+  auto make_channel = [&](absl::Notification& read_started,
+                          absl::Notification& channel_closed) {
+    auto channel = std::make_unique<MockEndpointChannel>();
+    EXPECT_CALL(*channel, GetMedium()).WillRepeatedly(Return(Medium::BLE));
+    EXPECT_CALL(*channel, GetLastReadTimestamp())
+        .WillRepeatedly(Return(start_time_));
+    EXPECT_CALL(*channel, GetLastWriteTimestamp())
+        .WillRepeatedly(Return(start_time_));
+    EXPECT_CALL(*channel, Read())
+        .WillOnce([&read_started, &channel_closed]() {
+          read_started.Notify();
+          channel_closed.WaitForNotification();
+          return ExceptionOr<ByteArray>(Exception::kIo);
+        })
+        .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
+    EXPECT_CALL(*channel, Write(_))
+        .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+    EXPECT_CALL(*channel, Close(_))
+        .WillRepeatedly([&channel_closed](DisconnectionReason /*reason*/) {
+          if (!channel_closed.HasBeenNotified()) {
+            channel_closed.Notify();
+          }
+        });
+    return channel;
+  };
+
+  EXPECT_CALL(mock_listener_.initiated_cb, Call).Times(1);
+  em_.RegisterEndpoint(client_.get(), endpoint_a, info_, connection_options_,
+                       make_channel(read_a_started, channel_a_closed),
+                       listener_, connection_token_);
+  em_.RegisterEndpoint(client_b.get(), endpoint_b, info_, connection_options_,
+                       make_channel(read_b_started, channel_b_closed),
+                       ConnectionListener{}, connection_token_);
+  ASSERT_TRUE(read_a_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  ASSERT_TRUE(read_b_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Unregistering client_ must tear down endpoint_a and allow freeing client_
+  // without affecting client_b's endpoint_b.
+  em_.UnregisterEndpointsForClient(client_.get());
+  client_.reset();
+
+  EXPECT_TRUE(channel_a_closed.HasBeenNotified());
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(endpoint_a), nullptr);
+  EXPECT_FALSE(channel_b_closed.HasBeenNotified());
+  EXPECT_NE(ecm_.GetChannelForEndpoint(endpoint_b), nullptr);
+
+  em_.UnregisterEndpointsForClient(client_b.get());
+  EXPECT_TRUE(channel_b_closed.HasBeenNotified());
+  client_b.reset();
+}
+
+TEST_F(EndpointManagerTest,
+       UnregisterEndpointsForClientReturnsImmediatelyWhenExecutorRejectsTask) {
+  class RejectingSingleThreadExecutor : public SingleThreadExecutor {
+   public:
+    using SingleThreadExecutor::Execute;
+
+    bool Execute(const std::string& name, Runnable&& runnable) override {
+      if (name == "unregister-client-endpoints") {
+        ++rejected_calls_;
+        return false;
+      }
+      return SingleThreadExecutor::Execute(name, std::move(runnable));
+    }
+
+    int rejected_calls() const { return rejected_calls_; }
+
+   private:
+    int rejected_calls_ = 0;
+  };
+
+  EndpointChannelManager ecm;
+  auto executor = std::make_unique<RejectingSingleThreadExecutor>();
+  const RejectingSingleThreadExecutor* executor_ptr = executor.get();
+  TestEndpointManager em(&ecm, std::move(executor));
+
+  em.UnregisterEndpointsForClient(client_.get());
+
+  EXPECT_EQ(executor_ptr->rejected_calls(), 1);
+}
+
 }  // namespace
 }  // namespace nearby::connections
