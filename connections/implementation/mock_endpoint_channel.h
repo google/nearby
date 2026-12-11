@@ -31,6 +31,8 @@ namespace nearby::connections {
 class MockEndpointChannel : public EndpointChannel {
  public:
   MOCK_METHOD(ExceptionOr<ByteArray>, Read, (), (override));
+  MOCK_METHOD(ExceptionOr<ByteArray>, ReadWithTimeout, (absl::Duration timeout),
+              (override));
   MOCK_METHOD(Exception, Write, (absl::string_view data),
               (override));
   MOCK_METHOD(void, Close, (), (override));

@@ -18,9 +18,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -48,6 +50,16 @@ class FakeEndpointChannel : public EndpointChannel {
     read_timestamp_ = SystemClock::ElapsedRealtime();
     return read_output_;
   }
+  ExceptionOr<ByteArray> ReadWithTimeout(absl::Duration timeout) override {
+    if (on_read_with_timeout_cb_) {
+      on_read_with_timeout_cb_(timeout);
+    }
+    if (read_output_.exception() == Exception::kTimeout) {
+      Close();
+      return ExceptionOr<ByteArray>(Exception::kTimeout);
+    }
+    return Read();
+  }
   Exception Write(absl::string_view data)
       ABSL_LOCKS_EXCLUDED(write_mutex_) override {
     write_timestamp_ = SystemClock::ElapsedRealtime();
@@ -57,11 +69,16 @@ class FakeEndpointChannel : public EndpointChannel {
     }
     return write_output_;
   }
-  void Close() override { is_closed_ = true; }
+  void Close() override {
+    is_closed_ = true;
+    if (on_close_cb_) {
+      on_close_cb_();
+    }
+  }
   void Close(location::nearby::proto::connections::DisconnectionReason reason)
       override {
-    is_closed_ = true;
     disconnection_reason_ = reason;
+    Close();
   }
   void Close(location::nearby::proto::connections::DisconnectionReason reason,
              nearby::analytics::SafeDisconnectionResult result) override {
@@ -110,6 +127,13 @@ class FakeEndpointChannel : public EndpointChannel {
 
   void set_read_output(ExceptionOr<ByteArray> output) { read_output_ = output; }
   void set_write_output(Exception output) { write_output_ = output; }
+  void set_on_close_callback(absl::AnyInvocable<void()> callback) {
+    on_close_cb_ = std::move(callback);
+  }
+  void set_on_read_with_timeout_callback(
+      absl::AnyInvocable<void(absl::Duration)> callback) {
+    on_read_with_timeout_cb_ = std::move(callback);
+  }
   std::vector<std::string> GetWrittenFrames() const
       ABSL_LOCKS_EXCLUDED(write_mutex_) {
     absl::MutexLock lock(write_mutex_);
@@ -137,6 +161,8 @@ class FakeEndpointChannel : public EndpointChannel {
       disconnection_reason_;
   std::string local_endpoint_id_;
   mutable uint32_t next_keep_alive_seq_no_ = 0;
+  absl::AnyInvocable<void()> on_close_cb_;
+  absl::AnyInvocable<void(absl::Duration)> on_read_with_timeout_cb_;
 };
 
 }  // namespace nearby::connections

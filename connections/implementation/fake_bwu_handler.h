@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "connections/implementation/base_bwu_handler.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/bwu_manager.h"
@@ -70,6 +71,10 @@ class FakeBwuHandler : public BaseBwuHandler {
   const std::vector<InputData>& handle_revert_calls() const {
     return handle_revert_calls_;
   }
+  void set_on_create_channel_callback(
+      absl::AnyInvocable<void(FakeEndpointChannel*)> callback) {
+    on_create_channel_cb_ = std::move(callback);
+  }
 
   // Builds an incoming connection corresponding to
   // handle_initialize_calls()[initialize_call_index], and sends it to the
@@ -111,7 +116,11 @@ class FakeBwuHandler : public BaseBwuHandler {
     create_calls_.push_back({.client = client,
                              .service_id = service_id,
                              .endpoint_id = endpoint_id});
-    return {std::make_unique<FakeEndpointChannel>(medium_, service_id)};
+    auto channel = std::make_unique<FakeEndpointChannel>(medium_, service_id);
+    if (on_create_channel_cb_) {
+      on_create_channel_cb_(channel.get());
+    }
+    return {std::move(channel)};
   }
 
   Medium GetUpgradeMedium() const final { return medium_; }
@@ -197,6 +206,7 @@ class FakeBwuHandler : public BaseBwuHandler {
   std::vector<InputData> disconnect_calls_;
   std::vector<InputData> handle_initialize_calls_;
   std::vector<InputData> handle_revert_calls_;
+  absl::AnyInvocable<void(FakeEndpointChannel*)> on_create_channel_cb_;
 };
 
 }  // namespace connections
