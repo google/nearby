@@ -351,6 +351,7 @@ cc_library(
         "//internal/platform:connection_info",
         "//internal/platform:logging",
         "//internal/platform:mac_address",
+        "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform:util",
         "//internal/platform/implementation:comm",
@@ -359,6 +360,7 @@ cc_library(
         "//internal/platform/implementation:wifi_utils",
         "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -451,6 +453,8 @@ cc_test(
         "//internal/platform/implementation:platform",  # build_cleaner: keep
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
