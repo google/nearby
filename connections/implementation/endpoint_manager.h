@@ -168,6 +168,30 @@ class EndpointManager {
                        DisconnectionReason reason)
       ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
 
+  // Unregisters every endpoint currently tracked by EndpointManager for
+  // `client` (synchronously joining each endpoint's `reader_thread_` and
+  // `keep_alive_thread_` workers) and blocks until all previously queued tasks
+  // on EndpointManager's serial executor and any trailing worker-exit
+  // `DiscardEndpoint` / `safe-to-disconnect` tasks have completed. Returns
+  // immediately if the serial executor has already shut down.
+  //
+  // Precondition: callers must ensure `EndpointManager` outlives this call
+  // (must not run concurrently with `~EndpointManager()`), and callers tearing
+  // down `client` must ensure no new calls to `RegisterEndpoint`,
+  // `UnregisterEndpoint`, or `DiscardEndpoint` for `client` are issued
+  // concurrently or after this call returns (or call again after stopping
+  // external producers such as `PayloadManager`).
+  //
+  // Note: `RemoveEndpoint()` bounds `FrameProcessor::OnEndpointDisconnect()`
+  // waits by `kProcessEndpointDisconnectionTimeout` (11s), so callers
+  // destroying `client` immediately after this returns must also drain
+  // registered `FrameProcessor`s (e.g.,
+  // `OfflineServiceController::FinishClientSession()`).
+  //
+  // Must not be called from EndpointManager's serial_executor_ or from a
+  // FrameProcessor callback (to avoid self-deadlock).
+  void UnregisterEndpointsForClient(ClientProxy* absl_nonnull client);
+
  protected:
   // For unit tests only to control executing tasks on the executor.
   EndpointManager(EndpointChannelManager* manager,
@@ -176,14 +200,17 @@ class EndpointManager {
  private:
   class EndpointState {
    public:
-    EndpointState(const std::string& endpoint_id,
+    EndpointState(const std::string& endpoint_id, std::int64_t client_id,
                   EndpointChannelManager* channel_manager)
-        : endpoint_id_{endpoint_id}, channel_manager_{channel_manager} {}
+        : endpoint_id_{endpoint_id},
+          client_id_{client_id},
+          channel_manager_{channel_manager} {}
 
     EndpointState(const EndpointState&) = delete;
     EndpointState& operator=(const EndpointState&) = delete;
     ~EndpointState() ABSL_LOCKS_EXCLUDED(keep_alive_waiter_mutex_);
 
+    std::int64_t client_id() const { return client_id_; }
     void StartEndpointReader(Runnable&& runnable);
     void StartEndpointKeepAliveManager(
         absl::AnyInvocable<void(EndpointState*)> runnable);
@@ -192,6 +219,7 @@ class EndpointManager {
 
    private:
     const std::string endpoint_id_;
+    const std::int64_t client_id_;
     EndpointChannelManager* channel_manager_;
     SingleThreadExecutor reader_thread_;
 
@@ -232,7 +260,7 @@ class EndpointManager {
   // RemoveEndpoint as part of proper endpoint shutdown sequence.
   // @EndpointManagerThread
   void RemoveEndpointState(const std::string& endpoint_id)
-      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(*serial_executor_);
 
   void EndpointChannelLoopRunnable(
       const std::string& runnable_name, ClientProxy* client_proxy,
@@ -248,7 +276,8 @@ class EndpointManager {
   // @EndpointManagerThread
   void RemoveEndpoint(ClientProxy* client, const std::string& endpoint_id,
                       bool notify, DisconnectionReason reason)
-      ABSL_LOCKS_EXCLUDED(frame_processors_lock_, mutex_);
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(*serial_executor_)
+          ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
   bool ApplySafeToDisconnect(const std::string& endpoint_id,
                              std::shared_ptr<EndpointChannel> endpoint_channel,
                              DisconnectionReason reason);
@@ -295,7 +324,8 @@ class EndpointManager {
       active_frame_processors_ ABSL_GUARDED_BY(frame_processors_lock_);
 
   // We keep track of all registered channel endpoints here.
-  absl::flat_hash_map<std::string, std::unique_ptr<EndpointState>> endpoints_;
+  absl::flat_hash_map<std::string, std::unique_ptr<EndpointState>> endpoints_
+      ABSL_GUARDED_BY(*serial_executor_);
 
   // Indicates whether the destructor has been called yet. If `is_shutdown_`
   // is true, assume any `ClientProxy` pointers are invalid, and should not
