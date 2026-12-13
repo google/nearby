@@ -24,10 +24,12 @@
 
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/connection_options.h"
 #include "connections/implementation/client_proxy.h"
@@ -90,21 +92,27 @@ class OutgoingPayloadManagerTest : public ::testing::Test {
     NearbyFlags::GetInstance().ResetOverridedValues();
   }
 
-  std::shared_ptr<FakeEndpointChannel> ConnectEndpoint(
-      absl::string_view endpoint_id) {
+  void ConnectClient(ClientProxy& client, absl::string_view endpoint_id,
+                     PayloadListener payload_listener = {}) {
     std::string id(endpoint_id);
-    auto channel = std::make_shared<FakeEndpointChannel>(
-        Medium::WIFI_LAN, std::string(kServiceId));
     ConnectionResponseInfo info{
         .remote_endpoint_info = ByteArray{"remote"},
         .authentication_token = "auth",
         .raw_authentication_token = ByteArray{"auth"},
         .is_incoming_connection = false,
     };
-    ConnectionOptions options{};
-    ConnectionListener connection_listener{};
-    client_.OnConnectionInitiated(id, info, options, connection_listener,
-                                  "token");
+    client.OnConnectionInitiated(id, info, ConnectionOptions{},
+                                 ConnectionListener{}, "token");
+    client.LocalEndpointAcceptedConnection(id, std::move(payload_listener));
+    client.RemoteEndpointAcceptedConnection(id);
+    client.OnConnectionAccepted(id);
+  }
+
+  std::shared_ptr<FakeEndpointChannel> ConnectEndpoint(
+      absl::string_view endpoint_id) {
+    std::string id(endpoint_id);
+    auto channel = std::make_shared<FakeEndpointChannel>(
+        Medium::WIFI_LAN, std::string(kServiceId));
     PayloadListener payload_listener{
         .payload_cb = [](absl::string_view, Payload) {},
         .payload_progress_cb =
@@ -114,9 +122,7 @@ class OutgoingPayloadManagerTest : public ::testing::Test {
               progress_updates_.emplace_back(std::string(endpoint_id), info);
             },
     };
-    client_.LocalEndpointAcceptedConnection(id, std::move(payload_listener));
-    client_.RemoteEndpointAcceptedConnection(id);
-    client_.OnConnectionAccepted(id);
+    ConnectClient(client_, endpoint_id, std::move(payload_listener));
     channel_manager_.RegisterChannelForEndpoint(&client_, id, channel);
     return channel;
   }
@@ -260,7 +266,8 @@ TEST_F(OutgoingPayloadManagerTest, SendPayloadWithOffsetSkipsInitialBytes) {
 
 TEST_F(OutgoingPayloadManagerTest,
        CancelPayloadStopsInFlightStreamAndSendsCancelControlFrame) {
-  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(99999));
+  EXPECT_FALSE(
+      outgoing_payload_manager_.CancelPayload(client_.GetClientId(), 99999));
 
   auto [input, tx] = CreatePipe();
   tx->Write("first");
@@ -279,7 +286,8 @@ TEST_F(OutgoingPayloadManagerTest,
 
   // CancelPayload closes the underlying stream, unblocking DetachNextChunk()
   // and causing the send loop to report kCanceled and send PAYLOAD_CANCELED.
-  EXPECT_TRUE(outgoing_payload_manager_.CancelPayload(payload_id));
+  EXPECT_TRUE(outgoing_payload_manager_.CancelPayload(client_.GetClientId(),
+                                                      payload_id));
 
   ASSERT_TRUE(WaitForProgress([payload_id](const PayloadProgressInfo& info) {
     return info.payload_id == payload_id &&
@@ -429,8 +437,184 @@ TEST_F(OutgoingPayloadManagerTest,
   outgoing_payload_manager_.ShutdownExecutors();
   outgoing_payload_manager_.StopTrackingAllPayloads();
 
-  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(payload_id));
+  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(client_.GetClientId(),
+                                                       payload_id));
   tx->Close();
+}
+
+TEST_F(OutgoingPayloadManagerTest,
+       CancelPayloadsForClientAndWaitUnblocksStreamAndIsolatesOtherClients) {
+  auto [input, tx] = CreatePipe();
+  ASSERT_TRUE(tx->Write("hello").Ok());
+  Payload payload(std::move(input));
+  const Payload::Id payload_id = payload.GetId();
+
+  auto ephemeral_client = std::make_unique<ClientProxy>();
+  auto stream_started = std::make_shared<absl::Notification>();
+  auto status_updates_drained = std::make_shared<absl::Notification>();
+  absl::Cleanup cleanup = [this, &ephemeral_client, tx_stream = tx.get()]() {
+    if (ephemeral_client != nullptr) {
+      outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+          ephemeral_client->GetClientId());
+      auto drained = std::make_shared<absl::Notification>();
+      if (status_update_executor_.Execute(
+              "cleanup-drain", [drained]() { drained->Notify(); })) {
+        drained->WaitForNotificationWithTimeout(kDefaultTimeout);
+      }
+      ephemeral_client.reset();
+    }
+    tx_stream->Close();
+  };
+
+  ConnectClient(
+      *ephemeral_client, kEndpointA,
+      PayloadListener{
+          .payload_progress_cb =
+              [payload_id, stream_started](absl::string_view,
+                                           const PayloadProgressInfo& update) {
+                if (update.payload_id == payload_id &&
+                    update.status == PayloadProgressInfo::Status::kInProgress &&
+                    !stream_started->HasBeenNotified()) {
+                  stream_started->Notify();
+                }
+              },
+      });
+
+  outgoing_payload_manager_.SendPayload(
+      ephemeral_client.get(), {std::string(kEndpointA)}, std::move(payload));
+  // Wait until the first chunk is sent and the worker is actively blocked
+  // reading the open stream before exercising CancelPayloadsForClientAndWait.
+  ASSERT_TRUE(stream_started->WaitForNotificationWithTimeout(kDefaultTimeout));
+
+  // Cancelling a different client with no active send tasks must return
+  // immediately without cancelling `ephemeral_client`'s blocked stream.
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client_.GetClientId());
+  EXPECT_TRUE(tx->Write("still-open").Ok());
+
+  // Cancelling `ephemeral_client` must unblock the stream send loop and wait
+  // for its executor task to finish before destroying the client.
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      ephemeral_client->GetClientId());
+  ASSERT_TRUE(status_update_executor_.Execute(
+      "drain-status-updates",
+      [status_updates_drained]() { status_updates_drained->Notify(); }));
+  ASSERT_TRUE(status_updates_drained->WaitForNotificationWithTimeout(
+      kDefaultTimeout));
+  ephemeral_client.reset();
+}
+
+TEST_F(OutgoingPayloadManagerTest,
+       CancelPayloadsForClientAndWaitDoesNotBlockBehindAnotherClientsStream) {
+  // client_a blocks stream_payload_executor_ with an open stream.
+  auto [input_a, tx_a] = CreatePipe();
+  ASSERT_TRUE(tx_a->Write("chunk_a").Ok());
+  Payload payload_a(std::move(input_a));
+  Payload::Id payload_a_id = payload_a.GetId();
+  outgoing_payload_manager_.SendPayload(&client_, {std::string(kEndpointA)},
+                                        std::move(payload_a));
+  ASSERT_TRUE(WaitForProgress([payload_a_id](const PayloadProgressInfo& info) {
+    return info.payload_id == payload_a_id &&
+           info.status == PayloadProgressInfo::Status::kInProgress;
+  }));
+
+  // client_b queues a kStream payload behind client_a's blocked stream.
+  auto client_b = std::make_unique<ClientProxy>();
+  ConnectClient(*client_b, kEndpointA);
+
+  auto [input_b, tx_b] = CreatePipe();
+  Payload payload_b(std::move(input_b));
+  Payload::Id payload_b_id = payload_b.GetId();
+  outgoing_payload_manager_.SendPayload(
+      client_b.get(), {std::string(kEndpointA)}, std::move(payload_b));
+
+  // Cancelling client_b must return promptly without waiting for client_a's
+  // blocked stream, close client_b's stream handle immediately, and allow
+  // destroying client_b before client_a's stream finishes without UAF.
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client_b->GetClientId());
+  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(client_b->GetClientId(),
+                                                       payload_b_id));
+  client_b.reset();
+
+  // Now finish client_a's stream so stream_payload_executor_ dequeues and
+  // skips client_b's canceled task without dereferencing destroyed client_b.
+  tx_a->Close();
+  ASSERT_TRUE(WaitForProgress([payload_a_id](const PayloadProgressInfo& info) {
+    return info.payload_id == payload_a_id &&
+           info.status == PayloadProgressInfo::Status::kSuccess;
+  }));
+  // Drain stream_payload_executor_ by sending and completing a follow-up stream
+  // on client_a so client_b's skipped lambda has definitely run under ASan.
+  auto [input_c, tx_c] = CreatePipe();
+  tx_c->Close();
+  Payload payload_c(std::move(input_c));
+  Payload::Id payload_c_id = payload_c.GetId();
+  outgoing_payload_manager_.SendPayload(&client_, {std::string(kEndpointA)},
+                                        std::move(payload_c));
+  ASSERT_TRUE(WaitForProgress([payload_c_id](const PayloadProgressInfo& info) {
+    return info.payload_id == payload_c_id &&
+           info.status == PayloadProgressInfo::Status::kSuccess;
+  }));
+  tx_b->Close();
+}
+
+TEST_F(OutgoingPayloadManagerTest,
+       SendPayloadWhenExecutorShutDownRollsBackTrackingAndDoesNotHang) {
+  outgoing_payload_manager_.ShutdownExecutors();
+
+  Payload payload(ByteArray("hello"));
+  const Payload::Id payload_id = payload.GetId();
+  outgoing_payload_manager_.SendPayload(&client_, {std::string(kEndpointA)},
+                                        std::move(payload));
+
+  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(client_.GetClientId(),
+                                                       payload_id));
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client_.GetClientId());
+}
+
+TEST_F(OutgoingPayloadManagerTest,
+       SamePayloadIdAcrossClientsDoNotCollideOrEvict) {
+  constexpr Payload::Id kSharedPayloadId = 4242;
+
+  auto [input_a, tx_a] = CreatePipe();
+  ASSERT_TRUE(tx_a->Write("chunk_a").Ok());
+  outgoing_payload_manager_.SendPayload(
+      &client_, {std::string(kEndpointA)},
+      Payload(kSharedPayloadId, std::move(input_a)));
+  ASSERT_TRUE(WaitForProgress([](const PayloadProgressInfo& info) {
+    return info.payload_id == kSharedPayloadId &&
+           info.status == PayloadProgressInfo::Status::kInProgress;
+  }));
+
+  ClientProxy client_b;
+  ConnectClient(client_b, kEndpointA);
+
+  auto [input_b, tx_b] = CreatePipe();
+  outgoing_payload_manager_.SendPayload(
+      &client_b, {std::string(kEndpointA)},
+      Payload(kSharedPayloadId, std::move(input_b)));
+
+  // Disconnecting or cancelling client_b with the same endpoint and Payload::Id
+  // must not affect client_'s in-flight payload.
+  outgoing_payload_manager_.OnEndpointDisconnect(
+      &client_b, std::string(kEndpointA), PayloadStatus::ENDPOINT_IO_ERROR,
+      OperationResultCode::CONNECTIVITY_GENERIC_WRITING_CHANNEL_IO_ERROR);
+  EXPECT_TRUE(outgoing_payload_manager_.CancelPayload(client_b.GetClientId(),
+                                                      kSharedPayloadId));
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client_b.GetClientId());
+  EXPECT_FALSE(outgoing_payload_manager_.CancelPayload(client_b.GetClientId(),
+                                                       kSharedPayloadId));
+
+  ASSERT_TRUE(tx_a->Write("more_a").Ok());
+  tx_a->Close();
+  ASSERT_TRUE(WaitForProgress([](const PayloadProgressInfo& info) {
+    return info.payload_id == kSharedPayloadId &&
+           info.status == PayloadProgressInfo::Status::kSuccess;
+  }));
+  tx_b->Close();
 }
 
 }  // namespace
