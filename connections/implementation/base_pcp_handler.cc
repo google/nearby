@@ -24,9 +24,11 @@
 #include <vector>
 
 #include "securegcm/ukey2_handshake.h"
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/btree_map.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
@@ -85,6 +87,7 @@
 #include "internal/platform/prng.h"
 #include "internal/platform/runnable.h"
 #include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 #include "internal/platform/wifi.h"
 #include "internal/platform/wifi_aware_connection_info.h"
 #include "internal/platform/wifi_lan_connection_info.h"
@@ -171,12 +174,22 @@ void BasePcpHandler::Shutdown() {
   LOG(INFO) << "BasePcpHandler(" << strategy_.GetName()
             << ") is bringing down executors.";
 
+  serial_executor_.Execute(
+      "shutdown-pending-connections", [this]() RUN_ON_PCP_HANDLER_THREAD() {
+        active_advertising_client_ids_.clear();
+        active_listening_client_ids_.clear();
+        active_discovering_client_ids_.clear();
+        pending_connections_.clear();
+        pending_alarms_.clear();
+        endpoint_lost_by_medium_alarms_.clear();
+      });
+  serial_executor_.Shutdown();
+
   encryption_runner_.Shutdown();
 
   // Stop discovery of Bluetooth Classic.
   mediums_->GetBluetoothClassic().StopAllDiscovery();
 
-  serial_executor_.Shutdown();
   alarm_executor_.Shutdown();
   LOG(INFO) << "BasePcpHandler(" << strategy_.GetName() << ") has shut down.";
 }
@@ -188,6 +201,50 @@ void BasePcpHandler::DisconnectFromEndpointManager() {
   // Unregister ourselves from EPM message dispatcher.
   endpoint_manager_->UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
                                               this);
+}
+
+void BasePcpHandler::CancelPendingConnections(
+    ClientProxy* absl_nonnull client) {
+  const std::int64_t client_id = client->GetClientId();
+  std::vector<std::string> pending_alarm_endpoints;
+  absl::Notification notification;
+  bool scheduled = RunOnPcpHandlerThread(
+      "cancel-pending-connections",
+      [this, client, client_id, &pending_alarm_endpoints,
+       &notification]() RUN_ON_PCP_HANDLER_THREAD() {
+        active_advertising_client_ids_.erase(client_id);
+        active_listening_client_ids_.erase(client_id);
+        active_discovering_client_ids_.erase(client_id);
+        OnClientCancelled(client_id);
+        for (auto it = pending_connections_.begin();
+             it != pending_connections_.end();) {
+          if (it->second.client == client) {
+            LOG(INFO) << "Cancelling pending connection for client "
+                      << client_id << "; endpoint_id=" << it->first;
+            pending_connections_.erase(it++);
+          } else {
+            ++it;
+          }
+        }
+        for (auto it = pending_alarms_.begin(); it != pending_alarms_.end();) {
+          if (it->second.client_id == client_id) {
+            LOG(INFO) << "Cancelling delayed-close alarm for client "
+                      << client_id << "; endpoint_id=" << it->first;
+            pending_alarm_endpoints.push_back(it->first);
+            pending_alarms_.erase(it++);
+          } else {
+            ++it;
+          }
+        }
+        CancelEndpointLostByMediumAlarms(client_id);
+        notification.Notify();
+      });
+  if (scheduled) {
+    notification.WaitForNotification();
+  }
+  for (const std::string& endpoint_id : pending_alarm_endpoints) {
+    endpoint_manager_->UnregisterEndpoint(client, endpoint_id);
+  }
 }
 
 std::pair<Status, std::vector<ConnectionInfoVariant>>
@@ -207,6 +264,7 @@ BasePcpHandler::StartListeningForIncomingConnections(
           response.Set({result.status, {}});
           return;
         }
+        active_listening_client_ids_.insert(client->GetClientId());
         client->StartedListeningForIncomingConnections(
             service_id, GetStrategy(), std::move(connection_listener), options);
         response.Set(
@@ -262,14 +320,16 @@ std::vector<ConnectionInfoVariant> BasePcpHandler::GetConnectionInfoFromResult(
 
 void BasePcpHandler::StopListeningForIncomingConnections(ClientProxy* client) {
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "stop-listening-for-incoming-conn",
-      [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        StopListeningForIncomingConnectionsImpl(client);
-        client->StoppedListeningForIncomingConnections();
-        notification.Notify();
-      });
-  notification.WaitForNotification();
+  if (RunOnPcpHandlerThread(
+          "stop-listening-for-incoming-conn",
+          [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
+            active_listening_client_ids_.erase(client->GetClientId());
+            StopListeningForIncomingConnectionsImpl(client);
+            client->StoppedListeningForIncomingConnections();
+            notification.Notify();
+          })) {
+    notification.WaitForNotification();
+  }
 }
 
 Status BasePcpHandler::StartAdvertising(
@@ -319,6 +379,7 @@ Status BasePcpHandler::StartAdvertising(
         // Now that we've succeeded, mark the client as advertising.
         // Save the advertising options for local reference in later process
         // like upgrading bandwidth.
+        active_advertising_client_ids_.insert(client->GetClientId());
         advertising_listener_ = info.listener;
         std::optional<bool> is_extended_advertisement_supported =
             mediums_->GetBle().IsAvailable()
@@ -349,14 +410,16 @@ void BasePcpHandler::StopAdvertising(ClientProxy* client) {
   LOG(INFO) << "StopAdvertising local_endpoint_id="
             << client->GetLocalEndpointId();
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "stop-advertising",
-      [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        StopAdvertisingImpl(client);
-        client->StoppedAdvertising();
-        notification.Notify();
-      });
-  notification.WaitForNotification();
+  if (RunOnPcpHandlerThread(
+          "stop-advertising",
+          [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
+            active_advertising_client_ids_.erase(client->GetClientId());
+            StopAdvertisingImpl(client);
+            client->StoppedAdvertising();
+            notification.Notify();
+          })) {
+    notification.WaitForNotification();
+  }
 }
 
 std::string BasePcpHandler::GetStringValueOfSupportedMediums(
@@ -565,6 +628,7 @@ Status BasePcpHandler::StartDiscovery(ClientProxy* client,
               response.Set(result.status);
               return;
             }
+            active_discovering_client_ids_.insert(client->GetClientId());
 
             // Now that we've succeeded, mark the client as discovering and
             // clear out any old endpoints we had discovered.
@@ -601,29 +665,31 @@ Status BasePcpHandler::StartDiscovery(ClientProxy* client,
 
 void BasePcpHandler::StopDiscovery(ClientProxy* client) {
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "stop-discovery",
-      [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        StopDiscoveryImpl(client);
-        client->StoppedDiscovery();
-        notification.Notify();
-      });
-
-  notification.WaitForNotification();
+  if (RunOnPcpHandlerThread(
+          "stop-discovery",
+          [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
+            StopDiscoveryImpl(client);
+            active_discovering_client_ids_.erase(client->GetClientId());
+            CancelEndpointLostByMediumAlarms(client->GetClientId());
+            client->StoppedDiscovery();
+            notification.Notify();
+          })) {
+    notification.WaitForNotification();
+  }
 }
 
 void BasePcpHandler::InjectEndpoint(
     ClientProxy* client, const std::string& service_id,
     const OutOfBandConnectionMetadata& metadata) {
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "inject-endpoint", [this, client, service_id, metadata,
-                          &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        InjectEndpointImpl(client, service_id, metadata);
-        notification.Notify();
-      });
-
-  notification.WaitForNotification();
+  if (RunOnPcpHandlerThread(
+          "inject-endpoint", [this, client, service_id, metadata,
+                              &notification]() RUN_ON_PCP_HANDLER_THREAD() {
+            InjectEndpointImpl(client, service_id, metadata);
+            notification.Notify();
+          })) {
+    notification.WaitForNotification();
+  }
 }
 
 Status BasePcpHandler::WaitForResult(const std::string& method_name,
@@ -653,8 +719,7 @@ bool BasePcpHandler::RunOnPcpHandlerThread(const std::string& name,
     return false;
   }
 
-  serial_executor_.Execute(name, std::move(runnable));
-  return true;
+  return serial_executor_.Execute(name, std::move(runnable));
 }
 
 EncryptionRunner::ResultListener BasePcpHandler::GetResultListener(
@@ -1483,9 +1548,11 @@ BasePcpHandler::GetDiscoveredEndpoints(
 }
 
 namespace {
-std::string GetEndpointLostByMediumAlarmKey(absl::string_view endpoint_id,
+std::string GetEndpointLostByMediumAlarmKey(std::int64_t client_id,
+                                            absl::string_view endpoint_id,
                                             Medium medium) {
-  return absl::StrCat(location::nearby::proto::connections::Medium_Name(medium),
+  return absl::StrCat(client_id, "_",
+                      location::nearby::proto::connections::Medium_Name(medium),
                       "_", endpoint_id);
 }
 }  // namespace
@@ -1493,42 +1560,52 @@ std::string GetEndpointLostByMediumAlarmKey(absl::string_view endpoint_id,
 void BasePcpHandler::StartEndpointLostByMediumAlarms(
     ClientProxy* client, location::nearby::proto::connections::Medium medium) {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  const std::int64_t client_id = client->GetClientId();
   auto discovered_endpoints_medium = GetDiscoveredEndpoints(medium);
   for (const auto* discovered_endpoint : discovered_endpoints_medium) {
     std::string endpoint_id = discovered_endpoint->endpoint_id;
-    std::string key = GetEndpointLostByMediumAlarmKey(endpoint_id, medium);
-    StopEndpointLostByMediumAlarm(endpoint_id, medium);
-    endpoint_lost_by_medium_alarms_.emplace(
-        key, std::make_unique<CancelableAlarm>(
-                 absl::StrCat("EndpointLostByMediumAlarm_", key),
-                 [this, client, endpoint_id, medium, key]() {
-                   RunOnPcpHandlerThread(
-                       "endpoint-lost-by-medium-alarm",
-                       [this, client, endpoint_id, medium,
-                        key]() RUN_ON_PCP_HANDLER_THREAD() {
-                         if (endpoint_lost_by_medium_alarms_.erase(key) != 0) {
-                           for (const auto* endpoint :
-                                GetDiscoveredEndpoints(endpoint_id)) {
-                             if (endpoint->medium == medium) {
-                               OnEndpointLost(client, *endpoint);
-                               break;
-                             }
+    std::string key =
+        GetEndpointLostByMediumAlarmKey(client_id, endpoint_id, medium);
+    endpoint_lost_by_medium_alarms_.insert_or_assign(
+        key, PendingAlarm{
+                 .client_id = client_id,
+                 .timer = std::make_unique<ThreadTimer>(
+                     serial_executor_,
+                     absl::StrCat("EndpointLostByMediumAlarm_", key),
+                     absl::Seconds(kEndpointCancelAlarmTimeout),
+                     [this, client, endpoint_id, medium,
+                      key]() RUN_ON_PCP_HANDLER_THREAD() {
+                       if (endpoint_lost_by_medium_alarms_.erase(key) != 0) {
+                         for (const auto* endpoint :
+                              GetDiscoveredEndpoints(endpoint_id)) {
+                           if (endpoint->medium == medium) {
+                             OnEndpointLost(client, *endpoint);
+                             break;
                            }
                          }
-                       });
-                 },
-                 absl::Seconds(kEndpointCancelAlarmTimeout), &alarm_executor_));
+                       }
+                     }),
+             });
   }
 }
 
 void BasePcpHandler::StopEndpointLostByMediumAlarm(
-    absl::string_view endpoint_id,
+    std::int64_t client_id, absl::string_view endpoint_id,
     location::nearby::proto::connections::Medium medium) {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-  std::string key = GetEndpointLostByMediumAlarmKey(endpoint_id, medium);
-  if (endpoint_lost_by_medium_alarms_.contains(key)) {
-    endpoint_lost_by_medium_alarms_[key]->Cancel();
-    endpoint_lost_by_medium_alarms_.erase(key);
+  endpoint_lost_by_medium_alarms_.erase(
+      GetEndpointLostByMediumAlarmKey(client_id, endpoint_id, medium));
+}
+
+void BasePcpHandler::CancelEndpointLostByMediumAlarms(std::int64_t client_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  for (auto it = endpoint_lost_by_medium_alarms_.begin();
+       it != endpoint_lost_by_medium_alarms_.end();) {
+    if (it->second.client_id == client_id) {
+      endpoint_lost_by_medium_alarms_.erase(it++);
+    } else {
+      ++it;
+    }
   }
 }
 
@@ -1562,7 +1639,7 @@ bool BasePcpHandler::HasOutgoingConnections(ClientProxy* client) const {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   for (const auto& item : pending_connections_) {
     auto& connection = item.second;
-    if (!connection.is_incoming) {
+    if (connection.client == client && !connection.is_incoming) {
       return true;
     }
   }
@@ -1573,7 +1650,7 @@ bool BasePcpHandler::HasIncomingConnections(ClientProxy* client) const {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   for (const auto& item : pending_connections_) {
     auto& connection = item.second;
-    if (connection.is_incoming) {
+    if (connection.client == client && connection.is_incoming) {
       return true;
     }
   }
@@ -1853,21 +1930,21 @@ void BasePcpHandler::OnEndpointDisconnect(
     barrier->Notify();
     return;
   }
-  RunOnPcpHandlerThread(
-      "on-endpoint-disconnect",
-      [this, client, endpoint_id, barrier = std::move(barrier),
-       reason]() RUN_ON_PCP_HANDLER_THREAD() {
-        auto item = pending_alarms_.find(endpoint_id);
-        if (item != pending_alarms_.end()) {
-          auto& alarm = item->second;
-          alarm->Cancel();
-          pending_alarms_.erase(item);
-        }
-        ProcessPreConnectionResultFailure(
-            client, endpoint_id,
-            /* should_call_disconnect_endpoint= */ false, reason);
-        barrier->Notify();
-      });
+  if (!RunOnPcpHandlerThread(
+          "on-endpoint-disconnect",
+          [this, client, endpoint_id, barrier,
+           reason]() RUN_ON_PCP_HANDLER_THREAD() {
+            auto item = pending_alarms_.find(endpoint_id);
+            if (item != pending_alarms_.end()) {
+              pending_alarms_.erase(item);
+            }
+            ProcessPreConnectionResultFailure(
+                client, endpoint_id,
+                /* should_call_disconnect_endpoint= */ false, reason);
+            barrier->Notify();
+          })) {
+    barrier->Notify();
+  }
 }
 
 BluetoothDevice BasePcpHandler::GetRemoteBluetoothDevice(
@@ -1917,7 +1994,8 @@ void BasePcpHandler::OnEndpointFound(
         owned_endpoint =
             discovered_endpoints_.emplace(endpoint_id, std::move(endpoint))
                 ->second.get();
-        StopEndpointLostByMediumAlarm(owned_endpoint->endpoint_id,
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      owned_endpoint->endpoint_id,
                                       owned_endpoint->medium);
         client->OnEndpointFound(
             owned_endpoint->service_id, owned_endpoint->endpoint_id,
@@ -2111,6 +2189,17 @@ bool BasePcpHandler::IsPreferred(
                 "expecting to find both, when deciding which medium "
              << medium_string << " is preferred.";
   return false;
+}
+
+bool BasePcpHandler::IsAcceptingIncomingConnections(std::int64_t client_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  return active_advertising_client_ids_.contains(client_id) ||
+         active_listening_client_ids_.contains(client_id);
+}
+
+bool BasePcpHandler::IsDiscoveringClient(std::int64_t client_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  return active_discovering_client_ids_.contains(client_id);
 }
 
 Exception BasePcpHandler::OnIncomingConnection(
@@ -2596,15 +2685,7 @@ void BasePcpHandler::EvaluateConnectionResult(ClientProxy* client,
       endpoint_manager_->DiscardEndpoint(client, endpoint_id,
                                          DisconnectionReason::UNFINISHED);
     } else {
-      pending_alarms_.emplace(
-          endpoint_id,
-          std::make_unique<CancelableAlarm>(
-              "BasePcpHandler.evaluateConnectionResult() delayed close",
-              [this, client, endpoint_id]() {
-                endpoint_manager_->DiscardEndpoint(
-                    client, endpoint_id, DisconnectionReason::UNFINISHED);
-              },
-              kRejectedConnectionCloseDelay, &alarm_executor_));
+      ScheduleDelayedCloseAlarm(client, endpoint_id);
     }
 
     return;
@@ -2633,6 +2714,26 @@ void BasePcpHandler::EvaluateConnectionResult(ClientProxy* client,
   if (pending_connection_info.is_incoming && client->AutoUpgradeBandwidth()) {
     bwu_manager_->InitiateBwuForEndpoint(client, endpoint_id);
   }
+}
+
+void BasePcpHandler::ScheduleDelayedCloseAlarm(ClientProxy* absl_nonnull client,
+                                               absl::string_view endpoint_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  pending_alarms_.insert_or_assign(
+      std::string(endpoint_id),
+      PendingAlarm{
+          .client_id = client->GetClientId(),
+          .timer = std::make_unique<ThreadTimer>(
+              serial_executor_,
+              "BasePcpHandler.evaluateConnectionResult() delayed close",
+              kRejectedConnectionCloseDelay,
+              [this, client, endpoint_id = std::string(endpoint_id)]()
+                  RUN_ON_PCP_HANDLER_THREAD() {
+                    pending_alarms_.erase(endpoint_id);
+                    endpoint_manager_->DiscardEndpoint(
+                        client, endpoint_id, DisconnectionReason::UNFINISHED);
+                  }),
+      });
 }
 
 ExceptionOr<OfflineFrame> BasePcpHandler::ReadConnectionRequestFrame(

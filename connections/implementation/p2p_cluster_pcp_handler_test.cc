@@ -15,10 +15,13 @@
 #include "connections/implementation/p2p_cluster_pcp_handler.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "gmock/gmock.h"
+#include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
@@ -40,9 +43,11 @@
 #include "connections/implementation/endpoint_manager.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/injected_bluetooth_device_store.h"
+#include "connections/implementation/mediums/ble/ble_socket.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mediums/utils.h"
+#include "connections/implementation/mock_endpoint_channel.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/listeners.h"
@@ -52,12 +57,22 @@
 #include "connections/strategy.h"
 #include "connections/v3/connection_listening_options.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/interop/device.h"
+#include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/exception.h"
+#include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/bluetooth_classic.h"
+#include "internal/platform/implementation/wifi_lan.h"
+#include "internal/platform/input_stream.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
+#include "internal/platform/nsd_service_info.h"
+#include "internal/platform/output_stream.h"
+#include "internal/platform/wifi_aware_service_info.h"
+#include "internal/platform/wifi_lan.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -2395,12 +2410,17 @@ TEST_F(P2pClusterPcpHandlerTest,
   ClientProxy client_oob;
 
   TestPeer peer_b;
-  absl::Cleanup stop_b = [&]() { peer_b.handler.StopDiscovery(&client_b_); };
+  absl::Cleanup stop_b = [&]() {
+    peer_b.handler.StopDiscovery(&client_oob);
+    peer_b.handler.StopDiscovery(&client_b_);
+  };
 
   DiscoveryOptions oob_options = GetBluetoothOnlyDiscoveryOptions();
   oob_options.is_out_of_band_connection = true;
-  client_oob.StartedDiscovery(kOtherServiceId, Strategy::kP2pCluster,
-                              oob_recorder.MakeListener(), {}, {}, oob_options);
+  ASSERT_EQ(peer_b.handler.StartDiscovery(&client_oob, kOtherServiceId,
+                                          oob_options,
+                                          oob_recorder.MakeListener()),
+            Status{Status::kSuccess});
 
   ASSERT_EQ(peer_b.handler.StartDiscovery(&client_b_, service_id_,
                                           GetBluetoothOnlyDiscoveryOptions(),
@@ -2984,6 +3004,271 @@ TEST_F(P2pClusterPcpHandlerTest,
                               no_medium_options),
             Status{Status::kError});
   EXPECT_FALSE(recorder_b.WasLost(kEndpointId));
+}
+
+class TestP2pClusterPcpHandler : public P2pClusterPcpHandler {
+ public:
+  using P2pClusterPcpHandler::AwdlConnectionAcceptedHandler;
+  using P2pClusterPcpHandler::AwdlServiceDiscoveredHandler;
+  using P2pClusterPcpHandler::AwdlServiceLostHandler;
+  using P2pClusterPcpHandler::BleConnectionAcceptedHandler;
+  using P2pClusterPcpHandler::BleConnectionAcceptedHandler2;
+  using P2pClusterPcpHandler::BleInstantLostHandler;
+  using P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler;
+  using P2pClusterPcpHandler::BlePeripheralDiscoveredHandler;
+  using P2pClusterPcpHandler::BlePeripheralLostHandler;
+  using P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler;
+  using P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler;
+  using P2pClusterPcpHandler::BluetoothDeviceLostHandler;
+  using P2pClusterPcpHandler::BluetoothNameChangedHandler;
+  using P2pClusterPcpHandler::P2pClusterPcpHandler;
+  using P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler;
+  using P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler;
+  using P2pClusterPcpHandler::WifiAwareServiceLostHandler;
+  using P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler;
+  using P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler;
+  using P2pClusterPcpHandler::WifiLanServiceLostHandler;
+
+  void Flush() {
+    absl::Notification done;
+    if (RunOnPcpHandlerThread("flush", [&done]() { done.Notify(); })) {
+      done.WaitForNotification();
+    }
+  }
+};
+
+class StubInputStream : public InputStream {
+ public:
+  ExceptionOr<ByteArray> Read(std::int64_t size) override {
+    return ExceptionOr<ByteArray>{Exception::kIo};
+  }
+  Exception Close() override { return {Exception::kSuccess}; }
+};
+
+class StubOutputStream : public OutputStream {
+ public:
+  Exception Write(absl::string_view data) override {
+    return {Exception::kSuccess};
+  }
+  Exception Flush() override { return {Exception::kSuccess}; }
+  Exception Close() override { return {Exception::kSuccess}; }
+};
+
+class MockApiWifiLanSocket : public api::WifiLanSocket {
+ public:
+  InputStream& GetInputStream() override { return input_stream_; }
+  OutputStream& GetOutputStream() override { return output_stream_; }
+  MOCK_METHOD(Exception, Close, (), (override));
+
+ private:
+  StubInputStream input_stream_;
+  StubOutputStream output_stream_;
+};
+
+class MockApiBleSocket : public api::ble::BleSocket {
+ public:
+  InputStream& GetInputStream() override { return input_stream_; }
+  OutputStream& GetOutputStream() override { return output_stream_; }
+  MOCK_METHOD(Exception, Close, (), (override));
+  api::ble::BlePeripheral::UniqueId GetRemotePeripheralId() override {
+    return 1;
+  }
+
+ private:
+  StubInputStream input_stream_;
+  StubOutputStream output_stream_;
+};
+
+class MockApiBleL2capSocket : public api::ble::BleL2capSocket {
+ public:
+  InputStream& GetInputStream() override { return input_stream_; }
+  OutputStream& GetOutputStream() override { return output_stream_; }
+  MOCK_METHOD(Exception, Close, (), (override));
+  api::ble::BlePeripheral::UniqueId GetRemotePeripheralId() override {
+    return 1;
+  }
+
+ private:
+  StubInputStream input_stream_;
+  StubOutputStream output_stream_;
+};
+
+TEST_F(P2pClusterPcpHandlerTest,
+       StopListeningForIncomingConnectionsStopsBleL2cap) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableBleL2cap, true);
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      false);
+  env_.Start();
+  env_.SetBleL2capAvailable(true);
+  absl::Cleanup stop_env = [this]() {
+    env_.SetBleL2capAvailable(false);
+    env_.Stop();
+  };
+
+  TestPeer peer;
+  v3::ConnectionListeningOptions v3_options{
+      .strategy = Strategy::kP2pCluster,
+      .enable_ble_listening = true,
+      .enable_bluetooth_listening = false,
+      .enable_wlan_listening = false,
+  };
+  ASSERT_FALSE(peer.mediums.GetBle().IsAcceptingConnections(service_id_));
+  ASSERT_FALSE(peer.mediums.GetBle().IsAcceptingL2capConnections(service_id_));
+
+  auto result = peer.handler.StartListeningForIncomingConnections(
+      &client_a_, service_id_, v3_options, {});
+  ASSERT_EQ(result.first, Status{Status::kSuccess});
+  ASSERT_TRUE(peer.mediums.GetBle().IsAcceptingConnections(service_id_));
+  ASSERT_TRUE(peer.mediums.GetBle().IsAcceptingL2capConnections(service_id_));
+
+  peer.handler.StopListeningForIncomingConnections(&client_a_);
+  EXPECT_FALSE(peer.mediums.GetBle().IsAcceptingConnections(service_id_));
+  EXPECT_FALSE(peer.mediums.GetBle().IsAcceptingL2capConnections(service_id_));
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       LateAcceptAndDiscoveryCallbacksAfterTeardownDoNotDereferenceClient) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableWifiAware,
+      true);
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableAwarePcp, true);
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  auto client = std::make_unique<ClientProxy>();
+  Mediums mediums;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(mediums, em, ecm, {}, {});
+  absl::Cleanup shutdown_bwu = [&bwu]() { bwu.Shutdown(); };
+  InjectedBluetoothDeviceStore ibds;
+  TestP2pClusterPcpHandler handler(&mediums, &em, &ecm, &bwu, ibds);
+
+  ClientProxy* raw_client = client.get();
+  const std::int64_t client_id = client->GetClientId();
+
+  DiscoveryOptions all_discovery_options{
+      {Strategy::kP2pCluster,
+       BooleanMediumSelector{
+           .bluetooth = true,
+           .ble = true,
+           .wifi_lan = true,
+           .awdl = true,
+           .wifi_aware_r4 = true,
+       }},
+  };
+  ASSERT_EQ(
+      handler.StartAdvertising(client.get(), service_id_,
+                               GetBluetoothAndBleAdvertisingOptions(),
+                               {.endpoint_info = ByteArray("endpoint_info")}),
+      Status{Status::kSuccess});
+  ASSERT_EQ(
+      handler.StartDiscovery(client.get(), service_id_, all_discovery_options,
+                             {}),
+      Status{Status::kSuccess});
+
+  // Tear down advertising, discovery, and pending connections, then destroy the
+  // ClientProxy so ASan immediately flags any dereference in late callbacks.
+  handler.StopAdvertising(client.get());
+  handler.StopDiscovery(client.get());
+  handler.CancelPendingConnections(client.get());
+  client.reset();
+
+  // Keep a second client discovering on service_id_ so medium-level
+  // IsDiscovering(service_id_) remains true and every late discovery callback
+  // for the destroyed client must be filtered by IsDiscoveringClient(client_id).
+  ASSERT_EQ(
+      handler.StartDiscovery(&client_b_, service_id_, all_discovery_options,
+                             {}),
+      Status{Status::kSuccess});
+  absl::Cleanup stop_client_b = [&handler, this]() {
+    handler.StopDiscovery(&client_b_);
+  };
+
+  auto bt_channel = std::make_unique<MockEndpointChannel>();
+  EXPECT_CALL(*bt_channel, Close()).Times(1);
+  auto awdl_channel = std::make_unique<MockEndpointChannel>();
+  EXPECT_CALL(*awdl_channel, Close()).Times(1);
+  auto wifi_aware_channel = std::make_unique<MockEndpointChannel>();
+  EXPECT_CALL(*wifi_aware_channel, Close()).Times(1);
+
+  auto mock_wifi_lan_socket = std::make_unique<MockApiWifiLanSocket>();
+  EXPECT_CALL(*mock_wifi_lan_socket, Close())
+      .WillOnce(testing::Return(Exception{Exception::kSuccess}));
+  WifiLanSocket wifi_lan_socket(std::move(mock_wifi_lan_socket));
+
+  auto mock_legacy_ble_socket = std::make_unique<MockApiBleSocket>();
+  EXPECT_CALL(*mock_legacy_ble_socket, Close())
+      .WillOnce(testing::Return(Exception{Exception::kSuccess}));
+  BleSocket legacy_ble_socket(BlePeripheral{},
+                              std::move(mock_legacy_ble_socket));
+
+  auto mock_l2cap_ble_socket = std::make_unique<MockApiBleL2capSocket>();
+  EXPECT_CALL(*mock_l2cap_ble_socket, Close())
+      .WillOnce(testing::Return(Exception{Exception::kSuccess}));
+  BleL2capSocket l2cap_ble_socket(BlePeripheral{},
+                                  std::move(mock_l2cap_ble_socket));
+
+  auto mock_ble_socket = std::make_unique<MockApiBleSocket>();
+  EXPECT_CALL(*mock_ble_socket, Close())
+      .WillOnce(testing::Return(Exception{Exception::kSuccess}));
+  auto ble_socket2 = mediums::BleSocket::CreateWithBleSocket(
+      BleSocket(BlePeripheral{}, std::move(mock_ble_socket)), ByteArray("123"));
+
+  handler.BluetoothConnectionAcceptedHandler(
+      raw_client, client_id, NearbyDevice::Type::kConnectionsDevice,
+      service_id_, std::move(bt_channel));
+  handler.BleConnectionAcceptedHandler(raw_client, client_id,
+                                       NearbyDevice::Type::kConnectionsDevice,
+                                       std::move(legacy_ble_socket),
+                                       service_id_);
+  handler.BleL2capConnectionAcceptedHandler(
+      raw_client, client_id, NearbyDevice::Type::kConnectionsDevice,
+      std::move(l2cap_ble_socket), service_id_);
+  handler.BleConnectionAcceptedHandler2(
+      raw_client, client_id, NearbyDevice::Type::kConnectionsDevice,
+      std::move(ble_socket2), service_id_);
+  handler.AwdlConnectionAcceptedHandler(
+      raw_client, client_id, NearbyDevice::Type::kConnectionsDevice,
+      service_id_, std::move(awdl_channel));
+  handler.WifiLanConnectionAcceptedHandler(
+      raw_client, client_id, "EP01", NearbyDevice::Type::kConnectionsDevice,
+      service_id_, std::move(wifi_lan_socket));
+  handler.WifiAwareConnectionAcceptedHandler(
+      raw_client, client_id, NearbyDevice::Type::kConnectionsDevice,
+      service_id_, std::move(wifi_aware_channel));
+
+  FakeBluetoothDevice fake_bt_device("BT Device");
+  BluetoothDevice bt_device(&fake_bt_device);
+  handler.BluetoothDeviceDiscoveredHandler(raw_client, client_id, service_id_,
+                                           bt_device);
+  handler.BluetoothNameChangedHandler(raw_client, client_id, service_id_,
+                                      bt_device);
+  handler.BluetoothDeviceLostHandler(raw_client, client_id, service_id_,
+                                     bt_device);
+  handler.BlePeripheralDiscoveredHandler(raw_client, client_id, BlePeripheral{},
+                                         service_id_, ByteArray("adv"), false);
+  handler.BlePeripheralLostHandler(raw_client, client_id, BlePeripheral{},
+                                   service_id_, ByteArray("adv"), false);
+  handler.BleInstantLostHandler(raw_client, client_id, BlePeripheral{},
+                                service_id_, ByteArray("adv"), false);
+  handler.AwdlServiceDiscoveredHandler(raw_client, client_id, NsdServiceInfo{},
+                                       service_id_);
+  handler.AwdlServiceLostHandler(raw_client, client_id, NsdServiceInfo{},
+                                 service_id_);
+  handler.WifiLanServiceDiscoveredHandler(raw_client, client_id,
+                                          NsdServiceInfo{}, service_id_);
+  handler.WifiLanServiceLostHandler(raw_client, client_id, NsdServiceInfo{},
+                                    service_id_);
+  handler.WifiAwareServiceDiscoveredHandler(
+      raw_client, client_id, WifiAwareServiceInfo{}, service_id_);
+  handler.WifiAwareServiceLostHandler(raw_client, client_id,
+                                      WifiAwareServiceInfo{}, service_id_);
+
+  handler.Flush();
 }
 
 }  // namespace

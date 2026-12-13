@@ -413,7 +413,7 @@ bool P2pClusterPcpHandler::IsRecognizedBluetoothEndpoint(
 }
 
 void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
-    ClientProxy* client, const std::string& service_id,
+    ClientProxy* client, std::int64_t client_id, const std::string& service_id,
     BluetoothDevice device) {
   if (!device.IsValid()) {
     LOG(WARNING) << "BluetoothDeviceDiscoveredHandler: "
@@ -427,11 +427,12 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
       BluetoothEndpoint::GetDeviceIdentity(device);
   RunOnPcpHandlerThread(
       "p2p-bt-device-discovered",
-      [this, client, service_id, device, device_name_string, mac_address,
-       device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
+      [this, client, client_id, service_id, device, device_name_string,
+       mac_address, device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!bluetooth_medium_.IsDiscovering(service_id) &&
-            !client->GetDiscoveryOptions().is_out_of_band_connection) {
+        if (!IsDiscoveringClient(client_id) ||
+            (!bluetooth_medium_.IsDiscovering(service_id) &&
+             !client->GetDiscoveryOptions().is_out_of_band_connection)) {
           LOG(WARNING) << "Skipping discovered Bluetooth device due to "
                           "no longer discovering.";
           return;
@@ -468,7 +469,7 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
 }
 
 void P2pClusterPcpHandler::BluetoothNameChangedHandler(
-    ClientProxy* client, const std::string& service_id,
+    ClientProxy* client, std::int64_t client_id, const std::string& service_id,
     BluetoothDevice device) {
   if (!device.IsValid()) {
     LOG(WARNING) << "BluetoothNameChangedHandler: Skipping the "
@@ -482,11 +483,12 @@ void P2pClusterPcpHandler::BluetoothNameChangedHandler(
       BluetoothEndpoint::GetDeviceIdentity(device);
   RunOnPcpHandlerThread(
       "p2p-bt-name-changed",
-      [this, client, service_id, device, device_name_string, mac_address,
-       device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
+      [this, client, client_id, service_id, device, device_name_string,
+       mac_address, device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!bluetooth_medium_.IsDiscovering(service_id) &&
-            !client->GetDiscoveryOptions().is_out_of_band_connection) {
+        if (!IsDiscoveringClient(client_id) ||
+            (!bluetooth_medium_.IsDiscovering(service_id) &&
+             !client->GetDiscoveryOptions().is_out_of_band_connection)) {
           LOG(WARNING) << "Ignoring name changed Bluetooth device due to no "
                           "longer discovering.";
           return;
@@ -570,8 +572,9 @@ bool P2pClusterPcpHandler::RetireBluetoothEndpoints(
     if (stale_endpoint.service_id != service_id) {
       auto it =
           discovering_clients_by_service_id_.find(stale_endpoint.service_id);
-      if (it != discovering_clients_by_service_id_.end()) {
-        owning_client = it->second;
+      if (it != discovering_clients_by_service_id_.end() &&
+          IsDiscoveringClient(it->second.client_id)) {
+        owning_client = it->second.client;
       }
     }
     VLOG(1) << "Reporting lost BluetoothEndpoint " << stale_endpoint.endpoint_id
@@ -583,7 +586,7 @@ bool P2pClusterPcpHandler::RetireBluetoothEndpoints(
 }
 
 void P2pClusterPcpHandler::BluetoothDeviceLostHandler(
-    ClientProxy* client, const std::string& service_id,
+    ClientProxy* client, std::int64_t client_id, const std::string& service_id,
     BluetoothDevice& device) {
   if (!device.IsValid()) {
     LOG(WARNING)
@@ -598,12 +601,13 @@ void P2pClusterPcpHandler::BluetoothDeviceLostHandler(
       mac_address.IsSet() ? std::string() : device.GetName();
   RunOnPcpHandlerThread(
       "p2p-bt-device-lost",
-      [this, client, service_id,
+      [this, client, client_id, service_id,
        device_name_string = std::move(device_name_string), mac_address,
        device_identity]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!bluetooth_medium_.IsDiscovering(service_id) &&
-            !client->GetDiscoveryOptions().is_out_of_band_connection) {
+        if (!IsDiscoveringClient(client_id) ||
+            (!bluetooth_medium_.IsDiscovering(service_id) &&
+             !client->GetDiscoveryOptions().is_out_of_band_connection)) {
           LOG(WARNING) << "Ignoring lost Bluetooth device due to no "
                           "longer discovering.";
           return;
@@ -678,15 +682,16 @@ bool P2pClusterPcpHandler::IsRecognizedBleEndpoint(
 }
 
 void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
-    ClientProxy* client, BlePeripheral peripheral,
+    ClientProxy* client, std::int64_t client_id, BlePeripheral peripheral,
     const std::string& service_id, const ByteArray& advertisement_bytes,
     bool fast_advertisement) {
   RunOnPcpHandlerThread(
       "p2p-ble-peripheral-discovered",
-      [this, client, peripheral = std::move(peripheral), service_id,
+      [this, client, client_id, peripheral = std::move(peripheral), service_id,
        advertisement_bytes, fast_advertisement]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering() || stop_.Get()) {
+        if (!IsDiscoveringClient(client_id) || !client->IsDiscovering() ||
+            stop_.Get()) {
           LOG(WARNING) << "Skipping discovery of BleAdvertisement header "
                        << absl::BytesToHexString(
                               advertisement_bytes.AsStringView())
@@ -726,7 +731,8 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
         ble_endpoint_state.ble = true;
         found_endpoints_in_ble_discover_cb_[peripheral_id] = ble_endpoint_state;
         VLOG(1) << "Found " << advertisement.ToReadableString();
-        StopEndpointLostByMediumAlarm(advertisement.GetEndpointId(), BLE);
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      advertisement.GetEndpointId(), BLE);
         OnEndpointFound(
             client,
             std::make_shared<BleEndpoint>(BleEndpoint{
@@ -756,7 +762,8 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
 
         ble_endpoint_state.bt = true;
         found_endpoints_in_ble_discover_cb_[peripheral_id] = ble_endpoint_state;
-        StopEndpointLostByMediumAlarm(advertisement.GetEndpointId(), BLUETOOTH);
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      advertisement.GetEndpointId(), BLUETOOTH);
 
         OnEndpointFound(
             client,
@@ -777,15 +784,16 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
 
 // TODO(b/222392304): More test coverage.
 void P2pClusterPcpHandler::BlePeripheralLostHandler(
-    ClientProxy* client, BlePeripheral peripheral,
+    ClientProxy* client, std::int64_t client_id, BlePeripheral peripheral,
     const std::string& service_id, const ByteArray& advertisement_bytes,
     bool fast_advertisement) {
   RunOnPcpHandlerThread(
       "p2p-ble-peripheral-lost",
-      [this, client, service_id, peripheral = std::move(peripheral),
+      [this, client, client_id, service_id, peripheral = std::move(peripheral),
        advertisement_bytes, fast_advertisement]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering() || stop_.Get()) {
+        if (!IsDiscoveringClient(client_id) || !client->IsDiscovering() ||
+            stop_.Get()) {
           LOG(WARNING) << "Ignoring lost BlePeripheral "
                        << absl::BytesToHexString(peripheral.GetId().data())
                        << " because we are no longer discovering.";
@@ -852,21 +860,22 @@ void P2pClusterPcpHandler::BlePeripheralLostHandler(
 }
 
 void P2pClusterPcpHandler::BleInstantLostHandler(
-    ClientProxy* client, BlePeripheral peripheral,
+    ClientProxy* client, std::int64_t client_id, BlePeripheral peripheral,
     const std::string& service_id, const ByteArray& advertisement_bytes,
     bool fast_advertisement) {
   RunOnPcpHandlerThread(
       "p2p-ble-peripheral-instant-lost",
-      [this, client, service_id, peripheral = std::move(peripheral),
+      [this, client, client_id, peripheral = std::move(peripheral),
        advertisement_bytes, fast_advertisement]() RUN_ON_PCP_HANDLER_THREAD() {
-        std::string service_id = client->GetDiscoveryServiceId();
-
-        if (!client->IsDiscovering() || stop_.Get()) {
+        if (!IsDiscoveringClient(client_id) || !client->IsDiscovering() ||
+            stop_.Get()) {
           LOG(WARNING) << "Ignoring instant lost BlePeripheral "
                        << absl::BytesToHexString(peripheral.GetId().data())
                        << " because we are no longer discovering.";
           return;
         }
+
+        std::string discovery_service_id = client->GetDiscoveryServiceId();
 
         LOG(INFO) << "Processing instant lost on BlePeripheral "
                   << absl::BytesToHexString(peripheral.GetId().data());
@@ -880,7 +889,8 @@ void P2pClusterPcpHandler::BleInstantLostHandler(
 
         // Make sure the BLE advertisement points to a valid
         // endpoint we're discovering.
-        if (!IsRecognizedBleEndpoint(service_id, advertisement)) return;
+        if (!IsRecognizedBleEndpoint(discovery_service_id, advertisement))
+          return;
 
         // Remove this BlePeripheral from found_ble_endpoints_, and
         // report the endpoint as lost to the client.
@@ -912,7 +922,8 @@ void P2pClusterPcpHandler::BleLegacyDeviceDiscoveredHandler() {
 
         for (auto& paused_bluetooth_client :
              paused_bluetooth_clients_discoveries_) {
-          if (!paused_bluetooth_client.second->IsDiscoveringServiceId(
+          if (!IsDiscoveringClient(paused_bluetooth_client.second.client_id) ||
+              !paused_bluetooth_client.second.client->IsDiscoveringServiceId(
                   paused_bluetooth_client.first)) {
             LOG(INFO) << "Do not start bluetooth scanning since client "
                          "is no longer discovering for service id: "
@@ -921,7 +932,7 @@ void P2pClusterPcpHandler::BleLegacyDeviceDiscoveredHandler() {
           }
 
           // Start the paused bluetooth discovery.
-          StartBluetoothDiscovery(paused_bluetooth_client.second,
+          StartBluetoothDiscovery(paused_bluetooth_client.second.client,
                                   paused_bluetooth_client.first);
         }
 
@@ -931,18 +942,19 @@ void P2pClusterPcpHandler::BleLegacyDeviceDiscoveredHandler() {
 }
 
 void P2pClusterPcpHandler::AwdlServiceDiscoveredHandler(
-    ClientProxy* client, NsdServiceInfo service_info,
+    ClientProxy* client, std::int64_t client_id, NsdServiceInfo service_info,
     const std::string& service_id) {
   RunOnPcpHandlerThread(
       "p2p-awdl-service-discovered",
-      [this, client, service_id, service_info]() RUN_ON_PCP_HANDLER_THREAD() {
-        // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering()) {
-          LOG(WARNING) << "Skipping discovery of NsdServiceInfo "
-                       << service_info.GetServiceName()
-                       << " because we are no longer discovering.";
-          return;
-        }
+      [this, client, client_id, service_id, service_info]()
+          RUN_ON_PCP_HANDLER_THREAD() {
+            // Make sure we are still discovering before proceeding.
+            if (!IsDiscoveringClient(client_id) || !client->IsDiscovering()) {
+              LOG(WARNING) << "Skipping discovery of NsdServiceInfo "
+                           << service_info.GetServiceName()
+                           << " because we are no longer discovering.";
+              return;
+            }
 
         // Parse the WifiLanServiceInfo.
         WifiLanServiceInfo wifi_lan_service_info(service_info);
@@ -962,7 +974,8 @@ void P2pClusterPcpHandler::AwdlServiceDiscoveredHandler(
                 << absl::BytesToHexString(
                        wifi_lan_service_info.GetEndpointInfo().AsStringView())
                 << ").";
-        StopEndpointLostByMediumAlarm(wifi_lan_service_info.GetEndpointId(),
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      wifi_lan_service_info.GetEndpointId(),
                                       AWDL);
         OnEndpointFound(client, std::make_shared<AwdlEndpoint>(AwdlEndpoint{
                                     {
@@ -978,21 +991,22 @@ void P2pClusterPcpHandler::AwdlServiceDiscoveredHandler(
 }
 
 void P2pClusterPcpHandler::AwdlServiceLostHandler(
-    ClientProxy* client, NsdServiceInfo service_info,
+    ClientProxy* client, std::int64_t client_id, NsdServiceInfo service_info,
     const std::string& service_id) {
   LOG(INFO) << "Awdl: [LOST, SCHED] service_info=" << &service_info
             << ", service_name=" << service_info.GetServiceName();
   RunOnPcpHandlerThread(
       "p2p-wifi-service-lost",
-      [this, client, service_id, service_info]() RUN_ON_PCP_HANDLER_THREAD() {
-        // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering()) {
-          LOG(WARNING) << "Ignoring lost NsdServiceInfo "
-                       << service_info.GetServiceName()
-                       << " because we are no longer "
-                          "discovering.";
-          return;
-        }
+      [this, client, client_id, service_id, service_info]()
+          RUN_ON_PCP_HANDLER_THREAD() {
+            // Make sure we are still discovering before proceeding.
+            if (!IsDiscoveringClient(client_id) || !client->IsDiscovering()) {
+              LOG(WARNING) << "Ignoring lost NsdServiceInfo "
+                           << service_info.GetServiceName()
+                           << " because we are no longer "
+                              "discovering.";
+              return;
+            }
 
         // Parse the WifiLanServiceInfo.
         WifiLanServiceInfo wifi_lan_service_info(service_info);
@@ -1053,18 +1067,19 @@ bool P2pClusterPcpHandler::IsRecognizedWifiServiceEndpoint(
 }
 
 void P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler(
-    ClientProxy* client, NsdServiceInfo service_info,
+    ClientProxy* client, std::int64_t client_id, NsdServiceInfo service_info,
     const std::string& service_id) {
   RunOnPcpHandlerThread(
       "p2p-wifi-service-discovered",
-      [this, client, service_id, service_info]() RUN_ON_PCP_HANDLER_THREAD() {
-        // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering()) {
-          LOG(WARNING) << "Skipping discovery of NsdServiceInfo "
-                       << service_info.GetServiceName()
-                       << " because we are no longer discovering.";
-          return;
-        }
+      [this, client, client_id, service_id, service_info]()
+          RUN_ON_PCP_HANDLER_THREAD() {
+            // Make sure we are still discovering before proceeding.
+            if (!IsDiscoveringClient(client_id) || !client->IsDiscovering()) {
+              LOG(WARNING) << "Skipping discovery of NsdServiceInfo "
+                           << service_info.GetServiceName()
+                           << " because we are no longer discovering.";
+              return;
+            }
 
         // Parse the WifiLanServiceInfo.
         WifiLanServiceInfo wifi_lan_service_info(service_info);
@@ -1082,7 +1097,8 @@ void P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler(
                 << absl::BytesToHexString(
                        wifi_lan_service_info.GetEndpointInfo().data())
                 << ").";
-        StopEndpointLostByMediumAlarm(wifi_lan_service_info.GetEndpointId(),
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      wifi_lan_service_info.GetEndpointId(),
                                       WIFI_LAN);
         OnEndpointFound(client,
                         std::make_shared<WifiLanEndpoint>(WifiLanEndpoint{
@@ -1099,21 +1115,22 @@ void P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler(
 }
 
 void P2pClusterPcpHandler::WifiLanServiceLostHandler(
-    ClientProxy* client, NsdServiceInfo service_info,
+    ClientProxy* client, std::int64_t client_id, NsdServiceInfo service_info,
     const std::string& service_id) {
   LOG(INFO) << "WifiLan: [LOST, SCHED] service_info=" << &service_info
             << ", service_name=" << service_info.GetServiceName();
   RunOnPcpHandlerThread(
       "p2p-wifi-service-lost",
-      [this, client, service_id, service_info]() RUN_ON_PCP_HANDLER_THREAD() {
-        // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering()) {
-          LOG(WARNING) << "Ignoring lost NsdServiceInfo "
-                       << service_info.GetServiceName()
-                       << " because we are no longer "
-                          "discovering.";
-          return;
-        }
+      [this, client, client_id, service_id, service_info]()
+          RUN_ON_PCP_HANDLER_THREAD() {
+            // Make sure we are still discovering before proceeding.
+            if (!IsDiscoveringClient(client_id) || !client->IsDiscovering()) {
+              LOG(WARNING) << "Ignoring lost NsdServiceInfo "
+                           << service_info.GetServiceName()
+                           << " because we are no longer "
+                              "discovering.";
+              return;
+            }
 
         // Parse the WifiLanServiceInfo.
         WifiLanServiceInfo wifi_lan_service_info(service_info);
@@ -1148,7 +1165,9 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
   // If this is an out-of-band connection, do not start actual discovery, since
   // this connection is intended to be completed via InjectEndpointImpl().
   if (discovery_options.is_out_of_band_connection) {
-    discovering_clients_by_service_id_.insert_or_assign(service_id, client);
+    discovering_clients_by_service_id_.insert_or_assign(
+        service_id, DiscoveringClient{.client_id = client->GetClientId(),
+                                      .client = client});
     return {.status = {Status::kSuccess},
             .mediums = discovery_options.allowed.GetMediums(true)};
   }
@@ -1260,12 +1279,26 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
     };
   }
 
-  discovering_clients_by_service_id_.insert_or_assign(service_id, client);
+  discovering_clients_by_service_id_.insert_or_assign(
+      service_id,
+      DiscoveringClient{.client_id = client->GetClientId(), .client = client});
   return {
       .status = {Status::kSuccess},
       .mediums = std::move(mediums_started_successfully),
       .operation_result_with_mediums = std::move(operation_result_with_mediums),
   };
+}
+
+void P2pClusterPcpHandler::OnClientCancelled(std::int64_t client_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  absl::erase_if(paused_bluetooth_clients_discoveries_,
+                 [client_id](const auto& entry) {
+                   return entry.second.client_id == client_id;
+                 });
+  absl::erase_if(discovering_clients_by_service_id_,
+                 [client_id](const auto& entry) {
+                   return entry.second.client_id == client_id;
+                 });
 }
 
 Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
@@ -1294,10 +1327,15 @@ Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
 
   ble_medium_.StopScanning(client->GetDiscoveryServiceId());
 
-  paused_bluetooth_clients_discoveries_.erase(client->GetDiscoveryServiceId());
-  absl::erase_if(
-      discovering_clients_by_service_id_,
-      [client](const auto& entry) { return entry.second == client; });
+  const std::int64_t client_id = client->GetClientId();
+  absl::erase_if(paused_bluetooth_clients_discoveries_,
+                 [client_id](const auto& entry) {
+                   return entry.second.client_id == client_id;
+                 });
+  absl::erase_if(discovering_clients_by_service_id_,
+                 [client_id](const auto& entry) {
+                   return entry.second.client_id == client_id;
+                 });
   return {Status::kSuccess};
 }
 
@@ -1386,6 +1424,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
   std::vector<OperationResultWithMedium> operation_result_with_mediums;
   int update_index =
       client_proxy->GetAnalyticsRecorder().GetNextAdvertisingUpdateIndex();
+  const std::int64_t client_id = client_proxy->GetClientId();
   if (options.enable_bluetooth_listening &&
       !bluetooth_medium_.IsAcceptingConnections(std::string(service_id))) {
     ErrorOr<bool> bluetooth_result =
@@ -1393,7 +1432,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
             std::string(service_id),
             absl::bind_front(
                 &P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler, this,
-                client_proxy, options.listening_endpoint_type));
+                client_proxy, client_id, options.listening_endpoint_type));
     if (bluetooth_result.has_error()) {
       LOG(WARNING)
           << "Failed to start listening for incoming connections on Bluetooth";
@@ -1420,7 +1459,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
               std::string(service_id),
               absl::bind_front(
                   &P2pClusterPcpHandler::BleConnectionAcceptedHandler2, this,
-                  client_proxy, options.listening_endpoint_type))) {
+                  client_proxy, client_id, options.listening_endpoint_type))) {
         LOG(WARNING) << "Failed to start listening for incoming L2CAP "
                         "connections on ble";
       } else {
@@ -1431,7 +1470,8 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
               std::string(service_id),
               absl::bind_front(
                   &P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler,
-                  this, client_proxy, options.listening_endpoint_type))) {
+                  this, client_proxy, client_id,
+                  options.listening_endpoint_type))) {
         LOG(WARNING) << "Failed to start listening for incoming L2CAP "
                         "connections on ble";
       } else {
@@ -1447,7 +1487,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
               std::string(service_id),
               absl::bind_front(
                   &P2pClusterPcpHandler::BleConnectionAcceptedHandler2, this,
-                  client_proxy, options.listening_endpoint_type))) {
+                  client_proxy, client_id, options.listening_endpoint_type))) {
         LOG(WARNING)
             << "Failed to start listening for incoming connections on ble_v2";
       } else {
@@ -1458,7 +1498,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
               std::string(service_id),
               absl::bind_front(
                   &P2pClusterPcpHandler::BleConnectionAcceptedHandler, this,
-                  client_proxy, options.listening_endpoint_type))) {
+                  client_proxy, client_id, options.listening_endpoint_type))) {
         LOG(WARNING)
             << "Failed to start listening for incoming connections on ble";
       } else {
@@ -1477,7 +1517,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
         std::string(service_id),
         absl::bind_front(
             &P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler, this,
-            client_proxy, std::string(local_endpoint_id),
+            client_proxy, client_id, std::string(local_endpoint_id),
             options.listening_endpoint_type));
     if (wifi_lan_result.has_error()) {
       LOG(WARNING)
@@ -1501,7 +1541,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
             std::string(service_id), /*channel_name=*/local_endpoint_id,
             absl::bind_front(
                 &P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler, this,
-                client_proxy, options.listening_endpoint_type));
+                client_proxy, client_id, options.listening_endpoint_type));
     if (wifi_aware_result.has_error()) {
       LOG(WARNING) << "Failed to start listening for incoming connections on "
                       "wifi_aware";
@@ -1565,6 +1605,16 @@ void P2pClusterPcpHandler::StopListeningForIncomingConnectionsImpl(
     if (!ble_medium_.StopAcceptingConnections(
             client->GetListeningForIncomingConnectionsServiceId())) {
       LOG(WARNING) << "Unable to stop ble medium from accepting connections.";
+    }
+  }
+  if (NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
+      ble_medium_.IsAcceptingL2capConnections(
+          client->GetListeningForIncomingConnectionsServiceId())) {
+    if (!ble_medium_.StopAcceptingL2capConnections(
+            client->GetListeningForIncomingConnectionsServiceId())) {
+      LOG(WARNING)
+          << "Unable to stop ble medium from accepting L2CAP connections.";
     }
   }
 }
@@ -2001,16 +2051,29 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
 }
 
 void P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type,
+    ClientProxy* client, std::int64_t client_id, NearbyDevice::Type device_type,
     const std::string& service_id, std::unique_ptr<EndpointChannel> channel) {
   RunOnPcpHandlerThread(
       "p2p-bt-on-incoming-connection",
-      [this, client, service_id, channel = std::move(channel), device_type]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            ByteArray remote_device_info{channel->GetName()};
-            OnIncomingConnection(client, remote_device_info, std::move(channel),
-                                 BLUETOOTH, device_type);
-          });
+      [this, client, client_id, service_id, channel = std::move(channel),
+       device_type]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming Bluetooth connection because "
+                          "client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          if (channel != nullptr) {
+            channel->Close();
+          }
+          return;
+        }
+        if (channel == nullptr) {
+          return;
+        }
+        ByteArray remote_device_info{channel->GetName()};
+        OnIncomingConnection(client, remote_device_info, std::move(channel),
+                             BLUETOOTH, device_type);
+      });
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartBluetoothAdvertising(
@@ -2032,7 +2095,8 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBluetoothAdvertising(
           service_id,
           absl::bind_front(
               &P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler, this,
-              client, NearbyDevice::Type::kConnectionsDevice));
+              client, client->GetClientId(),
+              NearbyDevice::Type::kConnectionsDevice));
       if (accept_result.has_error()) {
         error = {Error(accept_result.error().operation_result_code().value())};
       }
@@ -2114,18 +2178,19 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBluetoothDiscovery(
     return {Error(OperationResultCode::DEVICE_STATE_RADIO_ENABLING_FAILURE)};
   }
 
+  const std::int64_t client_id = client->GetClientId();
   ErrorOr<bool> result = bluetooth_medium_.StartDiscovery(
       service_id,
       {
           .device_discovered_cb = absl::bind_front(
               &P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler, this,
-              client, service_id),
+              client, client_id, service_id),
           .device_name_changed_cb = absl::bind_front(
               &P2pClusterPcpHandler::BluetoothNameChangedHandler, this, client,
-              service_id),
+              client_id, service_id),
           .device_lost_cb = absl::bind_front(
               &P2pClusterPcpHandler::BluetoothDeviceLostHandler, this, client,
-              service_id),
+              client_id, service_id),
       });
   if (result.has_error()) {
     LOG(INFO) << "In StartBluetoothDiscovery(), client="
@@ -2171,7 +2236,9 @@ void P2pClusterPcpHandler::StartBluetoothDiscoveryWithPause(
       } else {
         LOG(INFO) << "Pause bluetooth discovery for service id : "
                   << service_id;
-        paused_bluetooth_clients_discoveries_.insert({service_id, client});
+        paused_bluetooth_clients_discoveries_.insert(
+            {service_id, DiscoveringClient{.client_id = client->GetClientId(),
+                                           .client = client}});
       }
     } else {
       // Always start bluetooth discovery if BLE doesn't support extended
@@ -2234,12 +2301,19 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BluetoothConnectImpl(
 }
 
 void P2pClusterPcpHandler::BleConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type, BleSocket socket,
-    const std::string& service_id) {
+    ClientProxy* client, std::int64_t client_id, NearbyDevice::Type device_type,
+    BleSocket socket, const std::string& service_id) {
   RunOnPcpHandlerThread(
       "p2p-ble-on-incoming-connection",
-      [this, client, service_id, device_type,
+      [this, client, client_id, service_id, device_type,
        socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming BLE connection because client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          socket.Close();
+          return;
+        }
         ByteArray remote_peripheral_info = socket.GetRemotePeripheral().GetId();
         auto channel = std::make_unique<BleEndpointChannel>(
             service_id, std::string(remote_peripheral_info), socket);
@@ -2250,12 +2324,20 @@ void P2pClusterPcpHandler::BleConnectionAcceptedHandler(
 }
 
 void P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type, BleL2capSocket socket,
-    const std::string& service_id) {
+    ClientProxy* client, std::int64_t client_id, NearbyDevice::Type device_type,
+    BleL2capSocket socket, const std::string& service_id) {
   RunOnPcpHandlerThread(
       "p2p-ble-l2cap-on-incoming-connection",
-      [this, client, service_id, device_type,
+      [this, client, client_id, service_id, device_type,
        socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming BLE L2CAP connection because "
+                          "client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          socket.Close();
+          return;
+        }
         ByteArray remote_peripheral_info = socket.GetRemotePeripheral().GetId();
         auto channel = std::make_unique<BleL2capEndpointChannel>(
             service_id, std::string(remote_peripheral_info), socket);
@@ -2266,28 +2348,40 @@ void P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler(
 }
 
 void P2pClusterPcpHandler::BleConnectionAcceptedHandler2(
-    ClientProxy* client, NearbyDevice::Type device_type,
+    ClientProxy* client, std::int64_t client_id, NearbyDevice::Type device_type,
     std::unique_ptr<mediums::BleSocket> socket, const std::string& service_id) {
   RunOnPcpHandlerThread(
       "p2p-ble-on-incoming-connection",
-      [this, client, service_id, device_type, socket = std::move(socket)]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            ByteArray remote_peripheral_info =
-                socket->GetRemotePeripheral().GetId();
-            if (socket->GetMedium() == Medium::BLE) {
-              auto channel = std::make_unique<BleEndpointChannel>(
-                  service_id, std::string(remote_peripheral_info),
-                  std::move(socket));
-              OnIncomingConnection(client, remote_peripheral_info,
-                                   std::move(channel), BLE, device_type);
-            } else {
-              auto channel = std::make_unique<BleL2capEndpointChannel>(
-                  service_id, std::string(remote_peripheral_info),
-                  std::move(socket));
-              OnIncomingConnection(client, remote_peripheral_info,
-                                   std::move(channel), BLE, device_type);
-            }
-          });
+      [this, client, client_id, service_id, device_type,
+       socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming BLE connection because client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          if (socket != nullptr) {
+            socket->Close();
+          }
+          return;
+        }
+        if (socket == nullptr) {
+          return;
+        }
+        ByteArray remote_peripheral_info =
+            socket->GetRemotePeripheral().GetId();
+        if (socket->GetMedium() == Medium::BLE) {
+          auto channel = std::make_unique<BleEndpointChannel>(
+              service_id, std::string(remote_peripheral_info),
+              std::move(socket));
+          OnIncomingConnection(client, remote_peripheral_info,
+                               std::move(channel), BLE, device_type);
+        } else {
+          auto channel = std::make_unique<BleL2capEndpointChannel>(
+              service_id, std::string(remote_peripheral_info),
+              std::move(socket));
+          OnIncomingConnection(client, remote_peripheral_info,
+                               std::move(channel), BLE, device_type);
+        }
+      });
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
@@ -2296,6 +2390,7 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
     const AdvertisingOptions& advertising_options, WebRtcState web_rtc_state) {
   bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
+  const std::int64_t client_id = client->GetClientId();
   // Start listening for connections before advertising in case a connection
   // request comes in very quickly. BLE allows connecting over BLE itself, as
   // well as advertising the Bluetooth MAC address to allow connecting over
@@ -2329,13 +2424,13 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
             service_id,
             absl::bind_front(
                 &P2pClusterPcpHandler::BleConnectionAcceptedHandler2, this,
-                client, NearbyDevice::Type::kConnectionsDevice));
+                client, client_id, NearbyDevice::Type::kConnectionsDevice));
       } else {
         ble_l2cap_result = ble_medium_.StartAcceptingL2capConnections(
             service_id,
             absl::bind_front(
                 &P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler, this,
-                client, NearbyDevice::Type::kConnectionsDevice));
+                client, client_id, NearbyDevice::Type::kConnectionsDevice));
       }
     }
 
@@ -2344,13 +2439,13 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
       ble_result = ble_medium_.StartAcceptingConnections(
           service_id,
           absl::bind_front(&P2pClusterPcpHandler::BleConnectionAcceptedHandler2,
-                           this, client,
+                           this, client, client_id,
                            NearbyDevice::Type::kConnectionsDevice));
     } else {
       ble_result = ble_medium_.StartAcceptingConnections(
           service_id,
           absl::bind_front(&P2pClusterPcpHandler::BleConnectionAcceptedHandler,
-                           this, client,
+                           this, client, client_id,
                            NearbyDevice::Type::kConnectionsDevice));
     }
     if (ble_result.has_error() && ble_l2cap_result.has_error()) {
@@ -2395,7 +2490,7 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
           service_id,
           absl::bind_front(
               &P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler, this,
-              client, NearbyDevice::Type::kConnectionsDevice));
+              client, client_id, NearbyDevice::Type::kConnectionsDevice));
       if (accept_result.has_error()) {
         LOG(WARNING)
             << "In BT StartBleAdvertising("
@@ -2522,16 +2617,19 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(
     ble_medium_.AddAlternateUuidForService(
         *discovery_options.ble_options.alternate_uuid, service_id);
   }
+  const std::int64_t client_id = client->GetClientId();
   ErrorOr<bool> ble_result = ble_medium_.StartScanning(
       service_id, GetPcp(), power_level, client->IsDctEnabled(),
       {
           .peripheral_discovered_cb = absl::bind_front(
               &P2pClusterPcpHandler::BlePeripheralDiscoveredHandler, this,
-              client),
+              client, client_id),
           .peripheral_lost_cb = absl::bind_front(
-              &P2pClusterPcpHandler::BlePeripheralLostHandler, this, client),
+              &P2pClusterPcpHandler::BlePeripheralLostHandler, this, client,
+              client_id),
           .instant_lost_cb = absl::bind_front(
-              &P2pClusterPcpHandler::BleInstantLostHandler, this, client),
+              &P2pClusterPcpHandler::BleInstantLostHandler, this, client,
+              client_id),
           .legacy_device_discovered_cb = absl::bind_front(
               &P2pClusterPcpHandler::BleLegacyDeviceDiscoveredHandler, this),
       });
@@ -2658,26 +2756,46 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
 }
 
 void P2pClusterPcpHandler::AwdlConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type,
+    ClientProxy* client, std::int64_t client_id, NearbyDevice::Type device_type,
     const std::string& service_id, std::unique_ptr<EndpointChannel> channel) {
   RunOnPcpHandlerThread(
       "p2p-awdl-on-incoming-connection",
-      [this, client, service_id, device_type, channel = std::move(channel)]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            ByteArray remote_service_name_byte{channel->GetName()};
-            OnIncomingConnection(client, remote_service_name_byte,
-                                 std::move(channel), AWDL, device_type);
-          });
+      [this, client, client_id, service_id, device_type,
+       channel = std::move(channel)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming AWDL connection because client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          if (channel != nullptr) {
+            channel->Close();
+          }
+          return;
+        }
+        if (channel == nullptr) {
+          return;
+        }
+        ByteArray remote_service_name_byte{channel->GetName()};
+        OnIncomingConnection(client, remote_service_name_byte,
+                             std::move(channel), AWDL, device_type);
+      });
 }
 
 void P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler(
-    ClientProxy* client, const std::string& local_endpoint_id,
-    NearbyDevice::Type device_type, const std::string& service_id,
-    WifiLanSocket socket) {
+    ClientProxy* client, std::int64_t client_id,
+    const std::string& local_endpoint_id, NearbyDevice::Type device_type,
+    const std::string& service_id, WifiLanSocket socket) {
   RunOnPcpHandlerThread(
       "p2p-wifi-on-incoming-connection",
-      [this, client, local_endpoint_id, service_id, device_type,
+      [this, client, client_id, local_endpoint_id, service_id, device_type,
        socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming WifiLan connection because "
+                          "client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          socket.Close();
+          return;
+        }
         auto channel = std::make_unique<WifiLanEndpointChannel>(
             service_id, /*channel_name=*/local_endpoint_id, socket);
         ByteArray remote_service_name_byte{local_endpoint_id};
@@ -2699,7 +2817,8 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlAdvertising(
     ErrorOr<bool> awdl_result = awdl_medium_.StartAcceptingConnections(
         service_id, /*channel_name=*/local_endpoint_id,
         absl::bind_front(&P2pClusterPcpHandler::AwdlConnectionAcceptedHandler,
-                         this, client, NearbyDevice::Type::kConnectionsDevice));
+                         this, client, client->GetClientId(),
+                         NearbyDevice::Type::kConnectionsDevice));
     if (awdl_result.has_error()) {
       LOG(WARNING)
           << "In StartAwdlAdvertising("
@@ -2815,7 +2934,7 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanAdvertising(
   ErrorOr<bool> wifi_lan_result = wifi_lan_medium_.StartAdvertising(
       service_id, nsd_service_info,
       absl::bind_front(&P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler,
-                       this, client, local_endpoint_id,
+                       this, client, client->GetClientId(), local_endpoint_id,
                        NearbyDevice::Type::kConnectionsDevice));
   if (wifi_lan_result.has_error()) {
     LOG(WARNING) << "In StartWifiLanAdvertising("
@@ -2835,14 +2954,16 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanAdvertising(
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlDiscovery(
     ClientProxy* client, const std::string& service_id) {
+  const std::int64_t client_id = client->GetClientId();
   ErrorOr<bool> result = awdl_medium_.StartDiscovery(
       service_id,
       {
           .service_discovered_cb = absl::bind_front(
-              &P2pClusterPcpHandler::AwdlServiceDiscoveredHandler, this,
-              client),
+              &P2pClusterPcpHandler::AwdlServiceDiscoveredHandler, this, client,
+              client_id),
           .service_lost_cb = absl::bind_front(
-              &P2pClusterPcpHandler::AwdlServiceLostHandler, this, client),
+              &P2pClusterPcpHandler::AwdlServiceLostHandler, this, client,
+              client_id),
       });
   if (!result.has_error()) {
     LOG(INFO) << "In StartAwdlDiscovery(), client=" << client->GetClientId()
@@ -2859,14 +2980,16 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlDiscovery(
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanDiscovery(
     ClientProxy* client, const std::string& service_id) {
+  const std::int64_t client_id = client->GetClientId();
   ErrorOr<bool> result = wifi_lan_medium_.StartDiscovery(
       service_id,
       {
           .service_discovered_cb = absl::bind_front(
               &P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler, this,
-              client),
+              client, client_id),
           .service_lost_cb = absl::bind_front(
-              &P2pClusterPcpHandler::WifiLanServiceLostHandler, this, client),
+              &P2pClusterPcpHandler::WifiLanServiceLostHandler, this, client,
+              client_id),
       });
   if (!result.has_error()) {
     LOG(INFO) << "In StartWifiLanDiscovery(), client=" << client->GetClientId()
@@ -2914,18 +3037,19 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::AwdlConnectImpl(
 }
 
 void P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler(
-    ClientProxy* client, WifiAwareServiceInfo service_info,
-    absl::string_view service_id) {
+    ClientProxy* client, std::int64_t client_id,
+    WifiAwareServiceInfo service_info, absl::string_view service_id) {
   RunOnPcpHandlerThread(
       "p2p-wifi-aware-service-discovered",
-      [this, client, service_id = std::string(service_id), service_info]()
-          RUN_ON_PCP_HANDLER_THREAD() {
-            // Make sure we are still discovering before proceeding.
-            if (!wifi_aware_medium_.IsDiscovering(service_id)) {
-              LOG(WARNING) << "Skipping discovered WifiAware service due to no "
-                              "longer discovering.";
-              return;
-            }
+      [this, client, client_id, service_id = std::string(service_id),
+       service_info]() RUN_ON_PCP_HANDLER_THREAD() {
+        // Make sure we are still discovering before proceeding.
+        if (!IsDiscoveringClient(client_id) ||
+            !wifi_aware_medium_.IsDiscovering(service_id)) {
+          LOG(WARNING) << "Skipping discovered WifiAware service due to no "
+                          "longer discovering.";
+          return;
+        }
 
             // Parse the WifiAwareServiceInfo.
             WifiLanServiceInfo wifi_aware_service_info(
@@ -2949,7 +3073,8 @@ void P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler(
                            wifi_aware_service_info.GetEndpointInfo().data())
                     << ").";
             StopEndpointLostByMediumAlarm(
-                wifi_aware_service_info.GetEndpointId(), WIFI_AWARE_R4);
+                client->GetClientId(), wifi_aware_service_info.GetEndpointId(),
+                WIFI_AWARE_R4);
             OnEndpointFound(
                 client,
                 std::make_shared<WifiAwareEndpoint>(WifiAwareEndpoint{
@@ -2962,14 +3087,15 @@ void P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler(
 }
 
 void P2pClusterPcpHandler::WifiAwareServiceLostHandler(
-    ClientProxy* client, WifiAwareServiceInfo service_info,
-    absl::string_view service_id) {
+    ClientProxy* client, std::int64_t client_id,
+    WifiAwareServiceInfo service_info, absl::string_view service_id) {
   RunOnPcpHandlerThread(
       "p2p-wifi-aware-service-lost",
-      [this, client, service_info,
+      [this, client, client_id, service_info,
        service_id = std::string(service_id)]() RUN_ON_PCP_HANDLER_THREAD() {
         // Make sure we are still discovering before proceeding.
-        if (!wifi_aware_medium_.IsDiscovering(service_id)) {
+        if (!IsDiscoveringClient(client_id) ||
+            !wifi_aware_medium_.IsDiscovering(service_id)) {
           LOG(WARNING) << "Ignoring lost WifiAware service due to no "
                           "longer discovering.";
           return;
@@ -2997,12 +3123,26 @@ void P2pClusterPcpHandler::WifiAwareServiceLostHandler(
 }
 
 void P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type,
+    ClientProxy* client, std::int64_t client_id, NearbyDevice::Type device_type,
     absl::string_view service_id, std::unique_ptr<EndpointChannel> channel) {
   RunOnPcpHandlerThread(
       "p2p-wifi-aware-on-incoming-connection",
-      [this, client, service_id = std::string(service_id), device_type,
+      [this, client, client_id, service_id = std::string(service_id),
+       device_type,
        channel = std::move(channel)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+        if (!IsAcceptingIncomingConnections(client_id)) {
+          LOG(WARNING) << "Ignoring incoming WifiAware connection because "
+                          "client="
+                       << client_id
+                       << " is no longer waiting for incoming connections.";
+          if (channel != nullptr) {
+            channel->Close();
+          }
+          return;
+        }
+        if (channel == nullptr) {
+          return;
+        }
         ByteArray remote_service_name_byte{channel->GetName()};
 
         OnIncomingConnection(client, remote_service_name_byte,
@@ -3057,7 +3197,8 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareAdvertising(
       wifi_aware_service_info,
       absl::bind_front(
           &P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler, this,
-          client, NearbyDevice::Type::kConnectionsDevice));
+          client, client->GetClientId(),
+          NearbyDevice::Type::kConnectionsDevice));
   if (wifi_aware_result.has_error()) {
     LOG(WARNING) << "In StartWifiAwareAdvertising("
                  << absl::BytesToHexString(local_endpoint_info.data())
@@ -3077,14 +3218,16 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareAdvertising(
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareDiscovery(
     ClientProxy* client, absl::string_view service_id) {
+  const std::int64_t client_id = client->GetClientId();
   ErrorOr<bool> result = wifi_aware_medium_.StartDiscovery(
       std::string(service_id),
       WifiAwareMedium::DiscoveredServiceCallback{
           .service_discovered_cb = absl::bind_front(
               &P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler, this,
-              client),
+              client, client_id),
           .service_lost_cb = absl::bind_front(
-              &P2pClusterPcpHandler::WifiAwareServiceLostHandler, this, client),
+              &P2pClusterPcpHandler::WifiAwareServiceLostHandler, this, client,
+              client_id),
       });
 
   if (!result.has_error()) {
@@ -3202,7 +3345,8 @@ Status P2pClusterPcpHandler::InjectBluetoothEndpoint(
     return {Status::kError};
   }
 
-  BluetoothDeviceDiscoveredHandler(client, service_id, remote_bluetooth_device);
+  BluetoothDeviceDiscoveredHandler(client, client->GetClientId(), service_id,
+                                   remote_bluetooth_device);
   return {Status::kSuccess};
 }
 
@@ -3244,16 +3388,20 @@ Status P2pClusterPcpHandler::InjectBleEndpoint(
 
   ble_peripheral->SetPsm(metadata.psm);
 
+  const std::int64_t client_id = client->GetClientId();
   RunOnPcpHandlerThread(
       "p2p-bt-device-discovered",
-      [this, client, service_id, metadata, ble_peripheral = *ble_peripheral]()
-          RUN_ON_PCP_HANDLER_THREAD() {
-            OnEndpointFound(client,
-                            std::make_shared<BleEndpoint>(BleEndpoint{
-                                {metadata.endpoint_id, metadata.endpoint_info,
-                                 service_id, BLE, WebRtcState::kUndefined},
-                                ble_peripheral}));
-          });
+      [this, client, client_id, service_id, metadata,
+       ble_peripheral = *ble_peripheral]() RUN_ON_PCP_HANDLER_THREAD() {
+        if (!IsDiscoveringClient(client_id)) {
+          return;
+        }
+        OnEndpointFound(client,
+                        std::make_shared<BleEndpoint>(BleEndpoint{
+                            {metadata.endpoint_id, metadata.endpoint_info,
+                             service_id, BLE, WebRtcState::kUndefined},
+                            ble_peripheral}));
+      });
 
   return {Status::kSuccess};
 }
