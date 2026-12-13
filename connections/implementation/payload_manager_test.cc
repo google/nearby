@@ -27,7 +27,12 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "connections/connection_options.h"
+#include "connections/implementation/analytics/analytics_recorder.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel_manager.h"
+#include "connections/implementation/endpoint_manager.h"
+#include "connections/implementation/fake_endpoint_channel.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/simulation_user.h"
@@ -46,12 +51,14 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/pipe.h"
+#include "proto/connections_enums.pb.h"
 
 namespace nearby {
 namespace connections {
 namespace {
 using ::location::nearby::connections::OfflineFrame;
 using ::location::nearby::connections::PayloadTransferFrame;
+using ::location::nearby::proto::connections::DisconnectionReason;
 using ::location::nearby::proto::connections::Medium;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -747,6 +754,106 @@ TEST(PayloadManagerTransferSummaryTest,
           /*total_bytes=*/100, /*start_offset=*/0, absl::ZeroDuration(),
           Medium::WIFI_LAN),
       AllOf(HasSubstr("duration=0 ms"), HasSubstr("throughput=N/A")));
+}
+
+TEST(PayloadManagerUnitTest,
+     CancelPayloadsForClientCancelsOnlyTargetClientAndDrainsStatusUpdates) {
+  auto [input_a, tx_a] = CreatePipe();
+  auto [input_b, tx_b] = CreatePipe();
+  ASSERT_TRUE(tx_a->Write("hello-a").Ok());
+  ASSERT_TRUE(tx_b->Write("hello-b").Ok());
+  Payload payload_a(std::move(input_a));
+  Payload payload_b(std::move(input_b));
+  const Payload::Id payload_a_id = payload_a.GetId();
+  const Payload::Id payload_b_id = payload_b.GetId();
+
+  auto stream_a_started = std::make_shared<absl::Notification>();
+  auto stream_a_canceled = std::make_shared<absl::Notification>();
+  auto client_a = std::make_unique<ClientProxy>();
+  auto client_b = std::make_unique<ClientProxy>();
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  PayloadManager pm(em);
+
+  auto connect_client = [&](ClientProxy* client, const std::string& endpoint_id,
+                            PayloadListener payload_listener) {
+    ConnectionResponseInfo info{
+        .remote_endpoint_info = ByteArray{"remote"},
+        .authentication_token = "auth",
+        .raw_authentication_token = ByteArray{"auth"},
+        .is_incoming_connection = false,
+    };
+    client->OnConnectionInitiated(endpoint_id, info, ConnectionOptions{},
+                                  ConnectionListener{}, "token");
+    client->LocalEndpointAcceptedConnection(endpoint_id,
+                                            std::move(payload_listener));
+    client->RemoteEndpointAcceptedConnection(endpoint_id);
+    client->OnConnectionAccepted(endpoint_id);
+    auto channel = std::make_shared<FakeEndpointChannel>(
+        Medium::WIFI_LAN, std::string(kServiceId));
+    ecm.RegisterChannelForEndpoint(client, endpoint_id, std::move(channel));
+  };
+
+  connect_client(
+      client_a.get(), "EP_A",
+      PayloadListener{
+          .payload_progress_cb =
+              [payload_a_id, stream_a_started, stream_a_canceled](
+                  absl::string_view, const PayloadProgressInfo& update) {
+                if (update.payload_id != payload_a_id) {
+                  return;
+                }
+                if (update.status == PayloadProgressInfo::Status::kInProgress &&
+                    !stream_a_started->HasBeenNotified()) {
+                  stream_a_started->Notify();
+                } else if (update.status ==
+                               PayloadProgressInfo::Status::kCanceled &&
+                           !stream_a_canceled->HasBeenNotified()) {
+                  stream_a_canceled->Notify();
+                }
+              },
+      });
+  connect_client(client_b.get(), "EP_B", PayloadListener{});
+
+  pm.SendPayload(client_a.get(), {"EP_A"}, std::move(payload_a));
+  ASSERT_TRUE(stream_a_started->WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // Queue client_b's stream behind client_a's blocked stream.
+  pm.SendPayload(client_b.get(), {"EP_B"}, std::move(payload_b));
+
+  // Cancel only client_a: client_a's stream unblocks and status updates drain
+  // so client_a can be destroyed without UAF, while client_b remains tracked.
+  pm.CancelPayloadsForClient(client_a.get());
+  EXPECT_TRUE(stream_a_canceled->HasBeenNotified());
+  ecm.UnregisterChannelForEndpoint(
+      "EP_A", DisconnectionReason::LOCAL_DISCONNECTION,
+      analytics::SafeDisconnectionResult::kSafeDisconnection);
+  client_a.reset();
+
+  EXPECT_EQ(pm.CancelPayload(client_b.get(), payload_b_id),
+            Status{Status::kSuccess});
+  pm.CancelPayloadsForClient(client_b.get());
+  ecm.UnregisterChannelForEndpoint(
+      "EP_B", DisconnectionReason::LOCAL_DISCONNECTION,
+      analytics::SafeDisconnectionResult::kSafeDisconnection);
+  tx_a->Close();
+  tx_b->Close();
+}
+
+TEST(PayloadManagerUnitTest,
+     CancelPayloadsForClientAndOnEndpointDisconnectDoNotHangWhenExecutorStopped) {
+  ClientProxy client;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  PayloadManager pm(em);
+
+  pm.ShutdownStatusUpdateExecutorForTesting();
+  pm.CancelPayloadsForClient(&client);
+
+  auto barrier = std::make_shared<absl::Notification>();
+  pm.OnEndpointDisconnect(&client, std::string(kServiceId), "EP_A", barrier,
+                          DisconnectionReason::LOCAL_DISCONNECTION);
+  EXPECT_TRUE(barrier->HasBeenNotified());
 }
 
 INSTANTIATE_TEST_SUITE_P(ParametrisedPayloadManagerTest, PayloadManagerTest,

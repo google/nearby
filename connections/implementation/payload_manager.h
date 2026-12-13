@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "absl/functional/any_invocable.h"
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -48,6 +48,23 @@ class PayloadManager : public EndpointManager::FrameProcessor {
                    const std::vector<std::string>& endpoint_ids,
                    Payload payload);
   Status CancelPayload(ClientProxy* client, Payload::Id payload_id);
+  // Cancels all outgoing payloads for `client`, waits for already-started
+  // `SendPayload` tasks for `client` to finish (unstarted queued tasks are
+  // marked canceled, untracked, and skipped later without waiting for other
+  // clients' transfers), and drains queued status update callbacks on
+  // `payload_status_update_executor_`.
+  //
+  // Preconditions:
+  // - Callers must not invoke `SendPayload` concurrently for the same `client`.
+  // - Must not be called from `payload_status_update_executor_` or an outgoing
+  //   payload executor (to avoid self-deadlock).
+  // - Callers tearing down `client` must call
+  //   `EndpointManager::UnregisterEndpointsForClient(client)` both before
+  //   (so no reader thread can enqueue additional incoming payload updates) and
+  //   after `CancelPayloadsForClient(client)` (to drain any trailing
+  //   `DiscardEndpoint` tasks posted by exiting send loops before destroying
+  //   `client`).
+  void CancelPayloadsForClient(ClientProxy* absl_nonnull client);
 
   // @EndpointManagerReaderThread
   void OnIncomingFrame(
@@ -64,6 +81,14 @@ class PayloadManager : public EndpointManager::FrameProcessor {
       override;
 
   void DisconnectFromEndpointManager();
+
+  // Test only. Must only be called when no outgoing payloads remain tracked;
+  // otherwise `~PayloadManager()` will hang in
+  // `OutgoingPayloadManager::CancelAllPayloadsAndWait()` because
+  // `NotifyShutdown()` is posted to `payload_status_update_executor_`.
+  void ShutdownStatusUpdateExecutorForTesting() {
+    payload_status_update_executor_.Shutdown();
+  }
 
   void SetCustomSavePath(ClientProxy* client, const std::string& path);
 
@@ -89,8 +114,6 @@ class PayloadManager : public EndpointManager::FrameProcessor {
                             location::nearby::connections::PayloadTransferFrame&
                                 payload_transfer_frame);
 
-  void RunOnStatusUpdateThread(const std::string& name,
-                               absl::AnyInvocable<void()> runnable);
   void CancelAllPayloads();
 
   EndpointManager* endpoint_manager_;
