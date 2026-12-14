@@ -29,6 +29,7 @@
 #include "internal/platform/exception.h"
 #include "internal/platform/input_stream.h"
 #include "internal/platform/output_stream.h"
+#include "internal/platform/single_thread_executor.h"
 
 namespace nearby::connections {
 
@@ -49,6 +50,9 @@ class BaseEndpointChannel : public EndpointChannel {
   ExceptionOr<ByteArray> Read()
       ABSL_LOCKS_EXCLUDED(reader_mutex_, crypto_mutex_,
                           last_read_mutex_) override;
+  ExceptionOr<ByteArray> ReadWithTimeout(absl::Duration timeout)
+      ABSL_LOCKS_EXCLUDED(reader_mutex_, crypto_mutex_, last_read_mutex_,
+                          timeout_executor_mutex_) override;
   Exception Write(absl::string_view data)
       ABSL_LOCKS_EXCLUDED(writer_mutex_, crypto_mutex_) override;
   void Close() ABSL_LOCKS_EXCLUDED(is_paused_mutex_) override;
@@ -117,6 +121,8 @@ class BaseEndpointChannel : public EndpointChannel {
   void UnblockPausedWriter() ABSL_EXCLUSIVE_LOCKS_REQUIRED(is_paused_mutex_);
   void BlockUntilUnpaused() ABSL_EXCLUSIVE_LOCKS_REQUIRED(is_paused_mutex_);
   void CloseIo() ABSL_NO_THREAD_SAFETY_ANALYSIS;
+  SingleThreadExecutor& GetTimeoutExecutor()
+      ABSL_LOCKS_EXCLUDED(timeout_executor_mutex_);
 
   // We need a separate mutex to protect read timestamp, because if a read
   // blocks on IO, we don't want timestamp read access to block too.
@@ -168,6 +174,12 @@ class BaseEndpointChannel : public EndpointChannel {
   analytics::AnalyticsRecorder* analytics_recorder_ = nullptr;
   std::string endpoint_id_ = "";
   std::string local_endpoint_id_ = "";
+
+  // Lazily initialized executor for timed I/O operations, reused across calls
+  // on this channel.
+  absl::Mutex timeout_executor_mutex_;
+  std::unique_ptr<SingleThreadExecutor> timeout_executor_
+      ABSL_GUARDED_BY(timeout_executor_mutex_);
 };
 
 }  // namespace nearby::connections

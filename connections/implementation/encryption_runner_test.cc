@@ -24,11 +24,9 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
-#include "connections/implementation/analytics/analytics_recorder.h"
-#include "connections/implementation/endpoint_channel.h"
+#include "connections/implementation/fake_endpoint_channel.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
-#include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/input_stream.h"
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/output_stream.h"
@@ -46,13 +44,16 @@ constexpr std::int64_t kClientIdB = 2;
 constexpr securegcm::UKey2Handshake::HandshakeCipher kCipher =
     securegcm::UKey2Handshake::HandshakeCipher::P256_SHA512;
 
-class FakeEndpointChannel : public EndpointChannel {
+class PipeEndpointChannel : public FakeEndpointChannel {
  public:
-  FakeEndpointChannel(InputStream* in, OutputStream* out,
+  PipeEndpointChannel(InputStream* in, OutputStream* out,
                       absl::Notification* read_started = nullptr)
-      : in_(in), out_(out), read_started_(read_started) {}
+      : FakeEndpointChannel(Medium::BLE, "fake-service-id"),
+        in_(in),
+        out_(out),
+        read_started_(read_started) {}
+
   ExceptionOr<ByteArray> Read() override {
-    read_timestamp_ = SystemClock::ElapsedRealtime();
     if (read_started_ != nullptr && !read_started_->HasBeenNotified()) {
       read_started_->Notify();
     }
@@ -60,78 +61,28 @@ class FakeEndpointChannel : public EndpointChannel {
   }
 
   Exception Write(absl::string_view data) override {
-    write_timestamp_ = SystemClock::ElapsedRealtime();
     return out_ ? out_->Write(data) : Exception{Exception::kIo};
   }
+
   void Close() override {
+    FakeEndpointChannel::Close();
     if (in_) in_->Close();
     if (out_) out_->Close();
   }
-  void Close(location::nearby::proto::connections::DisconnectionReason reason)
-      override {
-    Close();
-  }
-  void Close(location::nearby::proto::connections::DisconnectionReason reason,
-             nearby::analytics::SafeDisconnectionResult result) override {
-    Close();
-  }
-  bool IsClosed() const override { return false; }
-  location::nearby::proto::connections::ConnectionTechnology GetTechnology()
-      const override {
-    return location::nearby::proto::connections::ConnectionTechnology::
-        CONNECTION_TECHNOLOGY_BLE_GATT;
-  }
-  location::nearby::proto::connections::ConnectionBand GetBand()
-      const override {
-    return location::nearby::proto::connections::ConnectionBand::
-        CONNECTION_BAND_CELLULAR_BAND_2G;
-  }
-  int GetFrequency() const override { return 0; }
-  int GetTryCount() const override { return 0; }
-  std::string GetType() const override { return "fake-channel-type"; }
-  std::string GetServiceId() const override { return "fake-service-id"; }
-  std::string GetName() const override { return "fake-channel"; }
-  Medium GetMedium() const override { return Medium::BLE; }
-  int GetMaxTransmitPacketSize() const override { return 512; }
-  void EnableEncryption(std::shared_ptr<EncryptionContext> context) override {}
-  void DisableEncryption() override {}
-  bool IsEncrypted() override { return false; }
-  ExceptionOr<ByteArray> TryDecrypt(const ByteArray& data) override {
-    return Exception::kFailed;
-  }
-
-  bool IsPaused() const override { return false; }
-  void Pause() override {}
-  void Resume() override {}
-  absl::Time GetLastReadTimestamp() const override { return read_timestamp_; }
-  absl::Time GetLastWriteTimestamp() const override { return write_timestamp_; }
-  uint32_t GetNextKeepAliveSeqNo() const override {
-    return next_keep_alive_seq_no_++;
-  }
-  void SetAnalyticsRecorder(analytics::AnalyticsRecorder* analytics_recorder,
-                            const std::string& endpoint_id) override {}
-  void SetLocalEndpointId(const std::string& local_endpoint_id) override {
-    local_endpoint_id_ = local_endpoint_id;
-  }
-  std::string GetLocalEndpointId() const override { return local_endpoint_id_; }
 
  private:
   InputStream* in_ = nullptr;
   OutputStream* out_ = nullptr;
   absl::Notification* read_started_ = nullptr;
-  absl::Time read_timestamp_ = absl::InfinitePast();
-  absl::Time write_timestamp_ = absl::InfinitePast();
-  mutable uint32_t next_keep_alive_seq_no_ = 0;
-  std::string local_endpoint_id_;
 };
 
 struct User {
   User(InputStream* reader, OutputStream* writer,
        absl::Notification* read_started = nullptr)
-      : channel(std::make_shared<FakeEndpointChannel>(reader, writer,
+      : channel(std::make_shared<PipeEndpointChannel>(reader, writer,
                                                       read_started)) {}
 
-  std::shared_ptr<FakeEndpointChannel> channel;
+  std::shared_ptr<PipeEndpointChannel> channel;
   EncryptionRunner crypto;
 };
 
