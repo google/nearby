@@ -199,8 +199,8 @@ BasePcpHandler::StartListeningForIncomingConnections(
   RunOnPcpHandlerThread(
       "start-listening-for-incoming-conn",
       [this, client, service_id, options, &response,
-       connection_listener = std::move(
-           connection_listener)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
+       connection_listener = std::move(connection_listener)]() mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
         StartOperationResult result = StartListeningForIncomingConnectionsImpl(
             client, service_id, client->GetLocalEndpointId(), options);
         if (!result.status.Ok()) {
@@ -262,13 +262,13 @@ std::vector<ConnectionInfoVariant> BasePcpHandler::GetConnectionInfoFromResult(
 
 void BasePcpHandler::StopListeningForIncomingConnections(ClientProxy* client) {
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "stop-listening-for-incoming-conn",
-      [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        StopListeningForIncomingConnectionsImpl(client);
-        client->StoppedListeningForIncomingConnections();
-        notification.Notify();
-      });
+  RunOnPcpHandlerThread("stop-listening-for-incoming-conn",
+                        [this, client, &notification]() {
+                          NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+                          StopListeningForIncomingConnectionsImpl(client);
+                          client->StoppedListeningForIncomingConnections();
+                          notification.Notify();
+                        });
   notification.WaitForNotification();
 }
 
@@ -284,63 +284,62 @@ Status BasePcpHandler::StartAdvertising(
   LOG(INFO) << "StartAdvertising with supported mediums: "
             << GetStringValueOfSupportedMediums(compatible_advertising_options);
 
-  RunOnPcpHandlerThread(
-      "start-advertising",
-      [this, client, &service_id, &info, &compatible_advertising_options,
-       &response]() RUN_ON_PCP_HANDLER_THREAD() {
-        if (compatible_advertising_options.force_new_endpoint_id) {
-          client->ClearCachedLocalEndpointId();
-        }
-        if (ShouldEnterStableEndpointIdMode(compatible_advertising_options)) {
-          client->EnterStableEndpointIdMode();
-        }
+  RunOnPcpHandlerThread("start-advertising", [this, client, &service_id, &info,
+                                              &compatible_advertising_options,
+                                              &response]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    if (compatible_advertising_options.force_new_endpoint_id) {
+      client->ClearCachedLocalEndpointId();
+    }
+    if (ShouldEnterStableEndpointIdMode(compatible_advertising_options)) {
+      client->EnterStableEndpointIdMode();
+    }
 
-        if (client->IsDctEnabled()) {
-          // Update the device name.
-          std::optional<std::string> device_name =
-              nearby::connections::advertisements::ReadDeviceName(
-                  info.endpoint_info);
-          if (device_name.has_value()) {
-            client->UpdateDctDeviceName(device_name.value());
-          } else {
-            LOG(ERROR) << "DCT only supports everyone mode for now.";
-          }
-        }
+    if (client->IsDctEnabled()) {
+      // Update the device name.
+      std::optional<std::string> device_name =
+          nearby::connections::advertisements::ReadDeviceName(
+              info.endpoint_info);
+      if (device_name.has_value()) {
+        client->UpdateDctDeviceName(device_name.value());
+      } else {
+        LOG(ERROR) << "DCT only supports everyone mode for now.";
+      }
+    }
 
-        auto result = StartAdvertisingImpl(
-            client, service_id, client->GetLocalEndpointId(),
-            info.endpoint_info, compatible_advertising_options);
-        if (!result.status.Ok()) {
-          client->ExitStableEndpointIdMode();
-          response.Set(result.status);
-          return;
-        }
+    auto result = StartAdvertisingImpl(
+        client, service_id, client->GetLocalEndpointId(), info.endpoint_info,
+        compatible_advertising_options);
+    if (!result.status.Ok()) {
+      client->ExitStableEndpointIdMode();
+      response.Set(result.status);
+      return;
+    }
 
-        // Now that we've succeeded, mark the client as advertising.
-        // Save the advertising options for local reference in later process
-        // like upgrading bandwidth.
-        advertising_listener_ = info.listener;
-        std::optional<bool> is_extended_advertisement_supported =
-            mediums_->GetBle().IsAvailable()
-                ? std::optional<bool>(
-                      mediums_->GetBle().IsExtendedAdvertisementsAvailable())
-                : std::nullopt;
-        std::optional<int> connected_ap_frequency = std::nullopt;
-        if (mediums_->GetWifi().IsAvailable()) {
-          const auto& wifi_info = mediums_->GetWifi().GetInformation();
-          if (wifi_info.is_connected && wifi_info.ap_frequency > 0) {
-            connected_ap_frequency = wifi_info.ap_frequency;
-          }
-        }
-        client->StartedAdvertising(
-            service_id, GetStrategy(), info.listener,
-            absl::MakeSpan(result.mediums),
-            result.operation_result_with_mediums,
-            compatible_advertising_options, is_extended_advertisement_supported,
-            connected_ap_frequency, /*is_nfc_available=*/std::nullopt);
-        client->UpdateLocalEndpointInfo(info.endpoint_info.string_data());
-        response.Set({Status::kSuccess});
-      });
+    // Now that we've succeeded, mark the client as advertising.
+    // Save the advertising options for local reference in later process
+    // like upgrading bandwidth.
+    advertising_listener_ = info.listener;
+    std::optional<bool> is_extended_advertisement_supported =
+        mediums_->GetBle().IsAvailable()
+            ? std::optional<bool>(
+                  mediums_->GetBle().IsExtendedAdvertisementsAvailable())
+            : std::nullopt;
+    std::optional<int> connected_ap_frequency = std::nullopt;
+    if (mediums_->GetWifi().IsAvailable()) {
+      const auto& wifi_info = mediums_->GetWifi().GetInformation();
+      if (wifi_info.is_connected && wifi_info.ap_frequency > 0) {
+        connected_ap_frequency = wifi_info.ap_frequency;
+      }
+    }
+    client->StartedAdvertising(
+        service_id, GetStrategy(), info.listener,
+        absl::MakeSpan(result.mediums), result.operation_result_with_mediums,
+        compatible_advertising_options, is_extended_advertisement_supported,
+        connected_ap_frequency, /*is_nfc_available=*/std::nullopt);
+    client->UpdateLocalEndpointInfo(info.endpoint_info.string_data());
+    response.Set({Status::kSuccess});
+  });
   return WaitForResult(absl::StrCat("StartAdvertising(", service_id, ")"),
                        client->GetClientId(), &response);
 }
@@ -349,13 +348,12 @@ void BasePcpHandler::StopAdvertising(ClientProxy* client) {
   LOG(INFO) << "StopAdvertising local_endpoint_id="
             << client->GetLocalEndpointId();
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "stop-advertising",
-      [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        StopAdvertisingImpl(client);
-        client->StoppedAdvertising();
-        notification.Notify();
-      });
+  RunOnPcpHandlerThread("stop-advertising", [this, client, &notification]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    StopAdvertisingImpl(client);
+    client->StoppedAdvertising();
+    notification.Notify();
+  });
   notification.WaitForNotification();
 }
 
@@ -556,58 +554,55 @@ Status BasePcpHandler::StartDiscovery(ClientProxy* client,
   RunOnPcpHandlerThread(
       "start-discovery",
       [this, client, service_id, stripped_discovery_options,
-       listener = std::move(listener), &response]() RUN_ON_PCP_HANDLER_THREAD()
-          ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_) mutable {
-            // Ask the implementation to attempt to start discovery.
-            auto result = StartDiscoveryImpl(client, service_id,
-                                             stripped_discovery_options);
-            if (!result.status.Ok()) {
-              response.Set(result.status);
-              return;
-            }
+       listener = std::move(listener),
+       &response]() ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_) mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+        // Ask the implementation to attempt to start discovery.
+        auto result =
+            StartDiscoveryImpl(client, service_id, stripped_discovery_options);
+        if (!result.status.Ok()) {
+          response.Set(result.status);
+          return;
+        }
 
-            // Now that we've succeeded, mark the client as discovering and
-            // clear out any old endpoints we had discovered.
-            {
-              absl::MutexLock lock(discovered_endpoint_mutex_);
-              discovered_endpoints_.clear();
-            }
-            std::optional<bool> is_extended_advertisement_supported =
-                mediums_->GetBle().IsAvailable()
-                    ? std::optional<bool>(
-                          mediums_->GetBle()
-                              .IsExtendedAdvertisementsAvailable())
-                    : std::nullopt;
-            std::optional<int> connected_ap_frequency = std::nullopt;
-            if (mediums_->GetWifi().IsAvailable()) {
-              const auto& wifi_info = mediums_->GetWifi().GetInformation();
-              if (wifi_info.is_connected && wifi_info.ap_frequency > 0) {
-                connected_ap_frequency = wifi_info.ap_frequency;
-              }
-            }
-            client->StartedDiscovery(service_id, GetStrategy(),
-                                     std::move(listener),
-                                     absl::MakeSpan(result.mediums),
-                                     result.operation_result_with_mediums,
-                                     stripped_discovery_options,
-                                     is_extended_advertisement_supported,
-                                     connected_ap_frequency,
-                                     /*is_nfc_available=*/std::nullopt);
-            response.Set({Status::kSuccess});
-          });
+        // Now that we've succeeded, mark the client as discovering and
+        // clear out any old endpoints we had discovered.
+        {
+          absl::MutexLock lock(discovered_endpoint_mutex_);
+          discovered_endpoints_.clear();
+        }
+        std::optional<bool> is_extended_advertisement_supported =
+            mediums_->GetBle().IsAvailable()
+                ? std::optional<bool>(
+                      mediums_->GetBle().IsExtendedAdvertisementsAvailable())
+                : std::nullopt;
+        std::optional<int> connected_ap_frequency = std::nullopt;
+        if (mediums_->GetWifi().IsAvailable()) {
+          const auto& wifi_info = mediums_->GetWifi().GetInformation();
+          if (wifi_info.is_connected && wifi_info.ap_frequency > 0) {
+            connected_ap_frequency = wifi_info.ap_frequency;
+          }
+        }
+        client->StartedDiscovery(
+            service_id, GetStrategy(), std::move(listener),
+            absl::MakeSpan(result.mediums),
+            result.operation_result_with_mediums, stripped_discovery_options,
+            is_extended_advertisement_supported, connected_ap_frequency,
+            /*is_nfc_available=*/std::nullopt);
+        response.Set({Status::kSuccess});
+      });
   return WaitForResult(absl::StrCat("StartDiscovery(", service_id, ")"),
                        client->GetClientId(), &response);
 }
 
 void BasePcpHandler::StopDiscovery(ClientProxy* client) {
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "stop-discovery",
-      [this, client, &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        StopDiscoveryImpl(client);
-        client->StoppedDiscovery();
-        notification.Notify();
-      });
+  RunOnPcpHandlerThread("stop-discovery", [this, client, &notification]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    StopDiscoveryImpl(client);
+    client->StoppedDiscovery();
+    notification.Notify();
+  });
 
   notification.WaitForNotification();
 }
@@ -616,12 +611,12 @@ void BasePcpHandler::InjectEndpoint(
     ClientProxy* client, const std::string& service_id,
     const OutOfBandConnectionMetadata& metadata) {
   absl::Notification notification;
-  RunOnPcpHandlerThread(
-      "inject-endpoint", [this, client, service_id, metadata,
-                          &notification]() RUN_ON_PCP_HANDLER_THREAD() {
-        InjectEndpointImpl(client, service_id, metadata);
-        notification.Notify();
-      });
+  RunOnPcpHandlerThread("inject-endpoint",
+                        [this, client, service_id, metadata, &notification]() {
+                          NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+                          InjectEndpointImpl(client, service_id, metadata);
+                          notification.Notify();
+                        });
 
   notification.WaitForNotification();
 }
@@ -662,46 +657,42 @@ EncryptionRunner::ResultListener BasePcpHandler::GetResultListener(
   std::weak_ptr<EndpointChannel> weak_channel = endpoint_channel;
 
   return {
-      .on_success_cb =
-          [this, weak_channel](const std::string& endpoint_id,
-                               std::unique_ptr<UKey2Handshake> ukey2,
-                               const std::string& auth_token,
-                               const ByteArray& raw_auth_token) {
-            auto channel = weak_channel.lock();
-            if (!channel) return;
+      .on_success_cb = [this, weak_channel](
+                           const std::string& endpoint_id,
+                           std::unique_ptr<UKey2Handshake> ukey2,
+                           const std::string& auth_token,
+                           const ByteArray& raw_auth_token) {
+        auto channel = weak_channel.lock();
+        if (!channel) return;
 
-            RunOnPcpHandlerThread(
-                "encryption-success",
-                [this, endpoint_id, weak_channel, raw_ukey2 = ukey2.release(),
-                 auth_token, raw_auth_token]()
-                    RUN_ON_PCP_HANDLER_THREAD() mutable {
-                      std::unique_ptr<UKey2Handshake> ukey2(raw_ukey2);
-                      auto channel = weak_channel.lock();
-                      if (!channel) return;
-                      OnEncryptionSuccessRunnable(endpoint_id, std::move(ukey2),
-                                                  auth_token, raw_auth_token,
-                                                  channel);
-                    });
-          },
-      .on_failure_cb =
-          [this, weak_channel](const std::string& endpoint_id) {
-            auto channel = weak_channel.lock();
-            if (!channel) return;
+        RunOnPcpHandlerThread(
+            "encryption-success",
+            [this, endpoint_id, weak_channel, raw_ukey2 = ukey2.release(),
+             auth_token, raw_auth_token]() mutable {
+              NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+              std::unique_ptr<UKey2Handshake> ukey2(raw_ukey2);
+              auto channel = weak_channel.lock();
+              if (!channel) return;
+              OnEncryptionSuccessRunnable(endpoint_id, std::move(ukey2),
+                                          auth_token, raw_auth_token, channel);
+            });
+      },
+      .on_failure_cb = [this, weak_channel](const std::string& endpoint_id) {
+        auto channel = weak_channel.lock();
+        if (!channel) return;
 
-            RunOnPcpHandlerThread(
-                "encryption-failure",
-                [this, endpoint_id, weak_channel]()
-                    RUN_ON_PCP_HANDLER_THREAD() {
-                      auto channel = weak_channel.lock();
-                      if (!channel) return;
-                      LOG(ERROR)
-                          << "Encryption failed for endpoint_id=" << endpoint_id
-                          << " on medium="
-                          << location::nearby::proto::connections::Medium_Name(
-                                 channel->GetMedium());
-                      OnEncryptionFailureRunnable(endpoint_id, channel);
-                    });
-          },
+        RunOnPcpHandlerThread(
+            "encryption-failure", [this, endpoint_id, weak_channel]() {
+              NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+              auto channel = weak_channel.lock();
+              if (!channel) return;
+              LOG(ERROR) << "Encryption failed for endpoint_id=" << endpoint_id
+                         << " on medium="
+                         << location::nearby::proto::connections::Medium_Name(
+                                channel->GetMedium());
+              OnEncryptionFailureRunnable(endpoint_id, channel);
+            });
+      },
   };
 }
 
@@ -712,46 +703,43 @@ EncryptionRunner::ResultListener BasePcpHandler::GetResultListenerV3(
   std::weak_ptr<EndpointChannel> weak_channel = endpoint_channel;
 
   return {
-      .on_success_cb =
-          [this, &device_provider, &remote_device, weak_channel](
-              const std::string& endpoint_id,
-              std::unique_ptr<UKey2Handshake> ukey2,
-              const std::string& auth_token, const ByteArray& raw_auth_token) {
-            auto channel = weak_channel.lock();
-            if (!channel) return;
+      .on_success_cb = [this, &device_provider, &remote_device, weak_channel](
+                           const std::string& endpoint_id,
+                           std::unique_ptr<UKey2Handshake> ukey2,
+                           const std::string& auth_token,
+                           const ByteArray& raw_auth_token) {
+        auto channel = weak_channel.lock();
+        if (!channel) return;
 
-            RunOnPcpHandlerThread(
-                "encryption-success",
-                [this, &device_provider, &remote_device, weak_channel,
-                 raw_ukey2 = ukey2.release(), auth_token, raw_auth_token]()
-                    RUN_ON_PCP_HANDLER_THREAD() mutable {
-                      std::unique_ptr<UKey2Handshake> ukey2(raw_ukey2);
-                      auto channel = weak_channel.lock();
-                      if (!channel) return;
-                      OnEncryptionSuccessRunnableV3(
-                          remote_device, std::move(ukey2), auth_token,
-                          raw_auth_token, channel, device_provider);
-                    });
-          },
-      .on_failure_cb =
-          [this, weak_channel](const std::string& endpoint_id) {
-            auto channel = weak_channel.lock();
-            if (!channel) return;
+        RunOnPcpHandlerThread(
+            "encryption-success", [this, &device_provider, &remote_device,
+                                   weak_channel, raw_ukey2 = ukey2.release(),
+                                   auth_token, raw_auth_token]() mutable {
+              NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+              std::unique_ptr<UKey2Handshake> ukey2(raw_ukey2);
+              auto channel = weak_channel.lock();
+              if (!channel) return;
+              OnEncryptionSuccessRunnableV3(remote_device, std::move(ukey2),
+                                            auth_token, raw_auth_token, channel,
+                                            device_provider);
+            });
+      },
+      .on_failure_cb = [this, weak_channel](const std::string& endpoint_id) {
+        auto channel = weak_channel.lock();
+        if (!channel) return;
 
-            RunOnPcpHandlerThread(
-                "encryption-failure",
-                [this, endpoint_id, weak_channel]()
-                    RUN_ON_PCP_HANDLER_THREAD() {
-                      auto channel = weak_channel.lock();
-                      if (!channel) return;
-                      LOG(ERROR)
-                          << "Encryption failed for endpoint_id=" << endpoint_id
-                          << " on medium="
-                          << location::nearby::proto::connections::Medium_Name(
-                                 channel->GetMedium());
-                      OnEncryptionFailureRunnable(endpoint_id, channel);
-                    });
-          },
+        RunOnPcpHandlerThread(
+            "encryption-failure", [this, endpoint_id, weak_channel]() {
+              NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+              auto channel = weak_channel.lock();
+              if (!channel) return;
+              LOG(ERROR) << "Encryption failed for endpoint_id=" << endpoint_id
+                         << " on medium="
+                         << location::nearby::proto::connections::Medium_Name(
+                                channel->GetMedium());
+              OnEncryptionFailureRunnable(endpoint_id, channel);
+            });
+      },
   };
 }
 
@@ -1017,142 +1005,138 @@ Status BasePcpHandler::RequestConnection(
   auto result = std::make_shared<Future<Status>>();
   LOG(INFO) << "RequestConnection with supported mediums: "
             << GetStringValueOfSupportedMediums(connection_options);
-  RunOnPcpHandlerThread(
-      "request-connection",
-      [this, client, &info, connection_options, endpoint_id,
-       result]() RUN_ON_PCP_HANDLER_THREAD() {
-        absl::Time start_time = SystemClock::ElapsedRealtime();
+  RunOnPcpHandlerThread("request-connection", [this, client, &info,
+                                               connection_options, endpoint_id,
+                                               result]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    absl::Time start_time = SystemClock::ElapsedRealtime();
 
-        if (!HasDiscoveredEndpoint(endpoint_id)) {
-          LOG(INFO) << "Discovered endpoint not found: endpoint_id="
-                    << endpoint_id;
-          result->Set({Status::kEndpointUnknown});
-          return;
-        }
+    if (!HasDiscoveredEndpoint(endpoint_id)) {
+      LOG(INFO) << "Discovered endpoint not found: endpoint_id=" << endpoint_id;
+      result->Set({Status::kEndpointUnknown});
+      return;
+    }
 
-        if (connection_options.remote_bluetooth_mac_address.IsSet()) {
-          if (AppendRemoteBluetoothMacAddressEndpoint(
-                  endpoint_id, connection_options.remote_bluetooth_mac_address,
-                  client->GetDiscoveryOptions()))
-            LOG(INFO)
-                << "Appended remote Bluetooth MAC Address endpoint ["
-                << connection_options.remote_bluetooth_mac_address.ToString()
-                << "]";
-        }
+    if (connection_options.remote_bluetooth_mac_address.IsSet()) {
+      if (AppendRemoteBluetoothMacAddressEndpoint(
+              endpoint_id, connection_options.remote_bluetooth_mac_address,
+              client->GetDiscoveryOptions()))
+        LOG(INFO) << "Appended remote Bluetooth MAC Address endpoint ["
+                  << connection_options.remote_bluetooth_mac_address.ToString()
+                  << "]";
+    }
 
-        if (AppendWebRTCEndpoint(endpoint_id, client->GetDiscoveryOptions()))
-          LOG(INFO) << "Appended Web RTC endpoint.";
+    if (AppendWebRTCEndpoint(endpoint_id, client->GetDiscoveryOptions()))
+      LOG(INFO) << "Appended Web RTC endpoint.";
 
-        auto discovered_endpoints = GetDiscoveredEndpoints(endpoint_id);
-        std::unique_ptr<EndpointChannel> channel;
-        ConnectImplResult connect_impl_result;
-        DiscoveredEndpoint* connected_endpoint = nullptr;
+    auto discovered_endpoints = GetDiscoveredEndpoints(endpoint_id);
+    std::unique_ptr<EndpointChannel> channel;
+    ConnectImplResult connect_impl_result;
+    DiscoveredEndpoint* connected_endpoint = nullptr;
 
-        for (auto connect_endpoint : discovered_endpoints) {
-          if (!MediumSupportedByClientOptions(connect_endpoint->medium,
-                                              connection_options))
-            continue;
-          connect_impl_result = ConnectImpl(client, connect_endpoint);
-          if (connect_impl_result.status.Ok()) {
-            channel = std::move(connect_impl_result.endpoint_channel);
-            connected_endpoint = connect_endpoint;
-            break;
-          }
-        }
+    for (auto connect_endpoint : discovered_endpoints) {
+      if (!MediumSupportedByClientOptions(connect_endpoint->medium,
+                                          connection_options))
+        continue;
+      connect_impl_result = ConnectImpl(client, connect_endpoint);
+      if (connect_impl_result.status.Ok()) {
+        channel = std::move(connect_impl_result.endpoint_channel);
+        connected_endpoint = connect_endpoint;
+        break;
+      }
+    }
 
-        Medium channel_medium =
-            channel ? channel->GetMedium() : Medium::UNKNOWN_MEDIUM;
-        if (channel == nullptr || connected_endpoint == nullptr) {
-          LOG(INFO) << "Endpoint channel not available: endpoint_id="
-                    << endpoint_id;
-          ProcessPreConnectionInitiationFailure(
-              client, channel_medium, endpoint_id, channel.get(),
-              /*is_incoming=*/false, /*log_failure=*/true, start_time,
-              connect_impl_result.status,
-              connect_impl_result.operation_result_code, result.get());
-          return;
-        }
+    Medium channel_medium =
+        channel ? channel->GetMedium() : Medium::UNKNOWN_MEDIUM;
+    if (channel == nullptr || connected_endpoint == nullptr) {
+      LOG(INFO) << "Endpoint channel not available: endpoint_id="
+                << endpoint_id;
+      ProcessPreConnectionInitiationFailure(
+          client, channel_medium, endpoint_id, channel.get(),
+          /*is_incoming=*/false, /*log_failure=*/true, start_time,
+          connect_impl_result.status, connect_impl_result.operation_result_code,
+          result.get());
+      return;
+    }
 
-        LOG(INFO) << "In requestConnection(), wrote ConnectionRequestFrame "
-                     "to endpoint_id="
-                  << endpoint_id;
+    LOG(INFO) << "In requestConnection(), wrote ConnectionRequestFrame "
+                 "to endpoint_id="
+              << endpoint_id;
 
-        client->OnRequestConnection(GetStrategy(), endpoint_id,
-                                    connection_options);
+    client->OnRequestConnection(GetStrategy(), endpoint_id, connection_options);
 
-        ConnectionInfo connection_info =
-            FillConnectionInfo(client, info, connection_options);
+    ConnectionInfo connection_info =
+        FillConnectionInfo(client, info, connection_options);
 
-        const NearbyDevice* local_device = client->GetLocalDevice();
-        Exception write_exception = WriteConnectionRequestFrame(
-            local_device->GetType(), local_device->ToProtoBytes(),
-            connection_info, channel.get());
-        if (!write_exception.Ok()) {
-          LOG(INFO) << "Failed to send connection request: endpoint_id="
-                    << endpoint_id;
-          ProcessPreConnectionInitiationFailure(
-              client, channel_medium, endpoint_id, channel.get(),
-              /*is_incoming=*/false, /*log_failure=*/true, start_time,
-              {Status::kEndpointIoError},
-              AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
-                  channel_medium),
-              result.get());
-          return;
-        }
+    const NearbyDevice* local_device = client->GetLocalDevice();
+    Exception write_exception = WriteConnectionRequestFrame(
+        local_device->GetType(), local_device->ToProtoBytes(), connection_info,
+        channel.get());
+    if (!write_exception.Ok()) {
+      LOG(INFO) << "Failed to send connection request: endpoint_id="
+                << endpoint_id;
+      ProcessPreConnectionInitiationFailure(
+          client, channel_medium, endpoint_id, channel.get(),
+          /*is_incoming=*/false, /*log_failure=*/true, start_time,
+          {Status::kEndpointIoError},
+          AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
+              channel_medium),
+          result.get());
+      return;
+    }
 
-        LOG(INFO) << "Adding connection to pending set: endpoint_id="
-                  << endpoint_id;
+    LOG(INFO) << "Adding connection to pending set: endpoint_id="
+              << endpoint_id;
 
-        // We've successfully connected to the device, and are now about to jump
-        // on to the EncryptionRunner thread to start running our encryption
-        // protocol. We'll mark ourselves as pending in case we get another call
-        // to RequestConnection or OnIncomingConnection, so that we can cancel
-        // the connection if needed.
-        // Not using designated initializers here since the VS C++ compiler
-        // errors out indicating that MediumSelector<bool> is not an aggregate
-        // TODO(b/300149127): Add test coverage to `PendingConnectionInfo`
-        // fields.
-        PendingConnectionInfo pending_connection_info{};
-        pending_connection_info.client = client;
-        pending_connection_info.remote_endpoint_info =
-            connected_endpoint->endpoint_info;
-        pending_connection_info.nonce = connection_info.nonce;
-        pending_connection_info.is_incoming = false;
-        pending_connection_info.start_time = start_time;
-        pending_connection_info.listener = info.listener;
-        pending_connection_info.connection_options = connection_options;
-        pending_connection_info.result = result;
-        pending_connection_info.medium = channel->GetMedium();
-        pending_connection_info.channel = std::move(channel);
+    // We've successfully connected to the device, and are now about to jump
+    // on to the EncryptionRunner thread to start running our encryption
+    // protocol. We'll mark ourselves as pending in case we get another call
+    // to RequestConnection or OnIncomingConnection, so that we can cancel
+    // the connection if needed.
+    // Not using designated initializers here since the VS C++ compiler
+    // errors out indicating that MediumSelector<bool> is not an aggregate
+    // TODO(b/300149127): Add test coverage to `PendingConnectionInfo`
+    // fields.
+    PendingConnectionInfo pending_connection_info{};
+    pending_connection_info.client = client;
+    pending_connection_info.remote_endpoint_info =
+        connected_endpoint->endpoint_info;
+    pending_connection_info.nonce = connection_info.nonce;
+    pending_connection_info.is_incoming = false;
+    pending_connection_info.start_time = start_time;
+    pending_connection_info.listener = info.listener;
+    pending_connection_info.connection_options = connection_options;
+    pending_connection_info.result = result;
+    pending_connection_info.medium = channel->GetMedium();
+    pending_connection_info.channel = std::move(channel);
 
-        std::shared_ptr<EndpointChannel> channel_to_close_on_failure =
-            pending_connection_info.channel;
-        auto [it, inserted] = pending_connections_.emplace(
-            endpoint_id, std::move(pending_connection_info));
-        if (!inserted) {
-          LOG(ERROR) << "Failed to add outgoing connection to pending set; "
-                        "endpoint_id="
-                     << endpoint_id
-                     << ". Likely a collision with an existing pending "
-                        "connection.";
-          if (channel_to_close_on_failure) {
-            channel_to_close_on_failure->Close(
-                location::nearby::proto::connections::DisconnectionReason::
-                    IO_ERROR);
-          }
-          result->Set({Status::kEndpointIoError});
-          return;
-        }
-        std::shared_ptr<EndpointChannel> endpoint_channel = it->second.channel;
+    std::shared_ptr<EndpointChannel> channel_to_close_on_failure =
+        pending_connection_info.channel;
+    auto [it, inserted] = pending_connections_.emplace(
+        endpoint_id, std::move(pending_connection_info));
+    if (!inserted) {
+      LOG(ERROR) << "Failed to add outgoing connection to pending set; "
+                    "endpoint_id="
+                 << endpoint_id
+                 << ". Likely a collision with an existing pending "
+                    "connection.";
+      if (channel_to_close_on_failure) {
+        channel_to_close_on_failure->Close(
+            location::nearby::proto::connections::DisconnectionReason::
+                IO_ERROR);
+      }
+      result->Set({Status::kEndpointIoError});
+      return;
+    }
+    std::shared_ptr<EndpointChannel> endpoint_channel = it->second.channel;
 
-        LOG(INFO) << "Initiating secure connection: endpoint_id="
-                  << endpoint_id;
-        // Next, we'll set up encryption. When it's done, our future will return
-        // and RequestConnection() will finish.
-        encryption_runner_.StartClient(client->GetClientId(), endpoint_id,
-                                       endpoint_channel,
-                                       GetResultListener(endpoint_channel));
-      });
+    LOG(INFO) << "Initiating secure connection: endpoint_id=" << endpoint_id;
+    // Next, we'll set up encryption. When it's done, our future will return
+    // and RequestConnection() will finish.
+    encryption_runner_.StartClient(client->GetClientId(), endpoint_id,
+                                   endpoint_channel,
+                                   GetResultListener(endpoint_channel));
+  });
   LOG(INFO) << "Waiting for connection to complete: endpoint_id="
             << endpoint_id;
   auto status =
@@ -1169,157 +1153,153 @@ Status BasePcpHandler::RequestConnectionV3(
     const ConnectionOptions& connection_options) {
   auto result = std::make_shared<Future<Status>>();
   std::string endpoint_id = remote_device.GetEndpointId();
-  RunOnPcpHandlerThread(
-      "request-connection-v3",
-      [this, client, &info, connection_options, &remote_device,
-       result]() RUN_ON_PCP_HANDLER_THREAD() {
-        absl::Time start_time = SystemClock::ElapsedRealtime();
-        std::string endpoint_id = remote_device.GetEndpointId();
+  RunOnPcpHandlerThread("request-connection-v3", [this, client, &info,
+                                                  connection_options,
+                                                  &remote_device, result]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    absl::Time start_time = SystemClock::ElapsedRealtime();
+    std::string endpoint_id = remote_device.GetEndpointId();
 
-        auto connection_request_verification_status =
-            VerifyConnectionRequest(endpoint_id, client);
-        if (!connection_request_verification_status.Ok()) {
-          result->Set(connection_request_verification_status);
-          return;
-        }
+    auto connection_request_verification_status =
+        VerifyConnectionRequest(endpoint_id, client);
+    if (!connection_request_verification_status.Ok()) {
+      result->Set(connection_request_verification_status);
+      return;
+    }
 
-        if (!HasDiscoveredEndpoint(endpoint_id)) {
-          LOG(INFO) << "Discovered endpoint not found: endpoint_id="
-                    << endpoint_id;
-          result->Set({Status::kEndpointUnknown});
-          return;
-        }
+    if (!HasDiscoveredEndpoint(endpoint_id)) {
+      LOG(INFO) << "Discovered endpoint not found: endpoint_id=" << endpoint_id;
+      result->Set({Status::kEndpointUnknown});
+      return;
+    }
 
-        if (connection_options.remote_bluetooth_mac_address.IsSet()) {
-          if (AppendRemoteBluetoothMacAddressEndpoint(
-                  endpoint_id, connection_options.remote_bluetooth_mac_address,
-                  client->GetDiscoveryOptions()))
-            LOG(INFO)
-                << "Appended remote Bluetooth MAC Address endpoint ["
-                << connection_options.remote_bluetooth_mac_address.ToString()
-                << "]";
-        }
+    if (connection_options.remote_bluetooth_mac_address.IsSet()) {
+      if (AppendRemoteBluetoothMacAddressEndpoint(
+              endpoint_id, connection_options.remote_bluetooth_mac_address,
+              client->GetDiscoveryOptions()))
+        LOG(INFO) << "Appended remote Bluetooth MAC Address endpoint ["
+                  << connection_options.remote_bluetooth_mac_address.ToString()
+                  << "]";
+    }
 
-        if (AppendWebRTCEndpoint(endpoint_id, client->GetDiscoveryOptions()))
-          LOG(INFO) << "Appended Web RTC endpoint.";
+    if (AppendWebRTCEndpoint(endpoint_id, client->GetDiscoveryOptions()))
+      LOG(INFO) << "Appended Web RTC endpoint.";
 
-        auto discovered_endpoints = GetDiscoveredEndpoints(endpoint_id);
-        std::unique_ptr<EndpointChannel> channel;
-        ConnectImplResult connect_impl_result;
-        DiscoveredEndpoint* connected_endpoint = nullptr;
+    auto discovered_endpoints = GetDiscoveredEndpoints(endpoint_id);
+    std::unique_ptr<EndpointChannel> channel;
+    ConnectImplResult connect_impl_result;
+    DiscoveredEndpoint* connected_endpoint = nullptr;
 
-        for (auto connect_endpoint : discovered_endpoints) {
-          if (!MediumSupportedByClientOptions(connect_endpoint->medium,
-                                              connection_options))
-            continue;
-          LOG(INFO) << "Try to connect with endpoint(id=" << endpoint_id
-                    << ") by Medium: "
-                    << location::nearby::proto::connections::Medium_Name(
-                           connect_endpoint->medium);
-          connect_impl_result = ConnectImpl(client, connect_endpoint);
-          if (connect_impl_result.status.Ok()) {
-            channel = std::move(connect_impl_result.endpoint_channel);
-            connected_endpoint = connect_endpoint;
-            break;
-          }
-        }
+    for (auto connect_endpoint : discovered_endpoints) {
+      if (!MediumSupportedByClientOptions(connect_endpoint->medium,
+                                          connection_options))
+        continue;
+      LOG(INFO) << "Try to connect with endpoint(id=" << endpoint_id
+                << ") by Medium: "
+                << location::nearby::proto::connections::Medium_Name(
+                       connect_endpoint->medium);
+      connect_impl_result = ConnectImpl(client, connect_endpoint);
+      if (connect_impl_result.status.Ok()) {
+        channel = std::move(connect_impl_result.endpoint_channel);
+        connected_endpoint = connect_endpoint;
+        break;
+      }
+    }
 
-        Medium channel_medium =
-            channel ? channel->GetMedium() : Medium::UNKNOWN_MEDIUM;
-        if (channel == nullptr || connected_endpoint == nullptr) {
-          LOG(INFO) << "Endpoint channel not available: endpoint_id="
-                    << endpoint_id;
-          ProcessPreConnectionInitiationFailure(
-              client, channel_medium, endpoint_id, channel.get(),
-              /*is_incoming=*/false, /*log_failure=*/true, start_time,
-              connect_impl_result.status,
-              connect_impl_result.operation_result_code, result.get());
-          return;
-        }
+    Medium channel_medium =
+        channel ? channel->GetMedium() : Medium::UNKNOWN_MEDIUM;
+    if (channel == nullptr || connected_endpoint == nullptr) {
+      LOG(INFO) << "Endpoint channel not available: endpoint_id="
+                << endpoint_id;
+      ProcessPreConnectionInitiationFailure(
+          client, channel_medium, endpoint_id, channel.get(),
+          /*is_incoming=*/false, /*log_failure=*/true, start_time,
+          connect_impl_result.status, connect_impl_result.operation_result_code,
+          result.get());
+      return;
+    }
 
-        LOG(INFO) << "In requestConnectionV3(), wrote ConnectionRequestFrame "
-                     "to endpoint_id="
-                  << endpoint_id;
+    LOG(INFO) << "In requestConnectionV3(), wrote ConnectionRequestFrame "
+                 "to endpoint_id="
+              << endpoint_id;
 
-        client->OnRequestConnection(GetStrategy(), endpoint_id,
-                                    connection_options);
+    client->OnRequestConnection(GetStrategy(), endpoint_id, connection_options);
 
-        ConnectionInfo connection_info =
-            FillConnectionInfo(client, info, connection_options);
+    ConnectionInfo connection_info =
+        FillConnectionInfo(client, info, connection_options);
 
-        const NearbyDevice* local_device = client->GetLocalDevice();
-        Exception write_exception = WriteConnectionRequestFrame(
-            local_device->GetType(), local_device->ToProtoBytes(),
-            connection_info, channel.get());
+    const NearbyDevice* local_device = client->GetLocalDevice();
+    Exception write_exception = WriteConnectionRequestFrame(
+        local_device->GetType(), local_device->ToProtoBytes(), connection_info,
+        channel.get());
 
-        if (!write_exception.Ok()) {
-          LOG(INFO) << "Failed to send connection request: endpoint_id="
-                    << endpoint_id;
-          ProcessPreConnectionInitiationFailure(
-              client, channel_medium, endpoint_id, channel.get(),
-              /*is_incoming=*/false, /*log_failure=*/true, start_time,
-              {Status::kEndpointIoError},
-              AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
-                  channel_medium),
-              result.get());
-          return;
-        }
+    if (!write_exception.Ok()) {
+      LOG(INFO) << "Failed to send connection request: endpoint_id="
+                << endpoint_id;
+      ProcessPreConnectionInitiationFailure(
+          client, channel_medium, endpoint_id, channel.get(),
+          /*is_incoming=*/false, /*log_failure=*/true, start_time,
+          {Status::kEndpointIoError},
+          AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
+              channel_medium),
+          result.get());
+      return;
+    }
 
-        LOG(INFO) << "Adding connection to pending set: endpoint_id="
-                  << endpoint_id;
+    LOG(INFO) << "Adding connection to pending set: endpoint_id="
+              << endpoint_id;
 
-        // We've successfully connected to the device, and are now about to jump
-        // on to the EncryptionRunner thread to start running our encryption
-        // protocol. We'll mark ourselves as pending in case we get another call
-        // to RequestConnection or OnIncomingConnection, so that we can cancel
-        // the connection if needed.
-        // Not using designated initializers here since the VS C++ compiler
-        // errors out indicating that MediumSelector<bool> is not an aggregate
-        // For the Nearby Presence MVP on ChromeOS, only outgoing connections
-        // are supported in the RequestConnectionV3() API.
-        PendingConnectionInfo pending_connection_info{};
-        pending_connection_info.client = client;
-        pending_connection_info.remote_endpoint_info =
-            connected_endpoint->endpoint_info;
-        pending_connection_info.nonce = connection_info.nonce;
-        pending_connection_info.is_incoming = false;
-        pending_connection_info.start_time = start_time;
-        pending_connection_info.listener = info.listener;
-        pending_connection_info.connection_options = connection_options;
-        pending_connection_info.result = result;
-        pending_connection_info.medium = channel->GetMedium();
-        pending_connection_info.channel = std::move(channel);
+    // We've successfully connected to the device, and are now about to jump
+    // on to the EncryptionRunner thread to start running our encryption
+    // protocol. We'll mark ourselves as pending in case we get another call
+    // to RequestConnection or OnIncomingConnection, so that we can cancel
+    // the connection if needed.
+    // Not using designated initializers here since the VS C++ compiler
+    // errors out indicating that MediumSelector<bool> is not an aggregate
+    // For the Nearby Presence MVP on ChromeOS, only outgoing connections
+    // are supported in the RequestConnectionV3() API.
+    PendingConnectionInfo pending_connection_info{};
+    pending_connection_info.client = client;
+    pending_connection_info.remote_endpoint_info =
+        connected_endpoint->endpoint_info;
+    pending_connection_info.nonce = connection_info.nonce;
+    pending_connection_info.is_incoming = false;
+    pending_connection_info.start_time = start_time;
+    pending_connection_info.listener = info.listener;
+    pending_connection_info.connection_options = connection_options;
+    pending_connection_info.result = result;
+    pending_connection_info.medium = channel->GetMedium();
+    pending_connection_info.channel = std::move(channel);
 
-        std::shared_ptr<EndpointChannel> channel_to_close_on_failure =
-            pending_connection_info.channel;
-        auto [it, inserted] = pending_connections_.emplace(
-            endpoint_id, std::move(pending_connection_info));
-        if (!inserted) {
-          LOG(ERROR) << "Failed to add outgoing connection to pending set; "
-                        "endpoint_id="
-                     << endpoint_id
-                     << ". Likely a collision with an existing pending "
-                        "connection.";
-          if (channel_to_close_on_failure) {
-            channel_to_close_on_failure->Close(
-                location::nearby::proto::connections::DisconnectionReason::
-                    IO_ERROR);
-          }
-          result->Set({Status::kEndpointIoError});
-          return;
-        }
-        std::shared_ptr<EndpointChannel> endpoint_channel = it->second.channel;
+    std::shared_ptr<EndpointChannel> channel_to_close_on_failure =
+        pending_connection_info.channel;
+    auto [it, inserted] = pending_connections_.emplace(
+        endpoint_id, std::move(pending_connection_info));
+    if (!inserted) {
+      LOG(ERROR) << "Failed to add outgoing connection to pending set; "
+                    "endpoint_id="
+                 << endpoint_id
+                 << ". Likely a collision with an existing pending "
+                    "connection.";
+      if (channel_to_close_on_failure) {
+        channel_to_close_on_failure->Close(
+            location::nearby::proto::connections::DisconnectionReason::
+                IO_ERROR);
+      }
+      result->Set({Status::kEndpointIoError});
+      return;
+    }
+    std::shared_ptr<EndpointChannel> endpoint_channel = it->second.channel;
 
-        LOG(INFO) << "Initiating secure connection: endpoint_id="
-                  << endpoint_id;
-        // Next, we'll set up encryption and authenticate the remote device.
-        // When it's done, our future will return and RequestConnectionV3()
-        // will finish.
-        encryption_runner_.StartClient(
-            client->GetClientId(), endpoint_id, endpoint_channel,
-            GetResultListenerV3(*(client->GetLocalDeviceProvider()),
-                                remote_device, endpoint_channel));
-      });
+    LOG(INFO) << "Initiating secure connection: endpoint_id=" << endpoint_id;
+    // Next, we'll set up encryption and authenticate the remote device.
+    // When it's done, our future will return and RequestConnectionV3()
+    // will finish.
+    encryption_runner_.StartClient(
+        client->GetClientId(), endpoint_id, endpoint_channel,
+        GetResultListenerV3(*(client->GetLocalDeviceProvider()), remote_device,
+                            endpoint_channel));
+  });
   LOG(INFO) << "Waiting for connection to complete: endpoint_id="
             << endpoint_id;
   auto status =
@@ -1504,8 +1484,8 @@ void BasePcpHandler::StartEndpointLostByMediumAlarms(
                  [this, client, endpoint_id, medium, key]() {
                    RunOnPcpHandlerThread(
                        "endpoint-lost-by-medium-alarm",
-                       [this, client, endpoint_id, medium,
-                        key]() RUN_ON_PCP_HANDLER_THREAD() {
+                       [this, client, endpoint_id, medium, key]() {
+                         NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
                          if (endpoint_lost_by_medium_alarms_.erase(key) != 0) {
                            for (const auto* endpoint :
                                 GetDiscoveredEndpoints(endpoint_id)) {
@@ -1655,61 +1635,60 @@ Status BasePcpHandler::AcceptConnection(ClientProxy* client,
                                         const std::string& endpoint_id,
                                         PayloadListener payload_listener) {
   Future<Status> response;
-  RunOnPcpHandlerThread(
-      "accept-connection", [this, client, endpoint_id,
-                            payload_listener = std::move(payload_listener),
-                            &response]() RUN_ON_PCP_HANDLER_THREAD() mutable {
-        VLOG(1) << "AcceptConnection: endpoint_id=" << endpoint_id;
-        if (!pending_connections_.count(endpoint_id)) {
-          LOG(INFO)
-              << "AcceptConnection: no pending connection for endpoint_id="
+  RunOnPcpHandlerThread("accept-connection", [this, client, endpoint_id,
+                                              payload_listener =
+                                                  std::move(payload_listener),
+                                              &response]() mutable {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    VLOG(1) << "AcceptConnection: endpoint_id=" << endpoint_id;
+    if (!pending_connections_.count(endpoint_id)) {
+      LOG(INFO) << "AcceptConnection: no pending connection for endpoint_id="
+                << endpoint_id;
+
+      response.Set({Status::kEndpointUnknown});
+      return;
+    }
+    auto& connection_info = pending_connections_[endpoint_id];
+
+    // By this point in the flow, connection_info.channel has been
+    // nulled out because ownership of that EndpointChannel was passed on to
+    // EndpointChannelManager via a call to
+    // EndpointManager::registerEndpoint(), so we now need to get access to
+    // the EndpointChannel from the authoritative owner.
+    std::shared_ptr<EndpointChannel> channel =
+        channel_manager_->GetChannelForEndpoint(endpoint_id);
+    if (channel == nullptr) {
+      LOG(ERROR) << "Channel destroyed before Accept; bring down "
+                    "connection: endpoint_id="
+                 << endpoint_id;
+      ProcessPreConnectionResultFailure(
+          client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
+          DisconnectionReason::IO_ERROR);
+      response.Set({Status::kEndpointUnknown});
+      return;
+    }
+
+    Exception write_exception = channel->Write(parser::ForConnectionResponse(
+        Status::kSuccess, client->GetLocalOsInfo(),
+        client->GetLocalDeviceName()));
+    if (!write_exception.Ok()) {
+      LOG(INFO) << "AcceptConnection: failed to send response: endpoint_id="
+                << endpoint_id;
+      ProcessPreConnectionResultFailure(
+          client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
+          DisconnectionReason::IO_ERROR);
+      response.Set({Status::kEndpointIoError});
+      return;
+    }
+
+    LOG(INFO) << "AcceptConnection: accepting locally: endpoint_id="
               << endpoint_id;
-
-          response.Set({Status::kEndpointUnknown});
-          return;
-        }
-        auto& connection_info = pending_connections_[endpoint_id];
-
-        // By this point in the flow, connection_info.channel has been
-        // nulled out because ownership of that EndpointChannel was passed on to
-        // EndpointChannelManager via a call to
-        // EndpointManager::registerEndpoint(), so we now need to get access to
-        // the EndpointChannel from the authoritative owner.
-        std::shared_ptr<EndpointChannel> channel =
-            channel_manager_->GetChannelForEndpoint(endpoint_id);
-        if (channel == nullptr) {
-          LOG(ERROR) << "Channel destroyed before Accept; bring down "
-                        "connection: endpoint_id="
-                     << endpoint_id;
-          ProcessPreConnectionResultFailure(
-              client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
-              DisconnectionReason::IO_ERROR);
-          response.Set({Status::kEndpointUnknown});
-          return;
-        }
-
-        Exception write_exception =
-            channel->Write(parser::ForConnectionResponse(
-                Status::kSuccess, client->GetLocalOsInfo(),
-                client->GetLocalDeviceName()));
-        if (!write_exception.Ok()) {
-          LOG(INFO) << "AcceptConnection: failed to send response: endpoint_id="
-                    << endpoint_id;
-          ProcessPreConnectionResultFailure(
-              client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
-              DisconnectionReason::IO_ERROR);
-          response.Set({Status::kEndpointIoError});
-          return;
-        }
-
-        LOG(INFO) << "AcceptConnection: accepting locally: endpoint_id="
-                  << endpoint_id;
-        connection_info.LocalEndpointAcceptedConnection(
-            endpoint_id, std::move(payload_listener));
-        EvaluateConnectionResult(client, endpoint_id,
-                                 false /* can_close_immediately */);
-        response.Set({Status::kSuccess});
-      });
+    connection_info.LocalEndpointAcceptedConnection(
+        endpoint_id, std::move(payload_listener));
+    EvaluateConnectionResult(client, endpoint_id,
+                             false /* can_close_immediately */);
+    response.Set({Status::kSuccess});
+  });
 
   return WaitForResult(absl::StrCat("AcceptConnection(", endpoint_id, ")"),
                        client->GetClientId(), &response);
@@ -1718,59 +1697,56 @@ Status BasePcpHandler::AcceptConnection(ClientProxy* client,
 Status BasePcpHandler::RejectConnection(ClientProxy* client,
                                         const std::string& endpoint_id) {
   Future<Status> response;
-  RunOnPcpHandlerThread(
-      "reject-connection",
-      [this, client, endpoint_id, &response]() RUN_ON_PCP_HANDLER_THREAD() {
-        LOG(INFO) << "RejectConnection: id=" << endpoint_id;
-        if (!pending_connections_.count(endpoint_id)) {
-          LOG(INFO)
-              << "RejectConnection: no pending connection for endpoint_id="
+  RunOnPcpHandlerThread("reject-connection", [this, client, endpoint_id,
+                                              &response]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    LOG(INFO) << "RejectConnection: id=" << endpoint_id;
+    if (!pending_connections_.count(endpoint_id)) {
+      LOG(INFO) << "RejectConnection: no pending connection for endpoint_id="
+                << endpoint_id;
+      response.Set({Status::kEndpointUnknown});
+      return;
+    }
+    auto& connection_info = pending_connections_[endpoint_id];
+
+    // By this point in the flow, connection_info->endpoint_channel_ has
+    // been nulled out because ownership of that EndpointChannel was passed
+    // on to EndpointChannelManager via a call to
+    // EndpointManager::registerEndpoint(), so we now need to get access to
+    // the EndpointChannel from the authoritative owner.
+    std::shared_ptr<EndpointChannel> channel =
+        channel_manager_->GetChannelForEndpoint(endpoint_id);
+    if (channel == nullptr) {
+      LOG(ERROR) << "Channel destroyed before Reject; bring down connection: "
+                    "endpoint_id="
+                 << endpoint_id;
+      ProcessPreConnectionResultFailure(
+          client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
+          DisconnectionReason::IO_ERROR);
+      response.Set({Status::kEndpointUnknown});
+      return;
+    }
+
+    Exception write_exception = channel->Write(parser::ForConnectionResponse(
+        Status::kConnectionRejected, client->GetLocalOsInfo(),
+        client->GetLocalDeviceName()));
+    if (!write_exception.Ok()) {
+      LOG(INFO) << "RejectConnection: failed to send response: endpoint_id="
+                << endpoint_id;
+      ProcessPreConnectionResultFailure(
+          client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
+          DisconnectionReason::IO_ERROR);
+      response.Set({Status::kEndpointIoError});
+      return;
+    }
+
+    LOG(INFO) << "RejectConnection: rejecting locally: endpoint_id="
               << endpoint_id;
-          response.Set({Status::kEndpointUnknown});
-          return;
-        }
-        auto& connection_info = pending_connections_[endpoint_id];
-
-        // By this point in the flow, connection_info->endpoint_channel_ has
-        // been nulled out because ownership of that EndpointChannel was passed
-        // on to EndpointChannelManager via a call to
-        // EndpointManager::registerEndpoint(), so we now need to get access to
-        // the EndpointChannel from the authoritative owner.
-        std::shared_ptr<EndpointChannel> channel =
-            channel_manager_->GetChannelForEndpoint(endpoint_id);
-        if (channel == nullptr) {
-          LOG(ERROR)
-              << "Channel destroyed before Reject; bring down connection: "
-                 "endpoint_id="
-              << endpoint_id;
-          ProcessPreConnectionResultFailure(
-              client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
-              DisconnectionReason::IO_ERROR);
-          response.Set({Status::kEndpointUnknown});
-          return;
-        }
-
-        Exception write_exception =
-            channel->Write(parser::ForConnectionResponse(
-                Status::kConnectionRejected, client->GetLocalOsInfo(),
-                client->GetLocalDeviceName()));
-        if (!write_exception.Ok()) {
-          LOG(INFO) << "RejectConnection: failed to send response: endpoint_id="
-                    << endpoint_id;
-          ProcessPreConnectionResultFailure(
-              client, endpoint_id, /* should_call_disconnect_endpoint= */ true,
-              DisconnectionReason::IO_ERROR);
-          response.Set({Status::kEndpointIoError});
-          return;
-        }
-
-        LOG(INFO) << "RejectConnection: rejecting locally: endpoint_id="
-                  << endpoint_id;
-        connection_info.LocalEndpointRejectedConnection(endpoint_id);
-        EvaluateConnectionResult(client, endpoint_id,
-                                 false /* can_close_immediately */);
-        response.Set({Status::kSuccess});
-      });
+    connection_info.LocalEndpointRejectedConnection(endpoint_id);
+    EvaluateConnectionResult(client, endpoint_id,
+                             false /* can_close_immediately */);
+    response.Set({Status::kSuccess});
+  });
 
   return WaitForResult(absl::StrCat("RejectConnection(", endpoint_id, ")"),
                        client->GetClientId(), &response);
@@ -1781,9 +1757,8 @@ void BasePcpHandler::OnIncomingFrame(
     location::nearby::proto::connections::Medium medium) {
   absl::Notification notification;
   bool scheduled = RunOnPcpHandlerThread(
-      "incoming-frame",
-      [this, client, endpoint_id, frame,
-       &notification]() RUN_ON_PCP_HANDLER_THREAD() {
+      "incoming-frame", [this, client, endpoint_id, frame, &notification]() {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
         absl::Cleanup release_caller = [&notification] {
           notification.Notify();
         };
@@ -1847,16 +1822,16 @@ void BasePcpHandler::OnIncomingFrame(
 
 void BasePcpHandler::OnEndpointDisconnect(
     ClientProxy* client, const std::string& service_id,
-    const std::string& endpoint_id,
-    std::shared_ptr<absl::Notification> barrier, DisconnectionReason reason) {
+    const std::string& endpoint_id, std::shared_ptr<absl::Notification> barrier,
+    DisconnectionReason reason) {
   if (stop_.Get()) {
     barrier->Notify();
     return;
   }
   RunOnPcpHandlerThread(
       "on-endpoint-disconnect",
-      [this, client, endpoint_id, barrier = std::move(barrier),
-       reason]() RUN_ON_PCP_HANDLER_THREAD() {
+      [this, client, endpoint_id, barrier = std::move(barrier), reason]() {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
         auto item = pending_alarms_.find(endpoint_id);
         if (item != pending_alarms_.end()) {
           auto& alarm = item->second;
@@ -2022,18 +1997,18 @@ Status BasePcpHandler::UpdateAdvertisingOptions(
   Future<Status> status;
   RunOnPcpHandlerThread(
       "update-advertising-options",
-      [this, client, service_id, advertising_options, &status]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            StartOperationResult result = UpdateAdvertisingOptionsImpl(
-                client, service_id, client->GetLocalEndpointId(),
-                client->GetLocalEndpointInfo(), advertising_options);
-            if (!result.status.Ok()) {
-              status.Set(result.status);
-              return;
-            }
-            client->UpdateAdvertisingOptions(advertising_options);
-            status.Set({Status::kSuccess});
-          });
+      [this, client, service_id, advertising_options, &status]() mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+        StartOperationResult result = UpdateAdvertisingOptionsImpl(
+            client, service_id, client->GetLocalEndpointId(),
+            client->GetLocalEndpointInfo(), advertising_options);
+        if (!result.status.Ok()) {
+          status.Set(result.status);
+          return;
+        }
+        client->UpdateAdvertisingOptions(advertising_options);
+        status.Set({Status::kSuccess});
+      });
   return status.Get().GetResult();
 }
 
@@ -2043,18 +2018,18 @@ Status BasePcpHandler::UpdateDiscoveryOptions(
   Future<Status> status;
   RunOnPcpHandlerThread(
       "update-discovery-options",
-      [this, client, service_id, discovery_options, &status]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            StartOperationResult result = UpdateDiscoveryOptionsImpl(
-                client, service_id, client->GetLocalEndpointId(),
-                client->GetLocalEndpointInfo(), discovery_options);
-            if (!result.status.Ok()) {
-              status.Set(result.status);
-              return;
-            }
-            client->UpdateDiscoveryOptions(discovery_options);
-            status.Set({Status::kSuccess});
-          });
+      [this, client, service_id, discovery_options, &status]() mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+        StartOperationResult result = UpdateDiscoveryOptionsImpl(
+            client, service_id, client->GetLocalEndpointId(),
+            client->GetLocalEndpointInfo(), discovery_options);
+        if (!result.status.Ok()) {
+          status.Set(result.status);
+          return;
+        }
+        client->UpdateDiscoveryOptions(discovery_options);
+        status.Set({Status::kSuccess});
+      });
   return status.Get().GetResult();
 }
 
