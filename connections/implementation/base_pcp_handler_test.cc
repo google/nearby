@@ -46,6 +46,7 @@
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/endpoint_channel_manager.h"
 #include "connections/implementation/endpoint_manager.h"
+#include "connections/implementation/fake_endpoint_channel.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mock_device.h"
@@ -3776,6 +3777,46 @@ TEST_F(BasePcpHandlerTest,
   RequestConnectionWithNullChannel(
       OperationResultCode::CONNECTIVITY_BT_CLIENT_SOCKET_CREATION_FAILURE);
   ASSERT_TRUE(attempt_logged.WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
+TEST_F(BasePcpHandlerTest, OnIncomingConnectionTimesOutAndClosesChannel) {
+  env_.Start();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+  v3::ConnectionListeningOptions options = {
+      .strategy = Strategy::kP2pCluster,
+      .enable_bluetooth_listening = true,
+  };
+  EXPECT_CALL(pcp_handler, StartListeningForIncomingConnectionsImpl)
+      .WillOnce(Return(
+          MockPcpHandler::StartOperationResult{.status = {Status::kSuccess}}));
+  ASSERT_TRUE(pcp_handler
+                  .StartListeningForIncomingConnections(client_.get(),
+                                                        "service", options, {})
+                  .first.Ok());
+
+  absl::Duration read_timeout = absl::ZeroDuration();
+  bool channel_closed = false;
+  auto channel =
+      std::make_unique<FakeEndpointChannel>(Medium::BLUETOOTH, "service");
+  channel->set_read_output(Exception::kTimeout);
+  channel->set_on_read_with_timeout_callback(
+      [&read_timeout](absl::Duration timeout) { read_timeout = timeout; });
+  channel->set_on_close_callback(
+      [&channel_closed]() { channel_closed = true; });
+
+  Exception result = pcp_handler.OnIncomingConnection(
+      client_.get(), ByteArray("remote endpoint"), std::move(channel),
+      Medium::BLUETOOTH, NearbyDevice::Type::kConnectionsDevice);
+
+  EXPECT_EQ(result.value, Exception::kTimeout);
+  EXPECT_EQ(read_timeout, absl::Seconds(5));
+  EXPECT_TRUE(channel_closed);
+  EXPECT_FALSE(pcp_handler.HasIncomingConnectionsForTest(client_.get()));
+  env_.Stop();
 }
 
 }  // namespace

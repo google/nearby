@@ -2643,14 +2643,8 @@ ExceptionOr<OfflineFrame> BasePcpHandler::ReadConnectionRequestFrame(
 
   // To avoid a device connecting but never sending their introductory frame, we
   // time out the connection after a certain amount of time.
-  CancelableAlarm timeout_alarm(
-      absl::StrCat("PcpHandler(", this->GetStrategy().GetName(),
-                   ")::ReadConnectionRequestFrame"),
-      [endpoint_channel]() { endpoint_channel->Close(); },
-      kConnectionRequestReadTimeout, &alarm_executor_);
-  // Do a blocking read to try and find the ConnectionRequestFrame
-  ExceptionOr<ByteArray> wrapped_bytes = endpoint_channel->Read();
-  timeout_alarm.Cancel();
+  ExceptionOr<ByteArray> wrapped_bytes =
+      endpoint_channel->ReadWithTimeout(kConnectionRequestReadTimeout);
 
   if (!wrapped_bytes.ok()) {
     return ExceptionOr<OfflineFrame>(wrapped_bytes.exception());
