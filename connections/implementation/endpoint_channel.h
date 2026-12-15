@@ -43,6 +43,11 @@ class EndpointChannel {
 
   virtual Exception Write(absl::string_view data) = 0;  // throws Exception::IO
 
+  // Writes a message to the channel, closing the channel and returning
+  // `Exception::kTimeout` if the write does not complete within `timeout`.
+  virtual Exception WriteWithTimeout(absl::string_view data,
+                                     absl::Duration timeout) = 0;
+
   // Closes this EndpointChannel, without tracking the closure in analytics.
   virtual void Close() = 0;
 

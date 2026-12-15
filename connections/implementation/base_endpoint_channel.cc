@@ -284,6 +284,9 @@ Exception BaseEndpointChannel::Write(absl::string_view data) {
     if (is_paused_) {
       BlockUntilUnpaused();
     }
+    if (is_closed_) {
+      return {Exception::kIo};
+    }
   }
 
   absl::string_view  data_to_write = data;
@@ -348,6 +351,27 @@ Exception BaseEndpointChannel::Write(absl::string_view data) {
     last_write_timestamp_ = SystemClock::ElapsedRealtime();
   }
   return {Exception::kSuccess};
+}
+
+Exception BaseEndpointChannel::WriteWithTimeout(absl::string_view data,
+                                                absl::Duration timeout) {
+  if (timeout <= absl::ZeroDuration()) {
+    LOG(WARNING) << "WriteWithTimeout: Non-positive timeout "
+                 << absl::FormatDuration(timeout) << " on " << GetType()
+                 << " channel; closing channel.";
+    Close();
+    return {Exception::kTimeout};
+  }
+  if (timeout == absl::InfiniteDuration()) {
+    return Write(data);
+  }
+  ScopedChannelTimeout timeout_guard(GetTimeoutExecutor(), this,
+                                     "WriteWithTimeout", timeout);
+  Exception result = Write(data);
+  if (timeout_guard.CancelAndWait()) {
+    return {Exception::kTimeout};
+  }
+  return result;
 }
 
 void BaseEndpointChannel::Close() {
@@ -483,6 +507,9 @@ bool BaseEndpointChannel::IsPaused() const {
 
 void BaseEndpointChannel::Pause() {
   absl::MutexLock lock(is_paused_mutex_);
+  if (is_closed_) {
+    return;
+  }
   is_paused_ = true;
 }
 
@@ -552,7 +579,7 @@ bool BaseEndpointChannel::IsEncryptionEnabledLocked() const {
 void BaseEndpointChannel::BlockUntilUnpaused() {
   // For more on how this works, see
   // https://docs.oracle.com/javase/tutorial/essential/concurrency/guardmeth.html
-  while (is_paused_) {
+  while (is_paused_ && !is_closed_) {
     is_paused_cond_.Wait(&is_paused_mutex_);
   }
 }

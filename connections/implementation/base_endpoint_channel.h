@@ -55,6 +55,9 @@ class BaseEndpointChannel : public EndpointChannel {
                           timeout_executor_mutex_) override;
   Exception Write(absl::string_view data)
       ABSL_LOCKS_EXCLUDED(writer_mutex_, crypto_mutex_) override;
+  Exception WriteWithTimeout(absl::string_view data, absl::Duration timeout)
+      ABSL_LOCKS_EXCLUDED(writer_mutex_, crypto_mutex_, is_paused_mutex_,
+                          last_write_mutex_, timeout_executor_mutex_) override;
   void Close() ABSL_LOCKS_EXCLUDED(is_paused_mutex_) override;
   void Close(location::nearby::proto::connections::DisconnectionReason reason)
       override;

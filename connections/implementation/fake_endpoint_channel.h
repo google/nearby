@@ -69,6 +69,17 @@ class FakeEndpointChannel : public EndpointChannel {
     }
     return write_output_;
   }
+  Exception WriteWithTimeout(absl::string_view data, absl::Duration timeout)
+      ABSL_LOCKS_EXCLUDED(write_mutex_) override {
+    if (on_write_with_timeout_cb_) {
+      on_write_with_timeout_cb_(timeout);
+    }
+    if (write_output_.value == Exception::kTimeout) {
+      Close();
+      return {Exception::kTimeout};
+    }
+    return Write(data);
+  }
   void Close() override {
     is_closed_ = true;
     if (on_close_cb_) {
@@ -111,7 +122,12 @@ class FakeEndpointChannel : public EndpointChannel {
     return Exception::kFailed;
   }
   bool IsPaused() const override { return is_paused_; }
-  void Pause() override { is_paused_ = true; }
+  void Pause() override {
+    if (is_closed_) {
+      return;
+    }
+    is_paused_ = true;
+  }
   void Resume() override { is_paused_ = false; }
   absl::Time GetLastReadTimestamp() const override { return read_timestamp_; }
   absl::Time GetLastWriteTimestamp() const override { return write_timestamp_; }
@@ -133,6 +149,10 @@ class FakeEndpointChannel : public EndpointChannel {
   void set_on_read_with_timeout_callback(
       absl::AnyInvocable<void(absl::Duration)> callback) {
     on_read_with_timeout_cb_ = std::move(callback);
+  }
+  void set_on_write_with_timeout_callback(
+      absl::AnyInvocable<void(absl::Duration)> callback) {
+    on_write_with_timeout_cb_ = std::move(callback);
   }
   std::vector<std::string> GetWrittenFrames() const
       ABSL_LOCKS_EXCLUDED(write_mutex_) {
@@ -163,6 +183,7 @@ class FakeEndpointChannel : public EndpointChannel {
   mutable uint32_t next_keep_alive_seq_no_ = 0;
   absl::AnyInvocable<void()> on_close_cb_;
   absl::AnyInvocable<void(absl::Duration)> on_read_with_timeout_cb_;
+  absl::AnyInvocable<void(absl::Duration)> on_write_with_timeout_cb_;
 };
 
 }  // namespace nearby::connections

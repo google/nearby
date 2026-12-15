@@ -35,6 +35,8 @@ class MockEndpointChannel : public EndpointChannel {
               (override));
   MOCK_METHOD(Exception, Write, (absl::string_view data),
               (override));
+  MOCK_METHOD(Exception, WriteWithTimeout,
+              (absl::string_view data, absl::Duration timeout), (override));
   MOCK_METHOD(void, Close, (), (override));
   MOCK_METHOD(
       void, Close,
