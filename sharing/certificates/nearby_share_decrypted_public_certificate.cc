@@ -112,7 +112,6 @@ bool VerifyMetadataEncryptionKeyTag(
   // This array of 0x00 is used to conform with the GmsCore implementation.
   std::vector<uint8_t> key(kNearbyShareNumBytesMetadataEncryptionKeyTag, 0x00);
 
-  std::vector<uint8_t> result(kNearbyShareNumBytesMetadataEncryptionKeyTag);
   crypto::HMAC hmac(crypto::HMAC::HashAlgorithm::SHA256);
   return hmac.Init(key) &&
          hmac.Verify(decrypted_metadata_key, metadata_encryption_key_tag);

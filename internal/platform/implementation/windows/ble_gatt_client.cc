@@ -220,9 +220,6 @@ bool BleGattClient::DiscoverServiceAndCharacteristics(
         bool found = false;
         for (const auto& gatt_characteristic :
              gatt_characteristics_result.Characteristics()) {
-          std::string gatt_characteristic_uuid =
-              winrt::to_string(winrt::to_hstring(gatt_characteristic.Uuid()));
-
           if (is_nearby_uuid_equal_to_winrt_guid(characteristic_uuid,
                                                  gatt_characteristic.Uuid())) {
             found = true;
