@@ -74,10 +74,6 @@ class EncryptionRunner {
 
  private:
   AtomicBoolean is_stopped_{false};
-  // `client_executor_` and `server_executor_` must be shut down (and destroyed)
-  // before `alarm_executor_` because their runnables schedule `ThreadTimer`s on
-  // `alarm_executor_`.
-  SingleThreadExecutor alarm_executor_;
   SingleThreadExecutor server_executor_;
   SingleThreadExecutor client_executor_;
 };

@@ -20,7 +20,6 @@
 #include <utility>
 
 #include "securegcm/ukey2_handshake.h"
-#include "absl/base/nullability.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
@@ -28,9 +27,8 @@
 #include "internal/platform/base64_utils.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
+#include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
-#include "internal/platform/single_thread_executor.h"
-#include "internal/platform/thread_timer.h"
 
 namespace nearby {
 namespace connections {
@@ -69,24 +67,23 @@ bool HandleEncryptionSuccess(const std::string& endpoint_id,
   return true;
 }
 
-void HandleEncryptionTimeout(
-    std::int64_t client_id, absl::string_view endpoint_id,
-    std::shared_ptr<EndpointChannel> endpoint_channel) {
-  LOG(INFO) << "Timing out encryption for client " << client_id
+absl::Duration RemainingTimeout(absl::Time deadline) {
+  return deadline - SystemClock::ElapsedRealtime();
+}
+
+void LogEncryptionTimeout(std::int64_t client_id,
+                          absl::string_view endpoint_id) {
+  LOG(INFO) << "Timed out encryption for client " << client_id
             << " to endpoint_id=" << endpoint_id << " after "
             << absl::FormatDuration(kTimeout);
-  endpoint_channel->Close();
 }
 
 class ServerRunnable final {
  public:
-  ServerRunnable(std::int64_t client_id,
-                 SingleThreadExecutor* absl_nonnull alarm_executor,
-                 const std::string& endpoint_id,
+  ServerRunnable(std::int64_t client_id, const std::string& endpoint_id,
                  std::shared_ptr<EndpointChannel> channel,
                  EncryptionRunner::ResultListener listener)
       : client_id_(client_id),
-        alarm_executor_(alarm_executor),
         endpoint_id_(endpoint_id),
         weak_channel_(channel),
         listener_(std::move(listener)) {}
@@ -95,33 +92,27 @@ class ServerRunnable final {
     // Lock the weak pointer. If it fails, the channel was freed.
     auto channel = weak_channel_.lock();
     // The IsClosed() check is to provide an early exit if channel has been
-    // closed. Otherwise the Read() and Write() calls on the channel below will
-    // return error and exit.
+    // closed. Otherwise the ReadWithTimeout() and WriteWithTimeout() calls on
+    // the channel below will return error and exit.
     if (!channel || channel->IsClosed()) {
       return;
     }
-    ThreadTimer timeout_timer(
-        *alarm_executor_, "EncryptionRunner.StartServer() timeout", kTimeout,
-        [client_id = client_id_, endpoint_id = endpoint_id_,
-         weak_channel = weak_channel_]() {
-          if (auto channel = weak_channel.lock()) {
-            HandleEncryptionTimeout(client_id, endpoint_id, channel);
-          }
-        });
+    const absl::Time deadline = SystemClock::ElapsedRealtime() + kTimeout;
 
     std::unique_ptr<securegcm::UKey2Handshake> server =
         securegcm::UKey2Handshake::ForResponder(kCipher);
     if (server == nullptr) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
     // Message 1 (Client Init)
-    ExceptionOr<ByteArray> client_init = channel->Read();
+    ExceptionOr<ByteArray> client_init =
+        channel->ReadWithTimeout(RemainingTimeout(deadline));
     if (!client_init.ok()) {
-      LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      LogException(client_init.exception());
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -132,9 +123,9 @@ class ServerRunnable final {
     if (!parse_result.success) {
       LogException();
       if (parse_result.alert_to_send != nullptr) {
-        HandleAlertException(parse_result, channel);
+        HandleAlertException(parse_result, channel, deadline);
       }
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -148,14 +139,15 @@ class ServerRunnable final {
     // Java code throws a HandshakeException.
     if (server_init == nullptr) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
-    Exception write_exception = channel->Write(*server_init);
+    Exception write_exception =
+        channel->WriteWithTimeout(*server_init, RemainingTimeout(deadline));
     if (!write_exception.Ok()) {
-      LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      LogException(write_exception.value);
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -163,11 +155,12 @@ class ServerRunnable final {
               << endpoint_id_ << ").";
 
     // Message 3 (Client Finish)
-    ExceptionOr<ByteArray> client_finish = channel->Read();
+    ExceptionOr<ByteArray> client_finish =
+        channel->ReadWithTimeout(RemainingTimeout(deadline));
 
     if (!client_finish.ok()) {
-      LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      LogException(client_finish.exception());
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -178,39 +171,41 @@ class ServerRunnable final {
     if (!parse_result.success) {
       LogException();
       if (parse_result.alert_to_send != nullptr) {
-        HandleAlertException(parse_result, channel);
+        HandleAlertException(parse_result, channel, deadline);
       }
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
     LOG(INFO) << "In StartServer(), read UKEY2 Message 3 from endpoint(id="
               << endpoint_id_ << ").";
 
-    timeout_timer.Cancel();
-
     if (!HandleEncryptionSuccess(endpoint_id_, std::move(server), listener_)) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
   }
 
  private:
-  void LogException() const {
+  void LogException(Exception::Value exception = Exception::kFailed) const {
+    if (exception == Exception::kTimeout) {
+      LogEncryptionTimeout(client_id_, endpoint_id_);
+      return;
+    }
     LOG(ERROR) << "In StartServer(), UKEY2 failed with endpoint(id="
                << endpoint_id_ << ").";
   }
 
-  void HandleHandshakeOrIoException(ThreadTimer* timeout_timer) {
-    timeout_timer->Cancel();
+  void HandleHandshakeOrIoException() {
     listener_.CallFailureCallback(endpoint_id_);
   }
 
   void HandleAlertException(
       const securegcm::UKey2Handshake::ParseResult& parse_result,
-      std::shared_ptr<EndpointChannel> channel) const {
-    Exception write_exception = channel->Write(*parse_result.alert_to_send);
+      std::shared_ptr<EndpointChannel> channel, absl::Time deadline) const {
+    Exception write_exception = channel->WriteWithTimeout(
+        *parse_result.alert_to_send, RemainingTimeout(deadline));
     if (!write_exception.Ok()) {
       LOG(WARNING) << "In StartServer(), client " << client_id_
                    << " failed to pass the alert error message to endpoint(id="
@@ -219,7 +214,6 @@ class ServerRunnable final {
   }
 
   const std::int64_t client_id_;
-  SingleThreadExecutor* absl_nonnull const alarm_executor_;
   const std::string endpoint_id_;
   std::weak_ptr<EndpointChannel> weak_channel_;
   EncryptionRunner::ResultListener listener_;
@@ -227,13 +221,10 @@ class ServerRunnable final {
 
 class ClientRunnable final {
  public:
-  ClientRunnable(std::int64_t client_id,
-                 SingleThreadExecutor* absl_nonnull alarm_executor,
-                 const std::string& endpoint_id,
+  ClientRunnable(std::int64_t client_id, const std::string& endpoint_id,
                  std::shared_ptr<EndpointChannel> channel,
                  EncryptionRunner::ResultListener listener)
       : client_id_(client_id),
-        alarm_executor_(alarm_executor),
         endpoint_id_(endpoint_id),
         weak_channel_(channel),
         listener_(std::move(listener)) {}
@@ -242,20 +233,12 @@ class ClientRunnable final {
     // Lock the weak pointer. If it fails, the channel was freed.
     auto channel = weak_channel_.lock();
     // The IsClosed() check is to provide an early exit if channel has been
-    // closed. Otherwise the Read() and Write() calls on the channel below will
-    // return error and exit.
+    // closed. Otherwise the ReadWithTimeout() and WriteWithTimeout() calls on
+    // the channel below will return error and exit.
     if (!channel || channel->IsClosed()) {
       return;
     }
-
-    ThreadTimer timeout_timer(
-        *alarm_executor_, "EncryptionRunner.StartClient() timeout", kTimeout,
-        [client_id = client_id_, endpoint_id = endpoint_id_,
-         weak_channel = weak_channel_]() {
-          if (auto channel = weak_channel.lock()) {
-            HandleEncryptionTimeout(client_id, endpoint_id, channel);
-          }
-        });
+    const absl::Time deadline = SystemClock::ElapsedRealtime() + kTimeout;
 
     std::unique_ptr<securegcm::UKey2Handshake> crypto =
         securegcm::UKey2Handshake::ForInitiator(kCipher);
@@ -263,7 +246,7 @@ class ClientRunnable final {
     // Java code throws a HandshakeException.
     if (crypto == nullptr) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -274,14 +257,15 @@ class ClientRunnable final {
     // Java code throws a HandshakeException.
     if (client_init == nullptr) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
-    Exception write_init_exception = channel->Write(*client_init);
+    Exception write_init_exception =
+        channel->WriteWithTimeout(*client_init, RemainingTimeout(deadline));
     if (!write_init_exception.Ok()) {
-      LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      LogException(write_init_exception.value);
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -289,11 +273,12 @@ class ClientRunnable final {
               << endpoint_id_ << ").";
 
     // Message 2 (Server Init)
-    ExceptionOr<ByteArray> server_init = channel->Read();
+    ExceptionOr<ByteArray> server_init =
+        channel->ReadWithTimeout(RemainingTimeout(deadline));
 
     if (!server_init.ok()) {
-      LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      LogException(server_init.exception());
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -304,9 +289,9 @@ class ClientRunnable final {
     if (!parse_result.success) {
       LogException();
       if (parse_result.alert_to_send != nullptr) {
-        HandleAlertException(parse_result, channel);
+        HandleAlertException(parse_result, channel, deadline);
       }
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
@@ -320,44 +305,47 @@ class ClientRunnable final {
     // Java code throws a HandshakeException.
     if (client_finish == nullptr) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
 
-    Exception write_finish_exception = channel->Write(*client_finish);
+    Exception write_finish_exception =
+        channel->WriteWithTimeout(*client_finish, RemainingTimeout(deadline));
     if (!write_finish_exception.Ok()) {
-      LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      LogException(write_finish_exception.value);
+      HandleHandshakeOrIoException();
       return;
     }
 
     LOG(INFO) << "In StartClient(), wrote UKEY2 Message 3 to endpoint(id="
               << endpoint_id_ << ").";
 
-    timeout_timer.Cancel();
-
     if (!HandleEncryptionSuccess(endpoint_id_, std::move(crypto), listener_)) {
       LogException();
-      HandleHandshakeOrIoException(&timeout_timer);
+      HandleHandshakeOrIoException();
       return;
     }
   }
 
  private:
-  void LogException() const {
+  void LogException(Exception::Value exception = Exception::kFailed) const {
+    if (exception == Exception::kTimeout) {
+      LogEncryptionTimeout(client_id_, endpoint_id_);
+      return;
+    }
     LOG(ERROR) << "In StartClient(), UKEY2 failed with endpoint(id="
                << endpoint_id_ << ").";
   }
 
-  void HandleHandshakeOrIoException(ThreadTimer* timeout_timer) {
-    timeout_timer->Cancel();
+  void HandleHandshakeOrIoException() {
     listener_.CallFailureCallback(endpoint_id_);
   }
 
   void HandleAlertException(
       const securegcm::UKey2Handshake::ParseResult& parse_result,
-      std::shared_ptr<EndpointChannel> channel) const {
-    Exception write_exception = channel->Write(*parse_result.alert_to_send);
+      std::shared_ptr<EndpointChannel> channel, absl::Time deadline) const {
+    Exception write_exception = channel->WriteWithTimeout(
+        *parse_result.alert_to_send, RemainingTimeout(deadline));
     if (!write_exception.Ok()) {
       LOG(WARNING) << "In StartClient(), client " << client_id_
                    << " failed to pass the alert error message to endpoint(id="
@@ -366,7 +354,6 @@ class ClientRunnable final {
   }
 
   const std::int64_t client_id_;
-  SingleThreadExecutor* absl_nonnull const alarm_executor_;
   const std::string endpoint_id_;
   std::weak_ptr<EndpointChannel> weak_channel_;
   EncryptionRunner::ResultListener listener_;
@@ -380,8 +367,8 @@ void EncryptionRunner::StartServer(
     std::int64_t client_id, const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     EncryptionRunner::ResultListener listener) {
-  ServerRunnable runnable(client_id, &alarm_executor_, endpoint_id,
-                          endpoint_channel, std::move(listener));
+  ServerRunnable runnable(client_id, endpoint_id, endpoint_channel,
+                          std::move(listener));
   server_executor_.Execute("encryption-server", std::move(runnable));
 }
 
@@ -389,8 +376,8 @@ void EncryptionRunner::StartClient(
     std::int64_t client_id, const std::string& endpoint_id,
     std::shared_ptr<EndpointChannel> endpoint_channel,
     EncryptionRunner::ResultListener listener) {
-  ClientRunnable runnable(client_id, &alarm_executor_, endpoint_id,
-                          endpoint_channel, std::move(listener));
+  ClientRunnable runnable(client_id, endpoint_id, endpoint_channel,
+                          std::move(listener));
   client_executor_.Execute("encryption-client", std::move(runnable));
 }
 
@@ -400,13 +387,8 @@ void EncryptionRunner::Shutdown() {
   }
 
   // Stop all the ongoing Runnables (as gracefully as possible).
-  // `client_executor_` and `server_executor_` must be shut down before
-  // `alarm_executor_` so that in-flight handshakes can still time out and no
-  // runnable can schedule a `ThreadTimer` on `alarm_executor_` after it has
-  // been shut down.
   client_executor_.Shutdown();
   server_executor_.Shutdown();
-  alarm_executor_.Shutdown();
 }
 
 void EncryptionRunner::ResultListener::CallSuccessCallback(
