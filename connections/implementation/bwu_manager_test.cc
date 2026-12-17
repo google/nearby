@@ -1608,9 +1608,11 @@ TEST_F(BwuManagerTest,
   // A duplicate incoming connection for the same endpoint before
   // SAFE_TO_CLOSE_PRIOR_CHANNEL must be rejected without replacing the paused
   // channel or attempting to write LAST_WRITE_TO_PRIOR_CHANNEL on it.
+  bool duplicate_closed = false;
   auto duplicate_channel = std::make_unique<FakeEndpointChannel>(
       Medium::WEB_RTC, std::string(kServiceIdA));
-  FakeEndpointChannel* duplicate_channel_raw = duplicate_channel.get();
+  duplicate_channel->set_on_close_callback(
+      [&duplicate_closed]() { duplicate_closed = true; });
   duplicate_channel->set_read_output(
       ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroduction(
           std::string(kEndpointId1), /*last_endpoint_id=*/"",
@@ -1619,7 +1621,7 @@ TEST_F(BwuManagerTest,
       &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
                     std::move(duplicate_channel)));
 
-  EXPECT_TRUE(duplicate_channel_raw->is_closed());
+  EXPECT_TRUE(duplicate_closed);
   EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), upgraded_channel);
   EXPECT_TRUE(upgraded_channel->IsPaused());
   EXPECT_EQ(upgraded_channel->GetWrittenFrames().size(),
