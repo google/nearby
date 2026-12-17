@@ -523,6 +523,18 @@ Exception EnsureValidBandwidthUpgradeNegotiationFrame(
   return {Exception::kSuccess};
 }
 
+constexpr int kMaxBandwidthUpgradeRetryMediums = 32;
+
+Exception EnsureValidBandwidthUpgradeRetryFrame(
+    const location::nearby::connections::BandwidthUpgradeRetryFrame& frame) {
+  if (frame.supported_medium_size() > kMaxBandwidthUpgradeRetryMediums) {
+    LOG(ERROR) << "Too many supported mediums in bandwidth upgrade retry: "
+               << frame.supported_medium_size();
+    return {Exception::kInvalidProtocolBuffer};
+  }
+  return {Exception::kSuccess};
+}
+
 }  // namespace
 
 Exception EnsureValidOfflineFrame(
@@ -562,6 +574,15 @@ Exception EnsureValidOfflineFrame(
             offline_frame.v1().bandwidth_upgrade_negotiation());
       }
       LOG(ERROR) << "Missing bandwidth upgrade negotiation";
+      return {Exception::kInvalidProtocolBuffer};
+
+    case V1Frame::BANDWIDTH_UPGRADE_RETRY:
+      if (offline_frame.has_v1() &&
+          offline_frame.v1().has_bandwidth_upgrade_retry()) {
+        return EnsureValidBandwidthUpgradeRetryFrame(
+            offline_frame.v1().bandwidth_upgrade_retry());
+      }
+      LOG(ERROR) << "Missing bandwidth upgrade retry";
       return {Exception::kInvalidProtocolBuffer};
 
     case V1Frame::KEEP_ALIVE:

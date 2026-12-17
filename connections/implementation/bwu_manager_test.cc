@@ -469,6 +469,7 @@ class BwuManagerTest : public ::testing::Test {
       bwu_manager_.reset();
     }
     mediums_.reset();
+    SetSupportMultipleBwuMediums(true);
     NearbyFlags::GetInstance().ResetOverridedValues();
     MediumEnvironment::Instance().Stop();
   }
@@ -484,6 +485,7 @@ class BwuManagerTest : public ::testing::Test {
     fake_wifi_direct_bwu_handler_ = nullptr;
     fake_wifi_hotspot_bwu_handler_ = nullptr;
     fake_wifi_aware_r4_bwu_handler_ = nullptr;
+    fake_bluetooth_bwu_handler_ = nullptr;
 
     absl::flat_hash_map<Medium, std::unique_ptr<BwuHandler>> handlers;
     if (allow_upgrade_to.web_rtc) {
@@ -513,6 +515,11 @@ class BwuManagerTest : public ::testing::Test {
           std::make_unique<FakeBwuHandler>(Medium::WIFI_AWARE_R4);
       fake_wifi_aware_r4_bwu_handler_ = fake_wifi_aware.get();
       handlers.emplace(Medium::WIFI_AWARE_R4, std::move(fake_wifi_aware));
+    }
+    if (allow_upgrade_to.bluetooth) {
+      auto fake_bluetooth = std::make_unique<FakeBwuHandler>(Medium::BLUETOOTH);
+      fake_bluetooth_bwu_handler_ = fake_bluetooth.get();
+      handlers.emplace(Medium::BLUETOOTH, std::move(fake_bluetooth));
     }
 
     BwuManager::Config config;
@@ -611,6 +618,9 @@ class BwuManagerTest : public ::testing::Test {
       case Medium::WIFI_HOTSPOT:
         handler = fake_wifi_hotspot_bwu_handler_;
         break;
+      case Medium::BLUETOOTH:
+        handler = fake_bluetooth_bwu_handler_;
+        break;
       default:
         return nullptr;
     }
@@ -659,6 +669,7 @@ class BwuManagerTest : public ::testing::Test {
   FakeBwuHandler* fake_wifi_direct_bwu_handler_ = nullptr;
   FakeBwuHandler* fake_wifi_hotspot_bwu_handler_ = nullptr;
   FakeBwuHandler* fake_wifi_aware_r4_bwu_handler_ = nullptr;
+  FakeBwuHandler* fake_bluetooth_bwu_handler_ = nullptr;
   std::unique_ptr<BwuManager> bwu_manager_;
 };
 
@@ -3804,6 +3815,588 @@ TEST_F(
   EXPECT_EQ(
       failure_frame.result().v1().bandwidth_upgrade_negotiation().event_type(),
       BandwidthUpgradeNegotiationFrame::UPGRADE_FAILURE);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+OfflineFrame CreateBandwidthUpgradeRetryFrame(
+    std::vector<
+        location::nearby::connections::BandwidthUpgradeRetryFrame::Medium>
+        mediums) {
+  OfflineFrame frame;
+  frame.set_version(OfflineFrame::V1);
+  frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+  auto* retry_frame = frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  for (auto medium : mediums) {
+    retry_frame->add_supported_medium(medium);
+  }
+  return frame;
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryUpgradesToWifiLanAfterPreviousAttempt) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_lan = true});
+  FakeEndpointChannel* initial_channel = CreateConnectedEndpoint(
+      kEndpointId1, MediumRole(),
+      BooleanMediumSelector{.bluetooth = true, .ble = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+
+  // Initial manual upgrade attempt when WIFI_LAN was not yet available.
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_TRUE(initial_channel->GetWrittenFrames().empty());
+
+  // Peer reconnects to Wi-Fi and advertises WIFI_LAN via retry frame.
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN,
+       location::nearby::connections::BandwidthUpgradeRetryFrame::BLUETOOTH});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> frame =
+      parser::FromBytes(initial_channel->GetWrittenFrames()[0]);
+  ASSERT_TRUE(frame.ok());
+  EXPECT_EQ(frame.result()
+                .v1()
+                .bandwidth_upgrade_negotiation()
+                .upgrade_path_info()
+                .medium(),
+            BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_LAN);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryUpdatesMediumsWithoutTriggeringBeforeInitialBwu) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_lan = true});
+  FakeEndpointChannel* initial_channel = CreateConnectedEndpoint(
+      kEndpointId1, MediumRole(),
+      BooleanMediumSelector{.bluetooth = true, .ble = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+
+  // Retry frame arrives before client has initiated a manual bandwidth upgrade.
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_TRUE(initial_channel->GetWrittenFrames().empty());
+
+  // Subsequent manual upgrade immediately uses WIFI_LAN.
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> frame =
+      parser::FromBytes(initial_channel->GetWrittenFrames()[0]);
+  ASSERT_TRUE(frame.ok());
+  EXPECT_EQ(frame.result()
+                .v1()
+                .bandwidth_upgrade_negotiation()
+                .upgrade_path_info()
+                .medium(),
+            BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_LAN);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryIgnoresUnconfirmedOutgoingAndNonWifiLanFrames) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_lan = true});
+  OfflineFrame wifi_lan_retry = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  OfflineFrame bt_only_retry = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::BLUETOOTH});
+
+  // Unconfirmed incoming connection ignores retry frame.
+  ConnectionOptions options;
+  options.auto_upgrade_bandwidth = false;
+  options.allowed = BooleanMediumSelector{.bluetooth = true};
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1),
+      {.remote_endpoint_info = ByteArray("remote"),
+       .is_incoming_connection = true},
+      options, {}, "token1");
+  ecm_.RegisterChannelForEndpoint(
+      &client_, std::string(kEndpointId1),
+      std::make_unique<FakeEndpointChannel>(Medium::BLUETOOTH,
+                                            std::string(kServiceIdA)));
+  bwu_manager_->OnIncomingFrame(wifi_lan_retry, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+  EXPECT_FALSE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+
+  // Connected incoming connection ignores retry frames without WIFI_LAN.
+  client_.LocalEndpointAcceptedConnection(std::string(kEndpointId1), {});
+  client_.RemoteEndpointAcceptedConnection(std::string(kEndpointId1));
+  client_.OnConnectionAccepted(std::string(kEndpointId1));
+  bwu_manager_->OnIncomingFrame(bt_only_retry, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+  EXPECT_FALSE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+
+  // Outgoing connection ignores retry frames even when WIFI_LAN is present.
+  CreateConnectedEndpoint(kEndpointId2, MediumRole(),
+                          BooleanMediumSelector{.bluetooth = true},
+                          /*remote_os_type=*/OsInfo::ANDROID,
+                          /*is_incoming_connection=*/false);
+  bwu_manager_->OnIncomingFrame(wifi_lan_retry, std::string(kEndpointId2),
+                                &client_, Medium::BLUETOOTH);
+  EXPECT_FALSE(client_.GetUpgradeMediums(std::string(kEndpointId2)).wifi_lan);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+  UnRegisterChannelForEndpoint(kEndpointId2);
+}
+
+TEST_F(BwuManagerTest, BandwidthUpgradeRetryIgnoresWhenAlreadyOnWifiLan) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_lan = true});
+  ConnectionOptions options;
+  options.auto_upgrade_bandwidth = false;
+  options.allowed = BooleanMediumSelector{.bluetooth = true};
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1),
+      {.remote_endpoint_info = ByteArray("remote endpoint"),
+       .is_incoming_connection = true},
+      options, {}, "token");
+  client_.LocalEndpointAcceptedConnection(std::string(kEndpointId1), {});
+  client_.RemoteEndpointAcceptedConnection(std::string(kEndpointId1));
+  client_.OnConnectionAccepted(std::string(kEndpointId1));
+  auto channel = std::make_unique<FakeEndpointChannel>(
+      Medium::WIFI_LAN, std::string(kServiceIdA));
+  FakeEndpointChannel* initial_channel = channel.get();
+  ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
+                                  std::move(channel));
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::WIFI_LAN);
+
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_TRUE(initial_channel->GetWrittenFrames().empty());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryDefersDuringInProgressUpgradeAndRetriesOnFailure) {
+  ReinitBwuManager(
+      BooleanMediumSelector{.wifi_lan = true, .wifi_hotspot = true});
+  FakeEndpointChannel* initial_channel = CreateConnectedEndpoint(
+      kEndpointId1, MediumRole(),
+      BooleanMediumSelector{.bluetooth = true, .wifi_hotspot = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  ASSERT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+
+  // Retry frame arrives while WIFI_HOTSPOT upgrade is still in progress:
+  // persists WIFI_LAN without interrupting the in-flight upgrade.
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+
+  // When WIFI_HOTSPOT subsequently fails, the deferred WIFI_LAN retry runs
+  // immediately instead of stripping WIFI_LAN ahead of WIFI_HOTSPOT.
+  BandwidthUpgradeNegotiationFrame::UpgradePathInfo hotspot_info;
+  hotspot_info.set_medium(
+      BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_HOTSPOT);
+  ExceptionOr<OfflineFrame> failure_frame =
+      parser::FromBytes(parser::ForBwuFailure(hotspot_info));
+  ASSERT_TRUE(failure_frame.ok());
+  bwu_manager_->OnIncomingFrame(failure_frame.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+
+  EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 2u);
+  ExceptionOr<OfflineFrame> next_upgrade =
+      parser::FromBytes(initial_channel->GetWrittenFrames()[1]);
+  ASSERT_TRUE(next_upgrade.ok());
+  EXPECT_EQ(next_upgrade.result()
+                .v1()
+                .bandwidth_upgrade_negotiation()
+                .upgrade_path_info()
+                .medium(),
+            BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_LAN);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryIgnoresWhenWifiLanHandlerDisabled) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_hotspot = true});
+  FakeEndpointChannel* initial_channel = CreateConnectedEndpoint(
+      kEndpointId1, MediumRole(),
+      BooleanMediumSelector{.bluetooth = true, .ble = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_FALSE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_TRUE(initial_channel->GetWrittenFrames().empty());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryRevertsBluetoothAndUpgradesToWifiLan) {
+  ReinitBwuManager(
+      BooleanMediumSelector{.bluetooth = true, .wifi_lan = true});
+
+  // Establish an incoming BLE connection and complete a BLE -> BLUETOOTH
+  // upgrade so endpoint_id_to_bwu_medium_ retains Medium::BLUETOOTH.
+  ConnectionOptions options;
+  options.auto_upgrade_bandwidth = false;
+  options.allowed = BooleanMediumSelector{.bluetooth = true, .ble = true};
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1),
+      {.remote_endpoint_info = ByteArray("remote endpoint"),
+       .is_incoming_connection = true},
+      options, {}, "token");
+  client_.LocalEndpointAcceptedConnection(std::string(kEndpointId1), {});
+  client_.RemoteEndpointAcceptedConnection(std::string(kEndpointId1));
+  client_.OnConnectionAccepted(std::string(kEndpointId1));
+  auto ble = std::make_unique<FakeEndpointChannel>(
+      Medium::BLE, std::string(kServiceIdA));
+  ecm_.RegisterChannelForEndpoint(&client_, std::string(kEndpointId1),
+                                  std::move(ble));
+
+  FakeEndpointChannel* bt_channel =
+      FullyUpgradeEndpoint(kEndpointId1, Medium::BLE, Medium::BLUETOOTH);
+  ASSERT_NE(bt_channel, nullptr);
+  ASSERT_EQ(bt_channel->GetMedium(), Medium::BLUETOOTH);
+  const size_t prior_frames = bt_channel->GetWrittenFrames().size();
+  const size_t prior_reverts =
+      fake_bluetooth_bwu_handler_->handle_revert_calls().size();
+
+  // WIFI_LAN becomes available: reverts BLUETOOTH initiator state and
+  // initiates WIFI_LAN upgrade inline.
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_EQ(fake_bluetooth_bwu_handler_->handle_revert_calls().size(),
+            prior_reverts + 1);
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  ASSERT_EQ(bt_channel->GetWrittenFrames().size(), prior_frames + 1);
+  ExceptionOr<OfflineFrame> frame =
+      parser::FromBytes(bt_channel->GetWrittenFrames().back());
+  ASSERT_TRUE(frame.ok());
+  EXPECT_EQ(frame.result()
+                .v1()
+                .bandwidth_upgrade_negotiation()
+                .upgrade_path_info()
+                .medium(),
+            BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_LAN);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetrySkipsRevertWhenMultiEndpointShared) {
+  SetSupportMultipleBwuMediums(false);
+  ReinitBwuManager(
+      BooleanMediumSelector{.bluetooth = true, .wifi_lan = true});
+
+  ConnectionOptions options;
+  options.auto_upgrade_bandwidth = false;
+  options.allowed = BooleanMediumSelector{.bluetooth = true, .ble = true};
+  client_.OnConnectionInitiated(
+      std::string(kEndpointId1),
+      {.remote_endpoint_info = ByteArray("remote endpoint"),
+       .is_incoming_connection = true},
+      options, {}, "token1");
+  client_.LocalEndpointAcceptedConnection(std::string(kEndpointId1), {});
+  client_.RemoteEndpointAcceptedConnection(std::string(kEndpointId1));
+  client_.OnConnectionAccepted(std::string(kEndpointId1));
+  ecm_.RegisterChannelForEndpoint(
+      &client_, std::string(kEndpointId1),
+      std::make_unique<FakeEndpointChannel>(Medium::BLE,
+                                            std::string(kServiceIdA)));
+  FakeEndpointChannel* bt_channel =
+      FullyUpgradeEndpoint(kEndpointId1, Medium::BLE, Medium::BLUETOOTH);
+  ASSERT_NE(bt_channel, nullptr);
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId2, Medium::BLUETOOTH);
+
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_TRUE(fake_bluetooth_bwu_handler_->handle_revert_calls().empty());
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_FALSE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+  UnRegisterChannelForEndpoint(kEndpointId2);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetryDisconnectClearsTriedUpgradedEndpoints) {
+  ReinitBwuManager(BooleanMediumSelector{.wifi_lan = true});
+  CreateConnectedEndpoint(
+      kEndpointId1, MediumRole(),
+      BooleanMediumSelector{.bluetooth = true, .ble = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+
+  auto barrier = std::make_shared<absl::Notification>();
+  bwu_manager_->OnEndpointDisconnect(&client_, std::string(kServiceIdA),
+                                     std::string(kEndpointId1), barrier,
+                                     DisconnectionReason::LOCAL_DISCONNECTION);
+  barrier->WaitForNotification();
+  client_.OnDisconnected(std::string(kEndpointId1), /*notify=*/false);
+  UnRegisterChannelForEndpoint(kEndpointId1);
+
+  // Reconnect with the same endpoint_id: retry frame must not trigger an
+  // upgrade before a new InitiateBwuForEndpoint call.
+  FakeEndpointChannel* reconnected_channel = CreateConnectedEndpoint(
+      kEndpointId1, MediumRole(),
+      BooleanMediumSelector{.bluetooth = true, .ble = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_TRUE(reconnected_channel->GetWrittenFrames().empty());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       ProcessBwuPathAvailableAllowsBluetoothToWifiLanReupgrade) {
+  ReinitBwuManager(
+      BooleanMediumSelector{.bluetooth = true, .wifi_lan = true});
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLE);
+  auto configure_intro_ack = [](FakeEndpointChannel* channel) {
+    channel->set_read_output(
+        ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroductionAck())));
+  };
+  fake_bluetooth_bwu_handler_->set_on_create_channel_callback(
+      configure_intro_ack);
+  fake_wifi_lan_bwu_handler_->set_on_create_channel_callback(
+      configure_intro_ack);
+
+  // First upgrade as responder from BLE to BLUETOOTH.
+  ExceptionOr<OfflineFrame> bt_path_available = parser::FromBytes(
+      parser::ForBwuBluetoothPathAvailable(std::string(kServiceIdA), {}));
+  ASSERT_TRUE(bt_path_available.ok());
+  bwu_manager_->OnIncomingFrame(bt_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLE);
+  ExceptionOr<OfflineFrame> last_write =
+      parser::FromBytes(parser::ForBwuLastWrite());
+  ExceptionOr<OfflineFrame> safe_to_close =
+      parser::FromBytes(parser::ForBwuSafeToClose());
+  bwu_manager_->OnIncomingFrame(last_write.result(), std::string(kEndpointId1),
+                                &client_, Medium::BLE);
+  bwu_manager_->OnIncomingFrame(safe_to_close.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLE);
+  ASSERT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1)->GetMedium(),
+            Medium::BLUETOOTH);
+
+  // Subsequent UPGRADE_PATH_AVAILABLE for WIFI_LAN succeeds instead of
+  // failing with "Medium not matching".
+  ExceptionOr<OfflineFrame> wifi_lan_path_available =
+      parser::FromBytes(parser::ForBwuWifiLanPathAvailable(
+          {ServiceAddress{.address = {'A', 'B', 'C', 'D'}, .port = 1234}}));
+  ASSERT_TRUE(wifi_lan_path_available.ok());
+  bwu_manager_->OnIncomingFrame(wifi_lan_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1)->GetMedium(),
+            Medium::WIFI_LAN);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       ProcessBwuPathAvailablePreservesBluetoothChannelOnWifiLanFailure) {
+  ReinitBwuManager(
+      BooleanMediumSelector{.bluetooth = true, .wifi_lan = true});
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLE);
+  fake_bluetooth_bwu_handler_->set_on_create_channel_callback(
+      [](FakeEndpointChannel* channel) {
+        channel->set_read_output(
+            ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroductionAck())));
+      });
+  fake_wifi_lan_bwu_handler_->set_on_create_channel_callback(
+      [](FakeEndpointChannel* channel) {
+        channel->set_read_output(Exception::kTimeout);
+      });
+
+  ExceptionOr<OfflineFrame> bt_path_available = parser::FromBytes(
+      parser::ForBwuBluetoothPathAvailable(std::string(kServiceIdA), {}));
+  ASSERT_TRUE(bt_path_available.ok());
+  bwu_manager_->OnIncomingFrame(bt_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLE);
+  ExceptionOr<OfflineFrame> last_write =
+      parser::FromBytes(parser::ForBwuLastWrite());
+  ExceptionOr<OfflineFrame> safe_to_close =
+      parser::FromBytes(parser::ForBwuSafeToClose());
+  bwu_manager_->OnIncomingFrame(last_write.result(), std::string(kEndpointId1),
+                                &client_, Medium::BLE);
+  bwu_manager_->OnIncomingFrame(safe_to_close.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLE);
+  auto* bt_channel = static_cast<FakeEndpointChannel*>(
+      ecm_.GetChannelForEndpoint(kEndpointId1).get());
+  ASSERT_EQ(bt_channel->GetMedium(), Medium::BLUETOOTH);
+  const size_t prior_frames = bt_channel->GetWrittenFrames().size();
+
+  ExceptionOr<OfflineFrame> wifi_lan_path_available =
+      parser::FromBytes(parser::ForBwuWifiLanPathAvailable(
+          {ServiceAddress{.address = {'A', 'B', 'C', 'D'}, .port = 1234}}));
+  ASSERT_TRUE(wifi_lan_path_available.ok());
+  bwu_manager_->OnIncomingFrame(wifi_lan_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), bt_channel);
+  ASSERT_EQ(bt_channel->GetWrittenFrames().size(), prior_frames + 1);
+  ExceptionOr<OfflineFrame> failure_frame =
+      parser::FromBytes(bt_channel->GetWrittenFrames().back());
+  ASSERT_TRUE(failure_frame.ok());
+  EXPECT_EQ(
+      failure_frame.result().v1().bandwidth_upgrade_negotiation().event_type(),
+      BandwidthUpgradeNegotiationFrame::UPGRADE_FAILURE);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+TEST_F(BwuManagerTest,
+       ProcessBwuPathAvailableRejectsBluetoothToWifiLanWhenMultiEndpointShared) {
+  SetSupportMultipleBwuMediums(false);
+  ReinitBwuManager(
+      BooleanMediumSelector{.bluetooth = true, .wifi_lan = true});
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLE);
+  CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId2, Medium::BLUETOOTH);
+  auto configure_intro_ack = [](FakeEndpointChannel* channel) {
+    channel->set_read_output(
+        ExceptionOr<ByteArray>(ByteArray(parser::ForBwuIntroductionAck())));
+  };
+  fake_bluetooth_bwu_handler_->set_on_create_channel_callback(
+      configure_intro_ack);
+  fake_wifi_lan_bwu_handler_->set_on_create_channel_callback(
+      configure_intro_ack);
+
+  // First upgrade endpoint 1 from BLE to BLUETOOTH.
+  ExceptionOr<OfflineFrame> bt_path_available = parser::FromBytes(
+      parser::ForBwuBluetoothPathAvailable(std::string(kServiceIdA), {}));
+  ASSERT_TRUE(bt_path_available.ok());
+  bwu_manager_->OnIncomingFrame(bt_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLE);
+  ExceptionOr<OfflineFrame> last_write =
+      parser::FromBytes(parser::ForBwuLastWrite());
+  ExceptionOr<OfflineFrame> safe_to_close =
+      parser::FromBytes(parser::ForBwuSafeToClose());
+  bwu_manager_->OnIncomingFrame(last_write.result(), std::string(kEndpointId1),
+                                &client_, Medium::BLE);
+  bwu_manager_->OnIncomingFrame(safe_to_close.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLE);
+  ASSERT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1)->GetMedium(),
+            Medium::BLUETOOTH);
+
+  // With >1 connected endpoints and support_multiple_bwu_mediums == false,
+  // switching the shared medium to WIFI_LAN must be rejected without reverting
+  // the shared BLUETOOTH medium, including on subsequent retry frames.
+  ExceptionOr<OfflineFrame> wifi_lan_path_available =
+      parser::FromBytes(parser::ForBwuWifiLanPathAvailable(
+          {ServiceAddress{.address = {'A', 'B', 'C', 'D'}, .port = 1234}}));
+  ASSERT_TRUE(wifi_lan_path_available.ok());
+  bwu_manager_->OnIncomingFrame(wifi_lan_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1)->GetMedium(),
+            Medium::BLUETOOTH);
+  EXPECT_TRUE(fake_bluetooth_bwu_handler_->handle_revert_calls().empty());
+
+  bwu_manager_->OnIncomingFrame(wifi_lan_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+  EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1)->GetMedium(),
+            Medium::BLUETOOTH);
+  EXPECT_TRUE(fake_bluetooth_bwu_handler_->handle_revert_calls().empty());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+  UnRegisterChannelForEndpoint(kEndpointId2);
+}
+
+TEST_F(BwuManagerTest,
+       BandwidthUpgradeRetrySkipsLocalUpgradeWhenRoleSwitched) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kEnableDynamicRoleSwitch,
+      true);
+  ReinitBwuManager(
+      BooleanMediumSelector{.wifi_lan = true, .wifi_hotspot = true});
+  client_.SetLocalOsType(OsInfo::APPLE);
+  MediumRole remote_role;
+  remote_role.set_support_wifi_hotspot_host(true);
+  FakeEndpointChannel* initial_channel = CreateConnectedEndpoint(
+      kEndpointId1, remote_role,
+      BooleanMediumSelector{.bluetooth = true, .wifi_hotspot = true},
+      /*remote_os_type=*/OsInfo::ANDROID,
+      /*is_incoming_connection=*/true);
+
+  // Trigger a role switch to the peer, then simulate the peer sending an
+  // UPGRADE_PATH_AVAILABLE that fails (transitioning state to kSwitched).
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
+  fake_wifi_hotspot_bwu_handler_->set_on_create_channel_callback(
+      [](FakeEndpointChannel* channel) {
+        channel->set_read_output(Exception::kTimeout);
+      });
+  ExceptionOr<OfflineFrame> hotspot_path_available =
+      parser::FromBytes(parser::ForBwuWifiHotspotPathAvailable(
+          CreateWifiHotspotCredentials(),
+          /*supports_disabling_encryption=*/false));
+  ASSERT_TRUE(hotspot_path_available.ok());
+  bwu_manager_->OnIncomingFrame(hotspot_path_available.result(),
+                                std::string(kEndpointId1), &client_,
+                                Medium::BLUETOOTH);
+  const size_t frames_before_retry = initial_channel->GetWrittenFrames().size();
+
+  // Retry frame arrives while role is switched: persist WIFI_LAN without
+  // starting a conflicting local upgrade.
+  OfflineFrame retry_frame = CreateBandwidthUpgradeRetryFrame(
+      {location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN});
+  bwu_manager_->OnIncomingFrame(retry_frame, std::string(kEndpointId1),
+                                &client_, Medium::BLUETOOTH);
+  EXPECT_TRUE(client_.GetUpgradeMediums(std::string(kEndpointId1)).wifi_lan);
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_EQ(initial_channel->GetWrittenFrames().size(), frames_before_retry);
 
   UnRegisterChannelForEndpoint(kEndpointId1);
 }

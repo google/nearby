@@ -1285,5 +1285,49 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(info.param.test_name);
     });
 
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsOkWithValidBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  offline_frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+  auto* retry_frame =
+      offline_frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  retry_frame->add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN);
+  retry_frame->add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::BLUETOOTH);
+
+  EXPECT_TRUE(EnsureValidOfflineFrame(offline_frame).Ok());
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithMissingBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  offline_frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithTooManyMediumsInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  offline_frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+  auto* retry_frame =
+      offline_frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  for (int i = 0; i < 32; ++i) {
+    retry_frame->add_supported_medium(
+        location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN);
+  }
+  EXPECT_TRUE(EnsureValidOfflineFrame(offline_frame).Ok());
+
+  retry_frame->add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN);
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
 }  // namespace
 }  // namespace nearby::connections::parser

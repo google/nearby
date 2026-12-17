@@ -45,6 +45,7 @@ using WifiDirectAuthType =
     ::location::nearby::proto::connections::WifiDirectAuthType;
 using MediumMetadata = ::location::nearby::connections::MediumMetadata;
 using ::location::nearby::connections::MediumRole;
+using ::testing::ElementsAre;
 using ::protobuf_matchers::EqualsProto;
 using ::testing::Pointwise;
 
@@ -796,6 +797,22 @@ TEST(OfflineFramesTest, MediumMetadataWFDAuthTypesToWFDAuthTypes) {
   MediumMetadata empty_medium_metadata;
   EXPECT_TRUE(
       MediumMetadataWFDAuthTypesToWFDAuthTypes(empty_medium_metadata).empty());
+}
+
+TEST(OfflineFramesTest, BandwidthUpgradeRetryMediumsToMediumsDeduplicates) {
+  location::nearby::connections::BandwidthUpgradeRetryFrame retry_frame;
+  retry_frame.add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN);
+  retry_frame.add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_HOTSPOT);
+  retry_frame.add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::WIFI_LAN);
+  retry_frame.add_supported_medium(
+      location::nearby::connections::BandwidthUpgradeRetryFrame::BLUETOOTH);
+
+  EXPECT_THAT(BandwidthUpgradeRetryMediumsToMediums(retry_frame),
+              ElementsAre(Medium::WIFI_LAN, Medium::WIFI_HOTSPOT,
+                          Medium::BLUETOOTH));
 }
 
 }  // namespace

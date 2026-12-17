@@ -20,8 +20,10 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/implementation/bwu_handler.h"
@@ -205,13 +207,19 @@ class BwuManager : public EndpointManager::FrameProcessor {
       ClientProxy* client,
       std::unique_ptr<BwuHandler::IncomingSocketConnection> mutable_connection);
 
+  // Processes an incoming BANDWIDTH_UPGRADE_RETRY frame indicating WIFI_LAN
+  // became available on `endpoint_id`.
+  void OnBandwidthUpgradeRetryFrame(ClientProxy* client,
+                                    const std::string& endpoint_id);
+
   void RunUpgradeProtocol(ClientProxy* client, const std::string& endpoint_id,
                           std::unique_ptr<EndpointChannel> new_channel,
                           bool enable_encryption);
   void RunUpgradeFailedProtocol(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
-          UpgradePathInfo& upgrade_path_info);
+          UpgradePathInfo& upgrade_path_info,
+      bool revert_bwu_medium = true);
   void ProcessBwuPathAvailableEvent(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
@@ -301,6 +309,15 @@ class BwuManager : public EndpointManager::FrameProcessor {
   absl::flat_hash_map<std::string, std::shared_ptr<EndpointChannel>>
       previous_endpoint_channels_;
   absl::flat_hash_set<std::string> successfully_upgraded_endpoints_;
+  // Tracks endpoints for which InitiateBwuForEndpoint() has been called so
+  // BANDWIDTH_UPGRADE_RETRY does not start upgrades before a manual trigger.
+  absl::flat_hash_set<std::string> tried_upgraded_endpoints_;
+  // Tracks endpoints whose WIFI_LAN retry arrived while another upgrade or role
+  // switch was active, so WIFI_LAN is attempted once that operation settles.
+  absl::flat_hash_set<std::string> pending_wifi_lan_retry_endpoints_;
+  absl::Mutex retry_enqueue_mutex_;
+  absl::flat_hash_set<std::string> queued_wifi_lan_retries_
+      ABSL_GUARDED_BY(retry_enqueue_mutex_);
 
   // Tracks the BWU role-switch state for each endpoint: kSwitching when the
   // local device has sent UPGRADE_PATH_REQUEST and is waiting for the peer's
