@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "securegcm/ukey2_handshake.h"
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
@@ -59,16 +60,15 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/connection_info.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/future.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
 namespace nearby {
@@ -421,8 +421,12 @@ class BasePcpHandler : public PcpHandler,
       RUN_ON_PCP_HANDLER_THREAD();
 
   void StopEndpointLostByMediumAlarm(
-      absl::string_view endpoint_id,
+      std::int64_t client_id, absl::string_view endpoint_id,
       location::nearby::proto::connections::Medium medium)
+      RUN_ON_PCP_HANDLER_THREAD();
+
+  void ScheduleDelayedCloseAlarm(ClientProxy* absl_nonnull client,
+                                 absl::string_view endpoint_id)
       RUN_ON_PCP_HANDLER_THREAD();
 
   // Returns a vector of ConnectionInfos generated from a StartOperationResult.
@@ -448,8 +452,25 @@ class BasePcpHandler : public PcpHandler,
   // Test only.
   int GetEndpointLostByMediumAlarmsCount() RUN_ON_PCP_HANDLER_THREAD() {
     NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-    return endpoint_lost_by_medium_alarms_.size();
+    int count = 0;
+    for (const auto& entry : endpoint_lost_by_medium_alarms_) {
+      count += static_cast<int>(entry.second.size());
+    }
+    return count;
   }
+
+  // Test only.
+  int GetPendingAlarmsCountForTesting() RUN_ON_PCP_HANDLER_THREAD() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    int count = 0;
+    for (const auto& entry : pending_alarms_) {
+      count += static_cast<int>(entry.second.size());
+    }
+    return count;
+  }
+
+  // Test only.
+  void ShutdownSerialExecutorForTesting() { serial_executor_.Shutdown(); }
 
   Mediums* mediums_;
   EndpointManager* endpoint_manager_;
@@ -695,8 +716,10 @@ class BasePcpHandler : public PcpHandler,
   void OptionsAllowed(const BooleanMediumSelector& allowed,
                       std::ostringstream& result) const;
 
+  void CancelEndpointLostByMediumAlarms(std::int64_t client_id)
+      RUN_ON_PCP_HANDLER_THREAD();
+
   AtomicBoolean closed_{false};
-  ScheduledExecutor alarm_executor_;
   SingleThreadExecutor serial_executor_;
   absl::Mutex discovered_endpoint_mutex_;
 
@@ -710,13 +733,15 @@ class BasePcpHandler : public PcpHandler,
   // A map of endpoint id -> DiscoveredEndpoint.
   absl::btree_multimap<std::string, std::shared_ptr<DiscoveredEndpoint>>
       discovered_endpoints_ ABSL_GUARDED_BY(discovered_endpoint_mutex_);
-  // A map of endpoint id -> alarm. These alarms delay closing the
-  // EndpointChannel to give the other side enough time to read the rejection
-  // message. It's expected that the other side will close the connection
-  // after reading the message (in which case, this alarm should be cancelled
-  // as it's no longer needed), but this alarm is the fallback in case that
-  // doesn't happen.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
+  // A map of client id -> (endpoint id -> alarm). These alarms delay closing
+  // the EndpointChannel to give the other side enough time to read the
+  // rejection message. It's expected that the other side will close the
+  // connection after reading the message (in which case, this alarm should be
+  // cancelled as it's no longer needed), but this alarm is the fallback in case
+  // that doesn't happen.
+  absl::flat_hash_map<
+      std::int64_t,
+      absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>>
       pending_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // The active ClientProxy's connection lifecycle listener. Non-null while
@@ -724,9 +749,11 @@ class BasePcpHandler : public PcpHandler,
   ConnectionListener advertising_listener_
       ABSL_GUARDED_BY(GetPcpHandlerThread());
 
-  // Mapping from endpoint_id -> CancelableAlarm for triggering endpoint loss
-  // while discovery options are updated.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
+  // Mapping from client_id -> ((medium, endpoint_id) key -> ThreadTimer) for
+  // triggering endpoint loss while discovery options are updated.
+  absl::flat_hash_map<
+      std::int64_t,
+      absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>>
       endpoint_lost_by_medium_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   Pcp pcp_;
