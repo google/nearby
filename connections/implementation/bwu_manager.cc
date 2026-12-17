@@ -21,9 +21,11 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/bind_front.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/implementation/analytics/analytics_recorder.h"
@@ -141,9 +143,11 @@ BwuManager::BwuManager(
     InitBwuHandlers();
   }
 
-  // Register the offline frame processor.
+  // Register the offline frame processors.
   endpoint_manager_->RegisterFrameProcessor(
       V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION, this);
+  endpoint_manager_->RegisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_RETRY,
+                                            this);
 }
 
 BwuManager::~BwuManager() {
@@ -203,6 +207,8 @@ void BwuManager::Shutdown() {
 
   endpoint_manager_->UnregisterFrameProcessor(
       V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION, this);
+  endpoint_manager_->UnregisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_RETRY,
+                                              this);
 
   // Stop all the ongoing Runnables (as gracefully as possible).
   ShutdownExecutors();
@@ -220,6 +226,12 @@ void BwuManager::Shutdown() {
   endpoint_id_to_bwu_medium_.clear();
   endpoint_role_switch_states_.clear();
   endpoints_in_upgrade_protocol_.clear();
+  tried_upgraded_endpoints_.clear();
+  pending_wifi_lan_retry_endpoints_.clear();
+  {
+    absl::MutexLock lock(retry_enqueue_mutex_);
+    queued_wifi_lan_retries_.clear();
+  }
   for (auto& medium_handler_pair : handlers_) {
     if (medium_handler_pair.second != nullptr) {
       medium_handler_pair.second->RevertInitiatorState();
@@ -256,16 +268,19 @@ void BwuManager::InitiateBwuForEndpoint(ClientProxy* client,
                                         const std::string& endpoint_id,
                                         Medium new_medium,
                                         bool allow_role_switch) {
-  // Select the best medium if one is not provided.
-  Medium proposed_medium =
-      new_medium == Medium::UNKNOWN_MEDIUM
-          ? ChooseBestUpgradeMedium(
-                client, endpoint_id,
-                client->GetUpgradeMediums(endpoint_id).GetMediums(true))
-          : new_medium;
-
-  RunOnBwuManagerThread("bwu-init", [this, client, endpoint_id, proposed_medium,
+  RunOnBwuManagerThread("bwu-init", [this, client, endpoint_id, new_medium,
                                      allow_role_switch]() {
+    if (channel_manager_->GetChannelForEndpoint(endpoint_id) != nullptr) {
+      tried_upgraded_endpoints_.insert(endpoint_id);
+    }
+    // Select the best medium if one is not provided.
+    Medium proposed_medium =
+        new_medium == Medium::UNKNOWN_MEDIUM
+            ? ChooseBestUpgradeMedium(
+                  client, endpoint_id,
+                  client->GetUpgradeMediums(endpoint_id).GetMediums(true))
+            : new_medium;
+
     LOG(INFO) << "InitiateBwuForEndpoint for endpoint " << endpoint_id
               << " with medium "
               << location::nearby::proto::connections::Medium_Name(
@@ -358,6 +373,76 @@ void BwuManager::InitiateBwuForEndpoint(ClientProxy* client,
                                       handler, channel_medium, proposed_medium,
                                       is_role_switched);
   });
+}
+
+void BwuManager::OnBandwidthUpgradeRetryFrame(ClientProxy* client,
+                                              const std::string& endpoint_id) {
+  {
+    absl::MutexLock lock(retry_enqueue_mutex_);
+    queued_wifi_lan_retries_.erase(endpoint_id);
+  }
+  if (!client->IsConnectedToEndpoint(endpoint_id) ||
+      !client->IsIncomingConnection(endpoint_id)) {
+    return;
+  }
+  std::shared_ptr<EndpointChannel> channel =
+      channel_manager_->GetChannelForEndpoint(endpoint_id);
+  if (channel == nullptr) {
+    return;
+  }
+  BwuHandler* wifi_lan_handler = GetHandlerForMedium(Medium::WIFI_LAN);
+  if (wifi_lan_handler == nullptr || !mediums_->GetWifiLan().IsAvailable()) {
+    return;
+  }
+  BooleanMediumSelector upgrade_mediums =
+      client->GetUpgradeMediums(endpoint_id);
+  if (upgrade_mediums.wifi_lan) {
+    return;
+  }
+  const bool has_existing_bwu_medium =
+      GetBwuMediumForEndpoint(endpoint_id) != Medium::UNKNOWN_MEDIUM;
+  if (has_existing_bwu_medium &&
+      !FeatureFlags::GetInstance().GetFlags().support_multiple_bwu_mediums &&
+      channel_manager_->GetConnectedEndpointsCount() > 1) {
+    return;
+  }
+  // Always persist newly available WIFI_LAN so subsequent retries or delayed
+  // manual upgrade requests pick it up even if we cannot initiate an upgrade
+  // immediately.
+  upgrade_mediums.wifi_lan = true;
+  client->SetUpgradeMediums(endpoint_id, upgrade_mediums);
+
+  Medium current_medium = channel->GetMedium();
+  if (current_medium != Medium::BLUETOOTH && current_medium != Medium::BLE &&
+      current_medium != Medium::BLE_L2CAP) {
+    return;
+  }
+  if (in_progress_upgrades_.contains(endpoint_id) ||
+      endpoints_in_upgrade_protocol_.contains(endpoint_id) ||
+      IsRoleSwitching(endpoint_id) || IsRoleSwitched(endpoint_id)) {
+    pending_wifi_lan_retry_endpoints_.insert(endpoint_id);
+    LOG(INFO) << "BwuManager deferred WIFI_LAN retry for endpoint "
+              << endpoint_id
+              << " while an upgrade or role switch is already active.";
+    return;
+  }
+  if (!tried_upgraded_endpoints_.contains(endpoint_id)) {
+    LOG(INFO) << "BwuManager updated upgrade mediums for endpoint "
+              << endpoint_id << " before initial upgrade has been requested.";
+    return;
+  }
+  CancelRetryUpgradeAlarm(endpoint_id);
+  retry_delays_.erase(endpoint_id);
+  if (has_existing_bwu_medium) {
+    RevertBwuMediumForEndpoint(
+        WrapInitiatorUpgradeServiceId(channel->GetServiceId()), endpoint_id);
+  }
+  LOG(INFO) << "BwuManager retrying upgrade for endpoint " << endpoint_id
+            << " after WIFI_LAN became available.";
+  InitializeLocalUpgradeForEndpoint(client, endpoint_id, channel.get(),
+                                    wifi_lan_handler, current_medium,
+                                    Medium::WIFI_LAN,
+                                    /*is_role_switched=*/false);
 }
 
 void BwuManager::RequestRoleSwitchForEndpoint(ClientProxy* client,
@@ -508,6 +593,31 @@ void BwuManager::OnIncomingFrame(OfflineFrame& frame,
                                  const std::string& endpoint_id,
                                  ClientProxy* client, Medium medium) {
   V1Frame::FrameType frame_type = parser::GetFrameType(frame);
+  if (frame_type == V1Frame::BANDWIDTH_UPGRADE_RETRY) {
+    if (!client->IsConnectedToEndpoint(endpoint_id) ||
+        !client->IsIncomingConnection(endpoint_id) ||
+        client->GetUpgradeMediums(endpoint_id).wifi_lan ||
+        !mediums_->GetWifiLan().IsAvailable()) {
+      return;
+    }
+    std::vector<Medium> supported_mediums =
+        parser::BandwidthUpgradeRetryMediumsToMediums(
+            frame.v1().bandwidth_upgrade_retry());
+    if (!absl::c_linear_search(supported_mediums, Medium::WIFI_LAN)) {
+      return;
+    }
+    {
+      absl::MutexLock lock(retry_enqueue_mutex_);
+      if (!queued_wifi_lan_retries_.insert(endpoint_id).second) {
+        return;
+      }
+    }
+    RunOnBwuManagerThread(
+        "bwu-on-retry-frame", [this, client, endpoint_id]() {
+          OnBandwidthUpgradeRetryFrame(client, endpoint_id);
+        });
+    return;
+  }
   if (frame_type != V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION) return;
 
   auto bwu_frame = frame.v1().bandwidth_upgrade_negotiation();
@@ -563,6 +673,8 @@ void BwuManager::OnEndpointDisconnect(
         retry_delays_.erase(endpoint_id);
         CancelRetryUpgradeAlarm(endpoint_id);
         successfully_upgraded_endpoints_.erase(endpoint_id);
+        tried_upgraded_endpoints_.erase(endpoint_id);
+        pending_wifi_lan_retry_endpoints_.erase(endpoint_id);
 
         // Note(nohle): I'm skeptical of the "<= 1", which seems like it should
         // be
@@ -1012,13 +1124,18 @@ void BwuManager::ProcessBwuPathAvailableEvent(
     return;
   }
   Medium current_bwu_medium = GetBwuMediumForEndpoint(endpoint_id);
-  if (current_bwu_medium == Medium::UNKNOWN_MEDIUM) {
+  if (current_bwu_medium == Medium::UNKNOWN_MEDIUM ||
+      (current_bwu_medium == Medium::BLUETOOTH &&
+       upgrade_medium == Medium::WIFI_LAN &&
+       (FeatureFlags::GetInstance().GetFlags().support_multiple_bwu_mediums ||
+        channel_manager_->GetConnectedEndpointsCount() <= 1))) {
     SetBwuMediumForEndpoint(endpoint_id, upgrade_medium);
   }
   // Check for the correct medium so we don't process an incorrect OfflineFrame.
   if (upgrade_medium != GetBwuMediumForEndpoint(endpoint_id)) {
     LOG(INFO) << "Medium not matching";
-    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info);
+    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info,
+                             /*revert_bwu_medium=*/false);
     return;
   }
 
@@ -1274,8 +1391,8 @@ BwuManager::ProcessBwuPathAvailableEventInternal(
 
 void BwuManager::RunUpgradeFailedProtocol(
     ClientProxy* client, const std::string& endpoint_id,
-    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo&
-        upgrade_path_info) {
+    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo& upgrade_path_info,
+    bool revert_bwu_medium) {
   LOG(INFO) << "RunUpgradeFailedProtocol for endpoint " << endpoint_id
             << " medium "
             << location::nearby::proto::connections::Medium_Name(
@@ -1314,7 +1431,8 @@ void BwuManager::RunUpgradeFailedProtocol(
   }
 
   // And lastly, clean up our medium since we failed to utilize it anyways.
-  if (GetBwuMediumForEndpoint(endpoint_id) != Medium::UNKNOWN_MEDIUM) {
+  if (revert_bwu_medium &&
+      GetBwuMediumForEndpoint(endpoint_id) != Medium::UNKNOWN_MEDIUM) {
     RevertBwuMediumForEndpoint(channel->GetServiceId(), endpoint_id);
   }
   in_progress_upgrades_.erase(endpoint_id);
@@ -1573,6 +1691,30 @@ void BwuManager::ProcessSafeToClosePriorChannelEvent(
   in_progress_upgrades_.erase(endpoint_id);
   endpoints_in_upgrade_protocol_.erase(endpoint_id);
   endpoint_role_switch_states_.erase(endpoint_id);
+
+  if (pending_wifi_lan_retry_endpoints_.erase(endpoint_id) > 0 &&
+      (medium == Medium::BLUETOOTH || medium == Medium::BLE ||
+       medium == Medium::BLE_L2CAP) &&
+      client->IsConnectedToEndpoint(endpoint_id) &&
+      client->IsIncomingConnection(endpoint_id)) {
+    BwuHandler* wifi_lan_handler = GetHandlerForMedium(Medium::WIFI_LAN);
+    const bool has_existing_bwu_medium =
+        GetBwuMediumForEndpoint(endpoint_id) != Medium::UNKNOWN_MEDIUM;
+    if (wifi_lan_handler != nullptr && mediums_->GetWifiLan().IsAvailable() &&
+        (!has_existing_bwu_medium ||
+         FeatureFlags::GetInstance().GetFlags().support_multiple_bwu_mediums ||
+         channel_manager_->GetConnectedEndpointsCount() <= 1)) {
+      if (has_existing_bwu_medium) {
+        RevertBwuMediumForEndpoint(
+            WrapInitiatorUpgradeServiceId(channel->GetServiceId()),
+            endpoint_id);
+      }
+      InitializeLocalUpgradeForEndpoint(client, endpoint_id, channel.get(),
+                                        wifi_lan_handler, medium,
+                                        Medium::WIFI_LAN,
+                                        /*is_role_switched=*/false);
+    }
+  }
 }
 
 void BwuManager::ProcessUpgradeFailureEvent(
@@ -1641,6 +1783,11 @@ void BwuManager::ProcessUpgradeFailureEvent(
     if (medium == last) {
       break;
     }
+  }
+  if (pending_wifi_lan_retry_endpoints_.erase(endpoint_id) > 0 &&
+      last != Medium::WIFI_LAN &&
+      !absl::c_linear_search(untried_mediums, Medium::WIFI_LAN)) {
+    untried_mediums.insert(untried_mediums.begin(), Medium::WIFI_LAN);
   }
 
   TryNextBestUpgradeMediums(client, endpoint_id, untried_mediums);

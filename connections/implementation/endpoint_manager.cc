@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
@@ -951,11 +952,15 @@ EndpointManager::NotifyFrameProcessorsOnEndpointDisconnect(
   barriers.reserve(frame_types.size());
 
   int valid = 0;
+  std::vector<FrameProcessor*> notified_processors;
+  notified_processors.reserve(frame_types.size());
   for (V1Frame::FrameType frame_type : frame_types) {
     ScopedFrameProcessor processor = AcquireFrameProcessor(frame_type);
     LOG(INFO) << "processor=" << processor.get()
               << "; frame type=" << V1Frame::FrameType_Name(frame_type);
-    if (processor) {
+    if (processor &&
+        !absl::c_linear_search(notified_processors, processor.get())) {
+      notified_processors.push_back(processor.get());
       valid++;
       auto barrier = std::make_shared<absl::Notification>();
       processor->OnEndpointDisconnect(client, service_id, endpoint_id, barrier,

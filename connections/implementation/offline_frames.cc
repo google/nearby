@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/strings/string_view.h"
 #include "connections/connection_options.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
@@ -38,6 +39,7 @@ namespace {
 using ExceptionOrOfflineFrame =
     ExceptionOr<::location::nearby::connections::OfflineFrame>;
 using ::location::nearby::connections::BandwidthUpgradeNegotiationFrame;
+using ::location::nearby::connections::BandwidthUpgradeRetryFrame;
 using ::location::nearby::connections::ConnectionRequestFrame;
 using ::location::nearby::connections::ConnectionResponseFrame;
 using ::location::nearby::connections::KeepAliveFrame;
@@ -47,6 +49,40 @@ using ::location::nearby::connections::OfflineFrame;
 using ::location::nearby::connections::OsInfo;
 using ::location::nearby::connections::PayloadTransferFrame;
 using ::location::nearby::connections::V1Frame;
+
+Medium BandwidthUpgradeRetryMediumToMedium(
+    BandwidthUpgradeRetryFrame::Medium medium) {
+  switch (medium) {
+    case BandwidthUpgradeRetryFrame::BLUETOOTH:
+      return Medium::BLUETOOTH;
+    case BandwidthUpgradeRetryFrame::WIFI_HOTSPOT:
+      return Medium::WIFI_HOTSPOT;
+    case BandwidthUpgradeRetryFrame::BLE:
+      return Medium::BLE;
+    case BandwidthUpgradeRetryFrame::BLE_L2CAP:
+      return Medium::BLE_L2CAP;
+    case BandwidthUpgradeRetryFrame::WIFI_LAN:
+      return Medium::WIFI_LAN;
+    case BandwidthUpgradeRetryFrame::WIFI_AWARE:
+      return Medium::WIFI_AWARE;
+    case BandwidthUpgradeRetryFrame::WIFI_AWARE_R4:
+      return Medium::WIFI_AWARE_R4;
+    case BandwidthUpgradeRetryFrame::NFC:
+      return Medium::NFC;
+    case BandwidthUpgradeRetryFrame::WIFI_DIRECT:
+      return Medium::WIFI_DIRECT;
+    case BandwidthUpgradeRetryFrame::WEB_RTC:
+      return Medium::WEB_RTC;
+    case BandwidthUpgradeRetryFrame::WEB_RTC_NON_CELLULAR:
+      return Medium::WEB_RTC_NON_CELLULAR;
+    case BandwidthUpgradeRetryFrame::USB:
+      return Medium::USB;
+    case BandwidthUpgradeRetryFrame::AWDL:
+      return Medium::AWDL;
+    default:
+      return Medium::UNKNOWN_MEDIUM;
+  }
+}
 
 }  // namespace
 
@@ -747,6 +783,19 @@ std::vector<Medium> ConnectionRequestMediumsToMediums(
   for (const auto& int_medium : frame.mediums()) {
     result.push_back(ConnectionRequestMediumToMedium(
         static_cast<ConnectionRequestFrame::Medium>(int_medium)));
+  }
+  return result;
+}
+
+std::vector<Medium> BandwidthUpgradeRetryMediumsToMediums(
+    const BandwidthUpgradeRetryFrame& frame) {
+  std::vector<Medium> result;
+  for (int int_medium : frame.supported_medium()) {
+    Medium medium = BandwidthUpgradeRetryMediumToMedium(
+        static_cast<BandwidthUpgradeRetryFrame::Medium>(int_medium));
+    if (!absl::c_linear_search(result, medium)) {
+      result.push_back(medium);
+    }
   }
   return result;
 }

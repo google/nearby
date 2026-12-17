@@ -132,6 +132,10 @@ Medium ConnectionRequestMediumToMedium(
 std::vector<Medium> ConnectionRequestMediumsToMediums(
     const location::nearby::connections::ConnectionRequestFrame&
         connection_request_frame);
+// Returns the deduplicated list of supported mediums in order.
+std::vector<Medium> BandwidthUpgradeRetryMediumsToMediums(
+    const location::nearby::connections::BandwidthUpgradeRetryFrame&
+        bandwidth_upgrade_retry_frame);
 MediumMetadata::WifiDirectAuthType WFDAuthTypeToMediumMetadataWFDAuthType(
     WifiDirectAuthType wifi_direct_auth_type);
 WifiDirectAuthType MediumMetadataWFDAuthTypeToWFDAuthType(
