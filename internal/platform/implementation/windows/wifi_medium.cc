@@ -28,7 +28,9 @@ using ::nearby::windows::ScopedWlanMemory;
 
 WifiMedium::WifiMedium() { InitCapability(); }
 
-bool WifiMedium::IsInterfaceValid() const { return wifi_interface_valid_; }
+bool WifiMedium::IsInterfaceValid() const {
+  return WlanClient::IsWifiRadioReady();
+}
 
 void WifiMedium::InitCapability() {
   wifi_capability_.supports_5_ghz = false;
@@ -42,7 +44,6 @@ void WifiMedium::InitCapability() {
       wlan_client.GetInterfaceInfos();
   for (const auto& interface_info : interface_infos) {
     ScopedWlanMemory<WLAN_INTERFACE_CAPABILITY> intf_capability;
-    wifi_interface_valid_ = true;
     if (WlanGetInterfaceCapability(
             wlan_client.GetHandle(), &interface_info.guid, nullptr,
             intf_capability.OutParam()) != ERROR_SUCCESS) {

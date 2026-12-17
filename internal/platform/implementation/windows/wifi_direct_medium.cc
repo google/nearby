@@ -38,6 +38,7 @@
 #include "internal/platform/implementation/windows/device_info.h"
 #include "internal/platform/implementation/windows/socket_address.h"
 #include "internal/platform/implementation/windows/wifi_direct.h"
+#include "internal/platform/implementation/windows/wlan_client.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/wifi_credential.h"
 #include "winrt/base.h"
@@ -218,7 +219,9 @@ WifiDirectMedium::~WifiDirectMedium() {
   DisconnectWifiDirect();
 }
 
-bool WifiDirectMedium::IsInterfaceValid() const { return is_interface_valid_; }
+bool WifiDirectMedium::IsInterfaceValid() const {
+  return is_interface_valid_ && WlanClient::IsWifiRadioReady();
+}
 
 bool WifiDirectMedium::IsGOSupported() const {
   // Windows Wi-Fi Direct GO is disabled by default due to WinRT SDK stability
@@ -227,7 +230,9 @@ bool WifiDirectMedium::IsGOSupported() const {
   return false;
 }
 
-bool WifiDirectMedium::IsGCSupported() const { return is_interface_valid_; }
+bool WifiDirectMedium::IsGCSupported() const {
+  return is_interface_valid_ && WlanClient::IsWifiRadioReady();
+}
 
 // Discoverer connects to server socket
 std::unique_ptr<api::WifiDirectSocket> WifiDirectMedium::ConnectToService(

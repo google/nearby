@@ -594,6 +594,7 @@ cc_library(
         ":network_info",
         ":socket_address",
         ":types",
+        ":wlan_client",
         "//internal/flags:nearby_flags",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
