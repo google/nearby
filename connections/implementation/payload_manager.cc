@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-#include "absl/functional/any_invocable.h"
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -85,14 +85,15 @@ PayloadManager::~PayloadManager() {
 
   absl::Notification stop_notification;
   // Clear our tracked pending payloads.
-  RunOnStatusUpdateThread(
-      "~payload-manager", [this, &stop_notification]() {
-        VLOG(1) << "PayloadManager: stop tracking payloads; self=" << this;
-        incoming_payload_manager_.StopTrackingAllPayloads();
-        outgoing_payload_manager_.StopTrackingAllPayloads();
-        stop_notification.Notify();
-      });
-  stop_notification.WaitForNotification();
+  if (payload_status_update_executor_.Execute(
+          "~payload-manager", [this, &stop_notification]() {
+            VLOG(1) << "PayloadManager: stop tracking payloads; self=" << this;
+            incoming_payload_manager_.StopTrackingAllPayloads();
+            outgoing_payload_manager_.StopTrackingAllPayloads();
+            stop_notification.Notify();
+          })) {
+    stop_notification.WaitForNotification();
+  }
 
   VLOG(1) << "PayloadManager: turn down notification executor; self=" << this;
   // Stop all the ongoing Runnables (as gracefully as possible).
@@ -116,13 +117,25 @@ Status PayloadManager::CancelPayload(ClientProxy* client,
   if (incoming_payload_manager_.CancelPayload(payload_id)) {
     return {Status::kSuccess};
   }
-  if (outgoing_payload_manager_.CancelPayload(payload_id)) {
+  if (outgoing_payload_manager_.CancelPayload(client->GetClientId(),
+                                              payload_id)) {
     return {Status::kSuccess};
   }
 
   VLOG(1) << "Client requested cancel for unknown payload_id=" << payload_id
           << ", ignoring.";
   return {Status::kPayloadUnknown};
+}
+
+void PayloadManager::CancelPayloadsForClient(ClientProxy* absl_nonnull client) {
+  outgoing_payload_manager_.CancelPayloadsForClientAndWait(
+      client->GetClientId());
+  absl::Notification status_updates_drained;
+  if (payload_status_update_executor_.Execute(
+          "flush-payload-status-updates",
+          [&status_updates_drained]() { status_updates_drained.Notify(); })) {
+    status_updates_drained.WaitForNotification();
+  }
 }
 
 // @EndpointManagerDataPool
@@ -172,44 +185,45 @@ void PayloadManager::OnEndpointDisconnect(
     barrier->Notify();
     return;
   }
-  RunOnStatusUpdateThread(
-      "payload-manager-on-disconnect",
-      [this, client, endpoint_id, barrier = std::move(barrier),
-       reason]() {
-        // Iterate through all our payloads and look for payloads associated
-        // with this endpoint.
-        PayloadStatus payload_status;
-        OperationResultCode operation_result_code;
-        switch (reason) {
-          case location::nearby::proto::connections::DisconnectionReason::
-              LOCAL_DISCONNECTION:
-            payload_status = PayloadStatus::LOCAL_CLIENT_DISCONNECTION;
-            operation_result_code =
-                OperationResultCode::CLIENT_CANCELLATION_LOCAL_DISCONNECT;
-            break;
-          case location::nearby::proto::connections::DisconnectionReason::
-              REMOTE_DISCONNECTION:
-            payload_status = PayloadStatus::REMOTE_CLIENT_DISCONNECTION;
-            operation_result_code =
-                OperationResultCode::CLIENT_CANCELLATION_REMOTE_DISCONNECT;
-            break;
-          case location::nearby::proto::connections::DisconnectionReason::
-              IO_ERROR:
-          default:
-            payload_status = PayloadStatus::ENDPOINT_IO_ERROR;
-            operation_result_code =
-                AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
-                    client->GetConnectedMedium(endpoint_id));
-            break;
-        }
+  if (!payload_status_update_executor_.Execute(
+          "payload-manager-on-disconnect",
+          [this, client, endpoint_id, barrier, reason]() {
+            // Iterate through all our payloads and look for payloads associated
+            // with this endpoint.
+            PayloadStatus payload_status;
+            OperationResultCode operation_result_code;
+            switch (reason) {
+              case location::nearby::proto::connections::DisconnectionReason::
+                  LOCAL_DISCONNECTION:
+                payload_status = PayloadStatus::LOCAL_CLIENT_DISCONNECTION;
+                operation_result_code =
+                    OperationResultCode::CLIENT_CANCELLATION_LOCAL_DISCONNECT;
+                break;
+              case location::nearby::proto::connections::DisconnectionReason::
+                  REMOTE_DISCONNECTION:
+                payload_status = PayloadStatus::REMOTE_CLIENT_DISCONNECTION;
+                operation_result_code =
+                    OperationResultCode::CLIENT_CANCELLATION_REMOTE_DISCONNECT;
+                break;
+              case location::nearby::proto::connections::DisconnectionReason::
+                  IO_ERROR:
+              default:
+                payload_status = PayloadStatus::ENDPOINT_IO_ERROR;
+                operation_result_code =
+                    AnalyticsRecorder::GetChannelIoErrorResultCodeFromMedium(
+                        client->GetConnectedMedium(endpoint_id));
+                break;
+            }
 
-        incoming_payload_manager_.OnEndpointDisconnect(
-            client, endpoint_id, payload_status, operation_result_code);
-        outgoing_payload_manager_.OnEndpointDisconnect(
-            client, endpoint_id, payload_status, operation_result_code);
+            incoming_payload_manager_.OnEndpointDisconnect(
+                client, endpoint_id, payload_status, operation_result_code);
+            outgoing_payload_manager_.OnEndpointDisconnect(
+                client, endpoint_id, payload_status, operation_result_code);
 
-        barrier->Notify();
-      });
+            barrier->Notify();
+          })) {
+    barrier->Notify();
+  }
 }
 
 // @EndpointManagerDataPool
@@ -233,11 +247,6 @@ void PayloadManager::ProcessControlPacket(
 void PayloadManager::SetCustomSavePath(ClientProxy* client,
                                        const std::string& path) {
   incoming_payload_manager_.SetCustomSavePath(client, path);
-}
-
-void PayloadManager::RunOnStatusUpdateThread(
-    const std::string& name, absl::AnyInvocable<void()> runnable) {
-  payload_status_update_executor_.Execute(name, std::move(runnable));
 }
 
 }  // namespace nearby::connections
