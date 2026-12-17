@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,6 +63,9 @@ void NetworkInfo::AddIpUnicastAddresses(
             << net_interface.ipv6_addresses.size() << " v6 addresses.";
 }
 
+NetworkInfo::NetworkInfo(NetworkApi network_api)
+    : network_api_(std::move(network_api)) {}
+
 NetworkInfo& NetworkInfo::GetNetworkInfo() {
   static absl::NoDestructor<NetworkInfo> kNetworkInfo;
   return *kNetworkInfo;
@@ -72,10 +76,14 @@ void NetworkInfo::GetWifiLuids(std::vector<ULONG64>& wifi_luids) {
   if (!wifi_luids.empty()) {
     return;
   }
-  if (!wlan_client_.Initialize()) {
-    return;
+  std::vector<WlanClient::InterfaceInfo> wlan_interfaces;
+  {
+    absl::MutexLock lock(wlan_mutex_);
+    if (!wlan_client_.Initialize()) {
+      return;
+    }
+    wlan_interfaces = wlan_client_.GetInterfaceInfos();
   }
-  auto wlan_interfaces = wlan_client_.GetInterfaceInfos();
   for (const auto& wlan_interface : wlan_interfaces) {
     NET_LUID luid;
     if (ConvertInterfaceGuidToLuid(&wlan_interface.guid, &luid) == NO_ERROR) {
@@ -85,26 +93,46 @@ void NetworkInfo::GetWifiLuids(std::vector<ULONG64>& wifi_luids) {
 }
 
 bool NetworkInfo::Refresh() {
-  static constexpr int kDefaultBufferSize = 15 * 1024;  // default to 15K buffer
-  static constexpr int kMaxBufferSize =
-      45 * 1024;  // Try to increase buffer 2 times.
+  if (!network_api_.allocate_buffer || !network_api_.get_adapters_addresses) {
+    LOG(ERROR) << "NetworkApi callbacks must be non-null.";
+    return false;
+  }
+  static constexpr ULONG kDefaultBufferSize =
+      15 * 1024;  // default to 15K buffer
+  static constexpr ULONG kMaxBufferSize =
+      256 * 1024;  // Cap buffer size to 256K.
+  static constexpr int kMaxAttempts = 3;
   static constexpr ULONG kDefaultFlags =
       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
       GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
-  ULONG buffer_size = 0;
-  // A string to own the memory for IP_ADAPTER_ADDRESSES.
-  std::string address_buffer;
+  ULONG buffer_size = kDefaultBufferSize;
+  std::unique_ptr<uint8_t[]> address_buffer;
   ULONG error_code = ERROR_NO_DATA;
   IP_ADAPTER_ADDRESSES* addresses = nullptr;
+  int attempts = 0;
   do {
-    buffer_size += kDefaultBufferSize;
-    address_buffer.reserve(buffer_size);
-    addresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(address_buffer.data());
-    error_code =
-        ::GetAdaptersAddresses(AF_UNSPEC, kDefaultFlags, /*reserved=*/nullptr,
-                               addresses, &buffer_size);
-  } while (error_code == ERROR_BUFFER_OVERFLOW &&
-           buffer_size <= kMaxBufferSize);
+    if (buffer_size == 0 || buffer_size > kMaxBufferSize) {
+      LOG(ERROR) << "Invalid adapter addresses buffer size: " << buffer_size;
+      return false;
+    }
+    // Release the previous buffer before allocating a larger one to avoid
+    // holding both in memory simultaneously.
+    address_buffer.reset();
+    address_buffer = network_api_.allocate_buffer(buffer_size);
+    if (address_buffer == nullptr) {
+      LOG(ERROR) << "Failed to allocate " << buffer_size
+                 << " bytes for adapter addresses.";
+      return false;
+    }
+    addresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(address_buffer.get());
+    error_code = network_api_.get_adapters_addresses(
+        AF_UNSPEC, kDefaultFlags, /*reserved=*/nullptr, addresses,
+        &buffer_size);
+    ++attempts;
+    // Even though `buffer_size` is updated with the required size on
+    // `ERROR_BUFFER_OVERFLOW`, network conditions may change between calls and
+    // require a larger buffer, so try up to `kMaxAttempts` times.
+  } while (error_code == ERROR_BUFFER_OVERFLOW && attempts < kMaxAttempts);
   if (error_code != ERROR_NO_DATA && error_code != NO_ERROR) {
     LOG(ERROR) << "Cannot get adapter addresses. Error code: " << error_code;
     return false;

@@ -986,7 +986,9 @@ cc_test(
     ],
     deps = [
         ":network_info",
-        "//sharing/internal/impl/windows:platform_windows_libs",
+        ":types",
+        "//internal/platform:logging",
+        "//sharing/internal/impl/windows:platform_windows_libs",  # buildcleaner: keep
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
     ],

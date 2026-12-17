@@ -22,7 +22,11 @@
 #include <iphlpapi.h>
 // clang-format on
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <new>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -53,6 +57,25 @@ class NetworkInfo {
     std::vector<SocketAddress> ipv6_addresses;
   };
 
+  // Dependency-injection hooks for testing `Refresh()`. Callers must keep both
+  // callbacks non-null.
+  struct NetworkApi {
+    std::function<ULONG(ULONG family, ULONG flags, PVOID reserved,
+                        IP_ADAPTER_ADDRESSES* adapter_addresses,
+                        PULONG size_pointer)>
+        get_adapters_addresses = ::GetAdaptersAddresses;
+    std::function<std::unique_ptr<uint8_t[]>(size_t size)> allocate_buffer =
+        [](size_t size) {
+          // `new (std::nothrow) uint8_t[]` avoids throwing `std::bad_alloc`
+          // and skips zero-initializing every byte (unlike
+          // `std::string::resize()` or `std::vector::resize()`).
+          return std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[size]);
+        };
+  };
+
+  NetworkInfo() = default;
+  explicit NetworkInfo(NetworkApi network_api);
+
   // Returns the singleton instance of this class.
   static NetworkInfo& GetNetworkInfo();
 
@@ -74,9 +97,12 @@ class NetworkInfo {
 
   // Lazily initializes the list of wlan interface LUIDs.  If `wifi_luids` is
   // not empty, it is assumed to be populated already.
-  void GetWifiLuids(std::vector<ULONG64>& wifi_luids);
+  void GetWifiLuids(std::vector<ULONG64>& wifi_luids)
+      ABSL_LOCKS_EXCLUDED(wlan_mutex_);
 
-  WlanClient wlan_client_;
+  const NetworkApi network_api_;
+  absl::Mutex wlan_mutex_;
+  WlanClient wlan_client_ ABSL_GUARDED_BY(wlan_mutex_);
   mutable absl::Mutex mutex_;
   std::vector<InterfaceInfo> interfaces_ ABSL_GUARDED_BY(mutex_);
 };
