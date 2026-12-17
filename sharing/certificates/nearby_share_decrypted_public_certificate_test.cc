@@ -16,13 +16,14 @@
 
 #include <stdint.h>
 
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "sharing/certificates/common.h"
 #include "sharing/certificates/constants.h"
 #include "sharing/certificates/nearby_share_encrypted_metadata_key.h"
 #include "sharing/certificates/test_util.h"
@@ -56,9 +57,9 @@ TEST(NearbyShareDecryptedPublicCertificateTest, Decrypt) {
       NearbyShareDecryptedPublicCertificate::DecryptPublicCertificate(
           proto_cert, GetNearbyShareTestEncryptedMetadataKey());
   EXPECT_TRUE(cert);
-  EXPECT_EQ(FromJavaTime(proto_cert.start_time().seconds() * 1000),
+  EXPECT_EQ(absl::FromUnixSeconds(proto_cert.start_time().seconds()),
             cert->not_before());
-  EXPECT_EQ(FromJavaTime(proto_cert.end_time().seconds() * 1000),
+  EXPECT_EQ(absl::FromUnixSeconds(proto_cert.end_time().seconds()),
             cert->not_after());
   EXPECT_EQ(std::vector<uint8_t>(proto_cert.secret_id().begin(),
                                  proto_cert.secret_id().end()),
@@ -99,6 +100,42 @@ TEST(NearbyShareDecryptedPublicCertificateTest, Decrypt_InvalidDataFailure) {
                                              1);
   EXPECT_FALSE(NearbyShareDecryptedPublicCertificate::DecryptPublicCertificate(
       proto_cert, GetNearbyShareTestEncryptedMetadataKey()));
+}
+
+TEST(NearbyShareDecryptedPublicCertificateTest,
+     DecryptExtremeTimestampOverflowRejectedWithoutOverflow) {
+  PublicCertificate proto_cert =
+      GetNearbyShareTestPublicCertificate(kTestPublicCertificateVisibility);
+  proto_cert.mutable_start_time()->set_seconds(
+      std::numeric_limits<int64_t>::max());
+  proto_cert.mutable_end_time()->set_seconds(
+      std::numeric_limits<int64_t>::min());
+  EXPECT_FALSE(NearbyShareDecryptedPublicCertificate::DecryptPublicCertificate(
+      proto_cert, GetNearbyShareTestEncryptedMetadataKey()));
+
+  proto_cert.mutable_end_time()->set_seconds(
+      std::numeric_limits<int64_t>::max());
+  EXPECT_FALSE(NearbyShareDecryptedPublicCertificate::DecryptPublicCertificate(
+      proto_cert, GetNearbyShareTestEncryptedMetadataKey()));
+}
+
+TEST(NearbyShareDecryptedPublicCertificateTest,
+     DecryptMinAndMaxInt64TimestampsValid) {
+  PublicCertificate proto_cert =
+      GetNearbyShareTestPublicCertificate(kTestPublicCertificateVisibility);
+  proto_cert.mutable_start_time()->set_seconds(
+      std::numeric_limits<int64_t>::min());
+  proto_cert.mutable_end_time()->set_seconds(
+      std::numeric_limits<int64_t>::max());
+
+  std::optional<NearbyShareDecryptedPublicCertificate> cert =
+      NearbyShareDecryptedPublicCertificate::DecryptPublicCertificate(
+          proto_cert, GetNearbyShareTestEncryptedMetadataKey());
+  ASSERT_TRUE(cert);
+  EXPECT_EQ(cert->not_before(),
+            absl::FromUnixSeconds(std::numeric_limits<int64_t>::min()));
+  EXPECT_EQ(cert->not_after(),
+            absl::FromUnixSeconds(std::numeric_limits<int64_t>::max()));
 }
 
 TEST(NearbyShareDecryptedPublicCertificateTest, Verify) {

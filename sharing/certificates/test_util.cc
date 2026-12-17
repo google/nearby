@@ -224,7 +224,8 @@ GetNearbyShareTestEncryptedMetadataKey() {
 }
 
 absl::Time GetNearbyShareTestNotBefore() {
-  static const absl::Time not_before = FromJavaTime(kTestNotBeforeMillis);
+  static const absl::Time not_before =
+      absl::FromUnixMillis(kTestNotBeforeMillis);
   return not_before;
 }
 
