@@ -26,6 +26,7 @@
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -49,7 +50,7 @@ WifiLanMdns::~WifiLanMdns() {
 }
 
 bool WifiLanMdns::StartMdnsService(
-    const std::string& service_name, const std::string& service_type, int port,
+    absl::string_view service_name, absl::string_view service_type, int port,
     const absl::flat_hash_map<std::string, std::string>& text_records) {
   absl::MutexLock lock(mutex_);
   LOG(INFO) << "StartMdnsService: " << service_name << " " << service_type

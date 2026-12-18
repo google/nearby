@@ -44,7 +44,7 @@
 #include "internal/platform/implementation/windows/nearby_client_socket.h"
 #include "internal/platform/implementation/windows/nearby_server_socket.h"
 #include "internal/platform/implementation/windows/socket_address.h"
-#include "internal/platform/implementation/windows/wifi_lan_mdns.h"
+#include "internal/platform/implementation/windows/wifi_lan_mdns_interface.h"
 #include "internal/platform/input_stream.h"
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/output_stream.h"
@@ -146,6 +146,7 @@ class WifiLanServerSocket : public api::WifiLanServerSocket {
 // Container of operations that can be performed over the WifiLan medium.
 class WifiLanMedium : public api::WifiLanMedium {
  public:
+  WifiLanMedium();
   ~WifiLanMedium() override = default;
 
   // Check if a network connection to a primary router exist.
@@ -273,7 +274,7 @@ class WifiLanMedium : public api::WifiLanMedium {
   std::string service_name_;
 
   // mDNS service
-  WifiLanMdns wifi_lan_mdns_;
+  absl_nonnull std::unique_ptr<WifiLanMdnsInterface> wifi_lan_mdns_;
 
   // Keep the server sockets listener pointer
   absl::flat_hash_map<int /* port number of the WifiLanServerSocket*/,

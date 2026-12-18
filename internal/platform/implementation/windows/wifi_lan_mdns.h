@@ -25,23 +25,24 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "internal/platform/implementation/windows/wifi_lan_mdns_interface.h"
 
 namespace nearby::windows {
 
-class WifiLanMdns {
+class WifiLanMdns : public WifiLanMdnsInterface {
  public:
   WifiLanMdns() = default;
-  ~WifiLanMdns();
+  ~WifiLanMdns() override;
 
   bool StartMdnsService(
-      const std::string& service_name, const std::string& service_type,
-      int port,
+      absl::string_view service_name, absl::string_view service_type, int port,
       const absl::flat_hash_map<std::string, std::string>& text_records)
-      ABSL_LOCKS_EXCLUDED(mutex_);
+      override ABSL_LOCKS_EXCLUDED(mutex_);
 
-  bool StopMdnsService() ABSL_LOCKS_EXCLUDED(mutex_);
+  bool StopMdnsService() override ABSL_LOCKS_EXCLUDED(mutex_);
 
   void NotifyStatusUpdated(DWORD status);
 

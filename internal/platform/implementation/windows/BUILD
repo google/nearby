@@ -675,6 +675,7 @@ cc_library(
     hdrs = [
         "wifi_lan.h",
         "wifi_lan_mdns.h",
+        "wifi_lan_mdns_interface.h",
     ],
     copts = ["-D_WIN32_WINNT=_WIN32_WINNT_WIN10 -DWINVER=_WIN32_WINNT_WIN10"],
     linkopts = [
