@@ -87,9 +87,6 @@ constexpr auto kEnableConflictBanner =
 // When true, enables use of Flutter hooks.
 constexpr auto kEnableFlutterHooks =
     flags::Flag<bool>(kConfigPackage, "45720206", false);
-// When true, enables the mini pulse animation.
-constexpr auto kEnableMiniPulse =
-    flags::Flag<bool>(kConfigPackage, "45724244", false);
 // When true, enables notifications implemented in native code.
 constexpr auto kEnableNativeNotifications =
     flags::Flag<bool>(kConfigPackage, "45743135", false);
@@ -109,7 +106,6 @@ inline absl::btree_map<int, const flags::Flag<bool>&> GetBoolFlags() {
       {45662570, kEnableBetaLabel},
       {45661130, kEnableConflictBanner},
       {45720206, kEnableFlutterHooks},
-      {45724244, kEnableMiniPulse},
       {45743135, kEnableNativeNotifications},
   };
 }
