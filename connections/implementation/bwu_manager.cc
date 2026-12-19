@@ -41,13 +41,14 @@
 #include "connections/strategy.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/runnable.h"
+#include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby {
@@ -215,7 +216,7 @@ void BwuManager::Shutdown() {
     channel->Close(DisconnectionReason::SHUTDOWN);
   }
 
-  CancelAllRetryUpgradeAlarms();
+  CancelAllRetryUpgradeTimers();
   medium_ = Medium::UNKNOWN_MEDIUM;
   endpoint_id_to_bwu_medium_.clear();
   endpoint_role_switch_states_.clear();
@@ -230,10 +231,6 @@ void BwuManager::Shutdown() {
   LOG(INFO) << "BwuManager has shut down.";
 }
 
-void BwuManager::MakeSingleThreadedForTesting() {
-  is_single_threaded_for_testing_ = true;
-}
-
 void BwuManager::InvokeOnIncomingConnectionForTesting(
     ClientProxy* client,
     std::unique_ptr<BwuHandler::IncomingSocketConnection> mutable_connection) {
@@ -241,7 +238,6 @@ void BwuManager::InvokeOnIncomingConnectionForTesting(
 }
 
 void BwuManager::ShutdownExecutors() {
-  alarm_executor_.Shutdown();
   serial_executor_.Shutdown();
 }
 
@@ -266,6 +262,7 @@ void BwuManager::InitiateBwuForEndpoint(ClientProxy* client,
 
   RunOnBwuManagerThread("bwu-init", [this, client, endpoint_id, proposed_medium,
                                      allow_role_switch]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
     LOG(INFO) << "InitiateBwuForEndpoint for endpoint " << endpoint_id
               << " with medium "
               << location::nearby::proto::connections::Medium_Name(
@@ -301,7 +298,7 @@ void BwuManager::InitiateBwuForEndpoint(ClientProxy* client,
       return;
     }
 
-    CancelRetryUpgradeAlarm(endpoint_id);
+    CancelRetryUpgradeTimer(endpoint_id);
 
     auto channel = channel_manager_->GetChannelForEndpoint(endpoint_id);
     Medium channel_medium =
@@ -544,6 +541,7 @@ void BwuManager::OnEndpointDisconnect(
       "bwu-on-endpoint-disconnect",
       [this, client, service_id, endpoint_id,
        barrier = std::move(barrier)]() {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
         Medium medium = GetBwuMediumForEndpoint(endpoint_id);
         BwuHandler* handler = GetHandlerForMedium(medium);
         if (handler) {
@@ -561,7 +559,7 @@ void BwuManager::OnEndpointDisconnect(
         endpoints_in_upgrade_protocol_.erase(endpoint_id);
         endpoint_role_switch_states_.erase(endpoint_id);
         retry_delays_.erase(endpoint_id);
-        CancelRetryUpgradeAlarm(endpoint_id);
+        CancelRetryUpgradeTimer(endpoint_id);
         successfully_upgraded_endpoints_.erase(endpoint_id);
 
         // Note(nohle): I'm skeptical of the "<= 1", which seems like it should
@@ -631,11 +629,17 @@ void BwuManager::RevertBwuMediumForEndpoint(const std::string& service_id,
 }
 
 bool BwuManager::IsUpgradeOngoing(const std::string& endpoint_id) {
+  bool is_ongoing = false;
   absl::Notification notification;
   RunOnBwuManagerThread("is_upgrade_ongoing",
-                        [&notification]() { notification.Notify(); });
+                        [this, &endpoint_id, &is_ongoing, &notification]() {
+                          NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+                          is_ongoing =
+                              in_progress_upgrades_.contains(endpoint_id);
+                          notification.Notify();
+                        });
   notification.WaitForNotification();
-  return in_progress_upgrades_.contains(endpoint_id);
+  return is_ongoing;
 }
 
 Medium BwuManager::GetBwuMediumForEndpoint(
@@ -745,6 +749,7 @@ void BwuManager::OnIncomingConnection(
   RunOnBwuManagerThread(
       "bwu-on-incoming-connection",
       [this, client, connection = std::move(mutable_connection)]() {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
         absl::Time connection_attempt_start_time =
             SystemClock::ElapsedRealtime();
         EndpointChannel* channel = connection->channel.get();
@@ -810,7 +815,7 @@ void BwuManager::OnIncomingConnection(
           channel->Close();
           return;
         }
-        CancelRetryUpgradeAlarm(endpoint_id);
+        CancelRetryUpgradeTimer(endpoint_id);
         if (mapped_client == nullptr) {
           // This was never a fully EstablishedConnection, no need to provide a
           // closure reason.
@@ -863,11 +868,6 @@ void BwuManager::OnIncomingConnection(
 
 void BwuManager::RunOnBwuManagerThread(const std::string& name,
                                        Runnable runnable) {
-  if (is_single_threaded_for_testing_) {
-    runnable();
-    return;
-  }
-
   serial_executor_.Execute(name, std::move(runnable));
 }
 
@@ -1649,6 +1649,7 @@ void BwuManager::ProcessUpgradeFailureEvent(
 void BwuManager::TryNextBestUpgradeMediums(
     ClientProxy* client, const std::string& endpoint_id,
     std::vector<Medium> upgrade_mediums) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   Medium next_medium =
       ChooseBestUpgradeMedium(client, endpoint_id, upgrade_mediums);
   LOG(INFO) << "Try Next Best Medium for endpoint " << endpoint_id
@@ -1835,25 +1836,21 @@ Medium BwuManager::ChooseBestUpgradeMedium(
 
 void BwuManager::RetryUpgradesAfterDelay(ClientProxy* client,
                                          const std::string& endpoint_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   absl::Duration delay = CalculateNextRetryDelay(endpoint_id);
-  CancelRetryUpgradeAlarm(endpoint_id);
-  auto alarm = std::make_unique<CancelableAlarm>(
-      "BWU alarm",
-      [this, client, endpoint_id]() {
-        RunOnBwuManagerThread(
-            "bwu-retry-upgrade", [this, client, endpoint_id]() {
-              if (!client->IsConnectedToEndpoint(endpoint_id)) {
-                return;
-              }
-              TryNextBestUpgradeMediums(
-                  client, endpoint_id,
-                  client->GetUpgradeMediums(endpoint_id).GetMediums(true));
-            });
-      },
-      delay, &alarm_executor_);
-
-  retry_upgrade_alarms_.emplace(endpoint_id,
-                                std::make_pair(std::move(alarm), delay));
+  CancelRetryUpgradeTimer(endpoint_id);
+  retry_upgrade_timers_.emplace(
+      endpoint_id,
+      std::make_unique<ThreadTimer>(
+          serial_executor_, "BWU timer", delay, [this, client, endpoint_id]() {
+            NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+            if (!client->IsConnectedToEndpoint(endpoint_id)) {
+              return;
+            }
+            TryNextBestUpgradeMediums(
+                client, endpoint_id,
+                client->GetUpgradeMediums(endpoint_id).GetMediums(true));
+          }));
   retry_delays_[endpoint_id] = delay;
   LOG(INFO) << "Retry bandwidth upgrade after " << absl::FormatDuration(delay);
 }
@@ -2083,6 +2080,7 @@ location::nearby::connections::OsInfo BwuManager::GetLocalOsInfo(
 
 absl::Duration BwuManager::CalculateNextRetryDelay(
     const std::string& endpoint_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   auto item = retry_delays_.find(endpoint_id);
   auto initial_delay = config_.bandwidth_upgrade_retry_delay;
   if (item == retry_delays_.end()) return initial_delay;
@@ -2099,23 +2097,18 @@ absl::Duration BwuManager::CalculateNextRetryDelay(
   return std::min(delay, config_.bandwidth_upgrade_retry_max_delay);
 }
 
-void BwuManager::CancelRetryUpgradeAlarm(const std::string& endpoint_id) {
-  LOG(INFO) << "CancelRetryUpgradeAlarm for endpoint " << endpoint_id;
-  auto item = retry_upgrade_alarms_.extract(endpoint_id);
-  if (item.empty()) return;
-  auto& pair = item.mapped();
-  pair.first->Cancel();
+void BwuManager::CancelRetryUpgradeTimer(const std::string& endpoint_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  LOG(INFO) << "CancelRetryUpgradeTimer for endpoint " << endpoint_id;
+  retry_upgrade_timers_.erase(endpoint_id);
 }
 
-void BwuManager::CancelAllRetryUpgradeAlarms() {
-  LOG(INFO) << "CancelAllRetryUpgradeAlarms invoked";
-  for (auto& item : retry_upgrade_alarms_) {
-    const std::string& endpoint_id = item.first;
-    CancelableAlarm* cancellable_alarm = item.second.first.get();
-    LOG(INFO) << "CancelRetryUpgradeAlarm for endpoint " << endpoint_id;
-    cancellable_alarm->Cancel();
+void BwuManager::CancelAllRetryUpgradeTimers() {
+  LOG(INFO) << "CancelAllRetryUpgradeTimers invoked";
+  for (const auto& [endpoint_id, unused_timer] : retry_upgrade_timers_) {
+    LOG(INFO) << "CancelRetryUpgradeTimer for endpoint " << endpoint_id;
   }
-  retry_upgrade_alarms_.clear();
+  retry_upgrade_timers_.clear();
   retry_delays_.clear();
 }
 
