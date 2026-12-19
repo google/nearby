@@ -48,7 +48,6 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/borrowable.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
@@ -58,6 +57,8 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/os_name.h"
 #include "internal/platform/runnable.h"
+#include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 #include "internal/platform/uuid.h"
 
 namespace nearby {
@@ -138,7 +139,6 @@ Ble::~Ble() {
   }
 
   serial_executor_.Shutdown();
-  alarm_executor_.Shutdown();
   accept_loops_runner_.Shutdown();
   instant_on_lost_manager_.Shutdown();
 }
@@ -548,62 +548,45 @@ ErrorOr<bool> Ble::StartScanning(const std::string& service_id, Pcp pcp,
     }
   }
 
-  absl::Duration peripheral_lost_timeout =
-      absl::Milliseconds(NearbyFlags::GetInstance().GetInt64Flag(
-          config_package_nearby::nearby_connections_feature::
-              kBlePeripheralLostTimeoutMillis));
-  // Set up lost alarm.
-  lost_alarm_ = std::make_unique<CancelableAlarm>(
-      "BLE.StartScanning() onLost",
-      [this]() {
-        absl::MutexLock lock(mutex_);
-        discovered_peripheral_tracker_.ProcessLostGattAdvertisements();
-      },
-      peripheral_lost_timeout, &alarm_executor_, /*is_recurring=*/true);
+  // Set up lost timer.
+  StartLostTimer();
 
   LOG(INFO) << "Turned on BLE scanning with service id=" << service_id;
   return {true};
 }
 
 bool Ble::StopScanning(const std::string& service_id) {
-  std::unique_ptr<CancelableAlarm> alarm_to_cancel;
-  bool medium_stopped = true;
-  {
-    absl::MutexLock lock(mutex_);
-    if (FeatureFlags::GetInstance().GetFlags().enable_ble_v2_async_scanning) {
-      if (!StopAsyncScanningLocked(service_id)) {
-        return false;
-      }
-      if (service_ids_to_scanning_sessions_.empty()) {
-        alarm_to_cancel = std::move(lost_alarm_);
-      }
-    } else {
-      if (!IsScanningLocked(service_id)) {
-        LOG(INFO) << "Can't turn off BLE scanning because we never "
-                     "started scanning.";
-        return false;
-      }
-
-      discovered_peripheral_tracker_.StopTracking(service_id);
-      LOG(INFO) << "Turned off BLE scanning with service id=" << service_id;
-
-      scanned_service_ids_.erase(service_id);
-
-      // If still has scanner, don't stop the client scanning.
-      if (!scanned_service_ids_.empty()) {
-        return true;
-      }
-
-      // If no more scanning activities, then stop client scanning.
-      LOG(INFO) << "Turned off BLE client scanning";
-      alarm_to_cancel = std::move(lost_alarm_);
-      medium_stopped = medium_.StopScanning();
+  absl::MutexLock lock(mutex_);
+  if (FeatureFlags::GetInstance().GetFlags().enable_ble_v2_async_scanning) {
+    if (!StopAsyncScanningLocked(service_id)) {
+      return false;
     }
+    if (service_ids_to_scanning_sessions_.empty()) {
+      StopLostTimer();
+    }
+    return true;
   }
-  if (alarm_to_cancel != nullptr) {
-    alarm_to_cancel->Cancel();
+
+  if (!IsScanningLocked(service_id)) {
+    LOG(INFO) << "Can't turn off BLE scanning because we never "
+                 "started scanning.";
+    return false;
   }
-  return medium_stopped;
+
+  discovered_peripheral_tracker_.StopTracking(service_id);
+  LOG(INFO) << "Turned off BLE scanning with service id=" << service_id;
+
+  scanned_service_ids_.erase(service_id);
+
+  // If still has scanner, don't stop the client scanning.
+  if (!scanned_service_ids_.empty()) {
+    return true;
+  }
+
+  // If no more scanning activities, then stop client scanning.
+  LOG(INFO) << "Turned off BLE client scanning";
+  StopLostTimer();
+  return medium_.StopScanning();
 }
 
 bool Ble::PauseMediumScanning() {
@@ -1797,24 +1780,14 @@ bool Ble::StartAsyncScanningLocked(absl::string_view service_id,
   LOG(INFO) << "Requested to start BLE scanning with service id=" << service_id
             << " size " << service_ids_to_scanning_sessions_.size();
 
-  if (lost_alarm_ != nullptr && lost_alarm_->IsValid()) {
-    // We only use one lost alarm, which will check all service IDs for lost
+  if (service_ids_to_scanning_sessions_.size() > 1) {
+    // We only use one lost timer, which will check all service IDs for lost
     // advertisements.
     return true;
   }
 
-  absl::Duration peripheral_lost_timeout =
-      absl::Milliseconds(NearbyFlags::GetInstance().GetInt64Flag(
-          config_package_nearby::nearby_connections_feature::
-              kBlePeripheralLostTimeoutMillis));
-  // Set up lost alarm.
-  lost_alarm_ = std::make_unique<CancelableAlarm>(
-      "BLE.StartScanning() onLost",
-      [this]() {
-        absl::MutexLock lock(mutex_);
-        discovered_peripheral_tracker_.ProcessLostGattAdvertisements();
-      },
-      peripheral_lost_timeout, &alarm_executor_, /*is_recurring=*/true);
+  // Set up lost timer.
+  StartLostTimer();
   return true;
 }
 
@@ -1853,6 +1826,38 @@ TxPowerLevel Ble::PowerLevelToTxPowerLevel(PowerLevel power_level) {
 
 void Ble::RunOnBleThread(Runnable runnable) {
   serial_executor_.Execute(std::move(runnable));
+}
+
+void Ble::StartLostTimer() {
+  RunOnBleThread([this]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    ScheduleLostTimerOnBleThread();
+  });
+}
+
+void Ble::StopLostTimer() {
+  RunOnBleThread([this]() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    lost_timer_.reset();
+  });
+}
+
+void Ble::ScheduleLostTimerOnBleThread() {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  absl::Duration peripheral_lost_timeout =
+      absl::Milliseconds(NearbyFlags::GetInstance().GetInt64Flag(
+          config_package_nearby::nearby_connections_feature::
+              kBlePeripheralLostTimeoutMillis));
+  lost_timer_ = std::make_unique<ThreadTimer>(
+      serial_executor_, "BLE.StartScanning() onLost", peripheral_lost_timeout,
+      [this]() {
+        NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+        {
+          absl::MutexLock lock(mutex_);
+          discovered_peripheral_tracker_.ProcessLostGattAdvertisements();
+        }
+        ScheduleLostTimerOnBleThread();
+      });
 }
 
 }  // namespace connections
