@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
@@ -42,14 +43,13 @@
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/borrowable.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/implementation/ble.h"
 #include "internal/platform/multi_thread_executor.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby {
 namespace connections {
@@ -331,11 +331,17 @@ class Ble final {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   api::ble::TxPowerLevel PowerLevelToTxPowerLevel(PowerLevel power_level);
   void RunOnBleThread(Runnable runnable);
+  void StartLostTimer();
+  void StopLostTimer();
+  // Must be called on `serial_executor_`. Schedules a one-shot `ThreadTimer`
+  // to process lost GATT advertisements and reschedules itself on expiration,
+  // replacing any existing `lost_timer_`.
+  void ScheduleLostTimerOnBleThread()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
 
   static constexpr int kMaxConcurrentAcceptLoops = 5;
 
   SingleThreadExecutor serial_executor_;
-  ScheduledExecutor alarm_executor_;
 
   mutable absl::Mutex mutex_;
   BluetoothRadio& radio_ ABSL_GUARDED_BY(mutex_);
@@ -359,7 +365,9 @@ class Ble final {
   absl::flat_hash_map<std::string,
                       std::unique_ptr<api::ble::BleMedium::AdvertisingSession>>
       service_ids_to_advertising_sessions_ ABSL_GUARDED_BY(mutex_);
-  std::unique_ptr<CancelableAlarm> lost_alarm_ ABSL_GUARDED_BY(mutex_);
+  // Only accessed on `serial_executor_`. Null when BLE scanning is inactive.
+  absl_nullable std::unique_ptr<ThreadTimer> lost_timer_
+      ABSL_GUARDED_BY(serial_executor_);
   mediums::DiscoveredPeripheralTracker discovered_peripheral_tracker_
       ABSL_GUARDED_BY(mutex_){medium_.IsExtendedAdvertisementsAvailable()};
 
