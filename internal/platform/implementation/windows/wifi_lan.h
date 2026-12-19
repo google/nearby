@@ -185,6 +185,8 @@ class WifiLanMedium : public api::WifiLanMedium {
   api::UpgradeAddressInfo GetUpgradeAddressCandidates(
       const api::WifiLanServerSocket& server_socket) override;
 
+  bool IsUsingAsyncMdnsForTesting() const { return is_using_async_mdns_; }
+
  private:
   // Nsd status
   static const int kMediumStatusIdle = 0;
@@ -274,6 +276,7 @@ class WifiLanMedium : public api::WifiLanMedium {
   std::string service_name_;
 
   // mDNS service
+  const bool is_using_async_mdns_ = false;
   absl_nonnull std::unique_ptr<WifiLanMdnsInterface> wifi_lan_mdns_;
 
   // Keep the server sockets listener pointer

@@ -668,6 +668,7 @@ cc_library(
     name = "wifi_lan",
     srcs = [
         "wifi_lan_mdns.cc",
+        "wifi_lan_mdns_async.cc",
         "wifi_lan_medium.cc",
         "wifi_lan_server_socket.cc",
         "wifi_lan_socket.cc",
@@ -675,6 +676,7 @@ cc_library(
     hdrs = [
         "wifi_lan.h",
         "wifi_lan_mdns.h",
+        "wifi_lan_mdns_async.h",
         "wifi_lan_mdns_interface.h",
     ],
     copts = ["-D_WIN32_WINNT=_WIN32_WINNT_WIN10 -DWINVER=_WIN32_WINNT_WIN10"],
@@ -704,6 +706,7 @@ cc_library(
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/synchronization",
@@ -1081,6 +1084,28 @@ cc_test(
     deps = [
         ":mock_registry_accessor",
         ":registry",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "wifi_lan_mdns_async_test",
+    size = "small",
+    timeout = "short",
+    srcs = [
+        "wifi_lan_mdns_async_test.cc",
+    ],
+    tags = ["windows"],
+    deps = [
+        ":types",
+        ":wifi_lan",
+        "//internal/flags:nearby_flags",
+        "//internal/platform/flags:platform_flags",
+        "//sharing/internal/impl/windows:platform_windows_libs",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
     ],

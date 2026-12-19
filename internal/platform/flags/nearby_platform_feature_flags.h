@@ -39,6 +39,11 @@ constexpr auto kFixIpAddressUnsignedByteFormatting =
 // The send buffer size of blocking socket.
 constexpr auto kSocketSendBufferSize =
     flags::Flag<int64_t>(kConfigPackage, "45673785", 524288);
+// When true, uses the async WifiLanMdns implementation that returns on
+// DNS_REQUEST_PENDING and cancels pending registrations with
+// DnsServiceRegisterCancel on stop (b/581502218).
+constexpr auto kUseAsyncWifiLanMdns =
+    flags::Flag<bool>(kConfigPackage, "45934861", false);
 // The interval between 2 IP check attempts.
 constexpr auto kWifiHotspotCheckIpIntervalMillis =
     flags::Flag<int64_t>(kConfigPackage, "45415885", 500);
