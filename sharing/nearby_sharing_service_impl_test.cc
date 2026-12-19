@@ -32,6 +32,7 @@
 
 #include "google/protobuf/timestamp.pb.h"
 #include "location/nearby/analytics/cpp/logging/mock_event_logger.h"
+#include "location/nearby/analytics/cpp/proto/nearby_sharing_log.pb.h"
 #include "location/nearby/sharing/lib/account/account_manager.h"
 #include "location/nearby/sharing/lib/account/fake_account_manager.h"
 #include "location/nearby/sharing/lib/account/mock_account_observer.h"
@@ -457,7 +458,7 @@ class NearbySharingServiceImplTest : public testing::Test {
     SetScreenLocked(false);
     SetLanConnected(true);
     analytics_recorder_ = std::make_unique<analytics::AnalyticsRecorderImpl>(
-        /*vendor_id=*/0, /*event_logger=*/nullptr);
+        /*vendor_id=*/0, /*event_logger=*/&mock_event_logger_);
 
     service_ = CreateService(std::move(fake_task_runner));
     FlushTesting();
@@ -1304,6 +1305,7 @@ class NearbySharingServiceImplTest : public testing::Test {
       nearby_fast_initiation_factory_;
   std::unique_ptr<NearbyConnectionImpl> connection_;
   StrictMock<MockAppInfo>* mock_app_info_ = nullptr;
+  NiceMock<nearby::analytics::MockEventLogger> mock_event_logger_;
   std::unique_ptr<analytics::AnalyticsRecorderImpl> analytics_recorder_;
   std::unique_ptr<NearbySharingServiceImpl> service_;
   int expect_transfer_updates_count_ = 0;
@@ -5713,6 +5715,158 @@ TEST_F(NearbySharingServiceImplTest,
   fake_nearby_connections_manager_ = nullptr;
   service_.reset();
   EXPECT_TRUE(shutdown_called);
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       DiscoverShareTargetLogsLatencySinceForegroundSendSurfaceRegistered) {
+  using ::nearby::sharing::analytics::proto::SharingLog;
+  EXPECT_CALL(mock_event_logger_,
+              Log(testing::Matcher<const SharingLog&>(testing::_)))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(testing::Matcher<const SharingLog&>(
+          testing::proto::Partially(EqualsProto(R"pb(
+            event_type: DISCOVER_SHARE_TARGET
+            discover_share_target { latency_since_activity_start_millis: 250 }
+          )pb")))))
+      .Times(1);
+
+  SetLanConnected(true);
+  MockTransferUpdateCallback transfer_callback;
+  MockShareTargetDiscoveredCallback discovery_callback;
+  EXPECT_EQ(RegisterSendSurface(&transfer_callback, &discovery_callback,
+                                SendSurfaceState::kForeground),
+            NearbySharingService::StatusCodes::kOk);
+  ScopedSendSurface s(service_.get(), &transfer_callback);
+
+  FastForward(absl::Milliseconds(250));
+  EXPECT_CALL(discovery_callback, OnShareTargetDiscovered(testing::_));
+  FindEndpoint(kEndpointId);
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       DiscoverShareTargetPreservesStartTimestampWhenScanningStartsLater) {
+  using ::nearby::sharing::analytics::proto::SharingLog;
+  EXPECT_CALL(mock_event_logger_,
+              Log(testing::Matcher<const SharingLog&>(testing::_)))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(mock_event_logger_,
+              Log(testing::Matcher<const SharingLog&>(
+                  testing::proto::Partially(EqualsProto(R"pb(
+                    event_type: DISCOVER_SHARE_TARGET
+                    discover_share_target {
+                      duration_since_scanning { seconds: 0 nanos: 100000000 }
+                      latency_since_activity_start_millis: 750
+                    }
+                  )pb")))))
+      .Times(1);
+
+  // Disable all mediums so RegisterSendSurface does not start scanning yet.
+  SetLanIsConnected(false);
+  FastForward(absl::Seconds(1));
+  SetBluetoothIsPowered(false);
+
+  MockTransferUpdateCallback transfer_callback;
+  MockShareTargetDiscoveredCallback discovery_callback;
+  EXPECT_EQ(RegisterSendSurface(&transfer_callback, &discovery_callback,
+                                SendSurfaceState::kForeground),
+            NearbySharingService::StatusCodes::kOk);
+  ScopedSendSurface s(service_.get(), &transfer_callback);
+
+  FastForward(absl::Milliseconds(150));
+  // Powering on Bluetooth waits 500ms before starting scanning, preserving the
+  // original RegisterSendSurface timestamp.
+  SetBluetoothIsPowered(true);
+  FastForward(absl::Milliseconds(100));
+
+  EXPECT_CALL(discovery_callback, OnShareTargetDiscovered(testing::_));
+  FindEndpoint(kEndpointId);
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       ResumeScanningAfterInterruptionRestampsStartTimestamp) {
+  using ::nearby::sharing::analytics::proto::SharingLog;
+  EXPECT_CALL(mock_event_logger_,
+              Log(testing::Matcher<const SharingLog&>(testing::_)))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(testing::Matcher<const SharingLog&>(
+          testing::proto::Partially(EqualsProto(R"pb(
+            event_type: DISCOVER_SHARE_TARGET
+            discover_share_target { latency_since_activity_start_millis: 150 }
+          )pb")))))
+      .Times(1);
+
+  SetLanConnected(true);
+  MockTransferUpdateCallback transfer_callback;
+  MockShareTargetDiscoveredCallback discovery_callback;
+  EXPECT_EQ(RegisterSendSurface(&transfer_callback, &discovery_callback,
+                                SendSurfaceState::kForeground),
+            NearbySharingService::StatusCodes::kOk);
+  ScopedSendSurface s(service_.get(), &transfer_callback);
+
+  FastForward(absl::Milliseconds(250));
+  // Locking the screen stops scanning and clears
+  // share_foreground_send_surface_start_timestamp_ so lock-screen time is not
+  // counted in discovery latency.
+  SetScreenLocked(true);
+  FastForward(absl::Milliseconds(1000));
+  // Unlocking the screen resumes scanning with the foreground send surface
+  // still registered, re-stamping the start timestamp to the resume time.
+  SetScreenLocked(false);
+  FastForward(absl::Milliseconds(150));
+
+  EXPECT_CALL(discovery_callback, OnShareTargetDiscovered(testing::_));
+  FindEndpoint(kEndpointId);
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       UnregisterAndReregisterForegroundSendSurfaceResetsStartTimestamp) {
+  using ::nearby::sharing::analytics::proto::SharingLog;
+  EXPECT_CALL(mock_event_logger_,
+              Log(testing::Matcher<const SharingLog&>(testing::_)))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(testing::Matcher<const SharingLog&>(
+          testing::proto::Partially(EqualsProto(R"pb(
+            event_type: DISCOVER_SHARE_TARGET
+            discover_share_target { latency_since_activity_start_millis: 100 }
+          )pb")))))
+      .Times(1);
+
+  SetLanConnected(true);
+  MockTransferUpdateCallback first_transfer_callback;
+  MockShareTargetDiscoveredCallback first_discovery_callback;
+  EXPECT_EQ(
+      RegisterSendSurface(&first_transfer_callback, &first_discovery_callback,
+                          SendSurfaceState::kForeground),
+      NearbySharingService::StatusCodes::kOk);
+  FastForward(absl::Milliseconds(250));
+  EXPECT_EQ(UnregisterSendSurface(&first_transfer_callback),
+            NearbySharingService::StatusCodes::kOk);
+
+  MockTransferUpdateCallback second_transfer_callback;
+  MockShareTargetDiscoveredCallback second_discovery_callback;
+  EXPECT_EQ(
+      RegisterSendSurface(&second_transfer_callback, &second_discovery_callback,
+                          SendSurfaceState::kForeground),
+      NearbySharingService::StatusCodes::kOk);
+  ScopedSendSurface s(service_.get(), &second_transfer_callback);
+
+  FastForward(absl::Milliseconds(100));
+  EXPECT_CALL(second_discovery_callback, OnShareTargetDiscovered(testing::_));
+  FindEndpoint(kEndpointId);
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
 }
 }  // namespace NearbySharingServiceUnitTests
 }  // namespace nearby::sharing
