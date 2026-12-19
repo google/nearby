@@ -50,8 +50,24 @@ class WlanClient {
   // If the client has not been initialized, this returns an empty vector.
   std::vector<InterfaceInfo> GetInterfaceInfos() const;
 
+  // Returns true if at least one WLAN interface is ready and its radio is not
+  // reported off (falling back to true only if radio state is unsupported).
+  bool HasReadyWifiInterface() const;
+
+  // Initializes a temporary WlanClient and returns whether any WLAN interface
+  // is ready with its radio not reported off (falling back to true only if
+  // radio state is unsupported).
+  static bool IsWifiRadioReady();
+
  private:
   friend class WlanClientTest;
+
+  static bool IsRadioOn(const WLAN_RADIO_STATE& radio_state, DWORD data_size);
+  // Returns true if `interface_guid` has at least one PHY not reported off,
+  // false if the client is uninitialized or returns an invalid buffer, and
+  // falls back to true only when WlanQueryInterface returns
+  // ERROR_NOT_SUPPORTED.
+  bool IsInterfaceRadioOn(const GUID& interface_guid) const;
 
   std::vector<InterfaceInfo> PopulateInterfaceInfos(
       PWLAN_INTERFACE_INFO_LIST interfaces) const;

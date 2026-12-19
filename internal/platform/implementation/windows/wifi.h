@@ -41,7 +41,6 @@ class WifiMedium : public api::WifiMedium {
     .ap_frequency = -1,
   };
   api::WifiCapability wifi_capability_;
-  bool wifi_interface_valid_ = false;
 };
 
 }  // namespace nearby::windows
