@@ -519,8 +519,14 @@ class BwuManagerTest : public ::testing::Test {
     config.allow_upgrade_to = allow_upgrade_to;
     bwu_manager_ = std::make_unique<BwuManager>(*mediums_, em_, ecm_,
                                                 std::move(handlers), config);
-    // Don't run tasks on other threads. Avoids race conditions in tests.
-    bwu_manager_->MakeSingleThreadedForTesting();
+  }
+
+  // Flushes all tasks (including nested tasks such as
+  // `OnIncomingFrame` -> `InitiateBwuForEndpoint`) previously posted to
+  // `bwu_manager_`'s serial executor.
+  void FlushBwuManager() {
+    bwu_manager_->IsUpgradeOngoing("");
+    bwu_manager_->IsUpgradeOngoing("");
   }
 
   FakeEndpointChannel* CreateConnectedEndpoint(
@@ -618,9 +624,11 @@ class BwuManagerTest : public ::testing::Test {
     // Create upgraded channel.
     bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(endpoint_id),
                                          upgrade_medium);
+    FlushBwuManager();
     FakeEndpointChannel* upgraded_channel =
         handler->NotifyBwuManagerOfIncomingConnection(
             handler->handle_initialize_calls().size() - 1, bwu_manager_.get());
+            FlushBwuManager();
 
     // Close initial channel.
     ExceptionOr<OfflineFrame> last_write_frame =
@@ -628,11 +636,13 @@ class BwuManagerTest : public ::testing::Test {
     bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                   std::string(endpoint_id), &client_,
                                   initial_medium);
+    FlushBwuManager();
     ExceptionOr<OfflineFrame> safe_to_close_frame =
         parser::FromBytes(parser::ForBwuSafeToClose());
     bwu_manager_->OnIncomingFrame(safe_to_close_frame.result(),
                                   std::string(endpoint_id), &client_,
                                   initial_medium);
+    FlushBwuManager();
 
     return upgraded_channel;
   }
@@ -734,6 +744,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id, std::string(kEndpointId1), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     ASSERT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
     EXPECT_EQ(kEndpointId1,
               fake_web_rtc_bwu_handler_->disconnect_calls()[0].endpoint_id);
@@ -748,6 +759,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id, std::string(kEndpointId2), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     ASSERT_EQ(2u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
     EXPECT_EQ(kEndpointId2,
               fake_web_rtc_bwu_handler_->disconnect_calls()[1].endpoint_id);
@@ -782,6 +794,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id, std::string(kEndpointId1), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     ASSERT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
     EXPECT_EQ(kEndpointId1,
               fake_web_rtc_bwu_handler_->disconnect_calls()[0].endpoint_id);
@@ -802,6 +815,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id, std::string(kEndpointId2), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
 
     // Note(nohle): There appears to be an off-by-one error in the
     // existing/flag-disabled code. Revert is called when there are "<= 1"
@@ -840,6 +854,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_A, std::string(kEndpointId1), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     ASSERT_EQ(1u, fake_wifi_lan_bwu_handler_->disconnect_calls().size());
     EXPECT_EQ(kEndpointId1,
               fake_wifi_lan_bwu_handler_->disconnect_calls()[0].endpoint_id);
@@ -860,6 +875,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_B, std::string(kEndpointId2), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     ASSERT_EQ(2u, fake_wifi_lan_bwu_handler_->disconnect_calls().size());
     EXPECT_EQ(kEndpointId2,
               fake_wifi_lan_bwu_handler_->disconnect_calls()[1].endpoint_id);
@@ -894,6 +910,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_A, std::string(kEndpointId1), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     ASSERT_EQ(1u, fake_wifi_lan_bwu_handler_->disconnect_calls().size());
     EXPECT_EQ(kEndpointId1,
               fake_wifi_lan_bwu_handler_->disconnect_calls()[0].endpoint_id);
@@ -914,6 +931,7 @@ TEST_F(BwuManagerTest,
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_B, std::string(kEndpointId2), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
     // Note(nohle): There appears to be an off-by-one error in the
     // existing/flag-disabled code. Revert is called when there are "<= 1"
     // (instead of "== 0") connected endpoints.
@@ -969,6 +987,7 @@ TEST_F(
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_A, std::string(kEndpointId1), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
 
     // No more WebRTC channels for service A; expect revert call.
     ASSERT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
@@ -994,6 +1013,7 @@ TEST_F(
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_A, std::string(kEndpointId2), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
 
     // We reverted a WLAN channel; no additional WebRTC calls expected.
     EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
@@ -1015,6 +1035,7 @@ TEST_F(
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_B, std::string(kEndpointId3), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
 
     // We reverted a WLAN channel; no additional WebRTC calls expected.
     EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
@@ -1036,6 +1057,7 @@ TEST_F(
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_B, std::string(kEndpointId4), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
 
     // We reverted a Hotspot channel; no additional WebRTC calls expected.
     EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
@@ -1059,6 +1081,7 @@ TEST_F(
     bwu_manager_->OnEndpointDisconnect(
         &client_, upgrade_service_id_B, std::string(kEndpointId5), latch,
         DisconnectionReason::LOCAL_DISCONNECTION);
+    FlushBwuManager();
 
     // We reverted a WifiDirect channel; no additional WebRTC calls expected.
     EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->disconnect_calls().size());
@@ -1090,8 +1113,10 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnUpgradeFailure_FlagEnabled) {
   CreateInitialEndpoint(&client_, kServiceIdB, kEndpointId3, Medium::BLUETOOTH);
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId3),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
       /*initialize_call_index=*/2u, bwu_manager_.get());
+  FlushBwuManager();
 
   // This upgrade fails.
   BandwidthUpgradeNegotiationFrame::UpgradePathInfo info;
@@ -1101,6 +1126,7 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnUpgradeFailure_FlagEnabled) {
   bwu_manager_->OnIncomingFrame(upgrade_failure.result(),
                                 std::string(kEndpointId3), &client_,
                                 Medium::WEB_RTC);
+  FlushBwuManager();
 
   // With the flag enabled, we can safely revert WebRTC just for service B
   // because service B has no active WebRTC endpoints.
@@ -1127,8 +1153,10 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnUpgradeFailure_FlagDisabled) {
   CreateInitialEndpoint(&client_, kServiceIdB, kEndpointId3, Medium::BLUETOOTH);
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId3),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
       /*initialize_call_index=*/2u, bwu_manager_.get());
+  FlushBwuManager();
 
   // This upgrade fails.
   BandwidthUpgradeNegotiationFrame::UpgradePathInfo info;
@@ -1138,6 +1166,7 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnUpgradeFailure_FlagDisabled) {
   bwu_manager_->OnIncomingFrame(upgrade_failure.result(),
                                 std::string(kEndpointId3), &client_,
                                 Medium::WEB_RTC);
+  FlushBwuManager();
 
   // With the flag disabled, we don't revert if there are still connected
   // endpoints for _any_ service. We don't have service-level bookkeeping; we
@@ -1168,10 +1197,12 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnDisconnect_WifiDirect) {
   upgrade_path_info->set_supports_client_introduction_ack(false);
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   auto latch = std::make_shared<absl::Notification>();
   bwu_manager_->OnEndpointDisconnect(&client_, (std::string)kServiceIdA,
                                      std::string(kEndpointId1), latch,
                                      DisconnectionReason::LOCAL_DISCONNECTION);
+  FlushBwuManager();
 
   ASSERT_EQ(fake_wifi_direct_bwu_handler_->disconnect_calls().size(), 1u);
   EXPECT_EQ(kEndpointId1,
@@ -1203,10 +1234,12 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnDisconnect_Hotspot) {
   upgrade_path_info->set_supports_disabling_encryption(true);
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   auto latch = std::make_shared<absl::Notification>();
   bwu_manager_->OnEndpointDisconnect(&client_, (std::string)kServiceIdA,
                                      std::string(kEndpointId1), latch,
                                      DisconnectionReason::LOCAL_DISCONNECTION);
+  FlushBwuManager();
 
   ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_revert_calls().size(), 1u);
   UnRegisterChannelForEndpoint(kEndpointId1);
@@ -1231,10 +1264,12 @@ TEST_F(BwuManagerTest, InitiateBwu_Revert_OnDisconnect_Wlan) {
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   auto latch = std::make_shared<absl::Notification>();
   bwu_manager_->OnEndpointDisconnect(&client_, (std::string)kServiceIdA,
                                      std::string(kEndpointId1), latch,
                                      DisconnectionReason::LOCAL_DISCONNECTION);
+  FlushBwuManager();
 
   ASSERT_EQ(fake_wifi_lan_bwu_handler_->handle_revert_calls().size(), 0u);
   UnRegisterChannelForEndpoint(kEndpointId1);
@@ -1270,6 +1305,7 @@ TEST_F(BwuManagerTest, BlockBwuFrameBeforeAccept) {
   upgrade_path_info2->set_supports_disabling_encryption(true);
   bwu_manager_->OnIncomingFrame(frame2, std::string(kEndpointId2), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   // The BWU frame should be drop, so the inProgressUpgrades should be empty.
   ASSERT_EQ(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId2)), false);
   UnRegisterChannelForEndpoint(kEndpointId2);
@@ -1313,6 +1349,7 @@ TEST_F(BwuManagerTest, BlockBwuFrameFromAdvertiser) {
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId2), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   // The BWU frame should be drop, so the IsUpgradeOngoing should be empty.
   ASSERT_EQ(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId2)), false);
   UnRegisterChannelForEndpoint(kEndpointId2);
@@ -1324,6 +1361,7 @@ TEST_F(BwuManagerTest, ReceiveUnexpectedSafeToClose_NoCrash) {
   bwu_manager_->OnIncomingFrame(safe_to_close_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 }
 
 TEST_F(BwuManagerTest, ReceiveUnexpectedLastWrite_NoCrashOrWedge) {
@@ -1332,6 +1370,7 @@ TEST_F(BwuManagerTest, ReceiveUnexpectedLastWrite_NoCrashOrWedge) {
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 }
 
 TEST_F(BwuManagerTest, ReceiveEarlyLastWrite_Success) {
@@ -1348,16 +1387,19 @@ TEST_F(BwuManagerTest, ReceiveEarlyLastWrite_Success) {
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   FakeEndpointChannel* upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0u, bwu_manager_.get());
+  FlushBwuManager();
 
   ExceptionOr<OfflineFrame> safe_to_close_frame =
       parser::FromBytes(parser::ForBwuSafeToClose());
   bwu_manager_->OnIncomingFrame(safe_to_close_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   auto old_channel =
       dynamic_cast<FakeEndpointChannel*>(shared_initial_channel.get());
@@ -1374,6 +1416,7 @@ TEST_F(BwuManagerTest, ReceiveUnexpectedLastWriteBeforeUpgrade_NoWedge) {
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
   std::shared_ptr<EndpointChannel> shared_initial_channel =
@@ -1381,20 +1424,24 @@ TEST_F(BwuManagerTest, ReceiveUnexpectedLastWriteBeforeUpgrade_NoWedge) {
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
 
   FakeEndpointChannel* upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0u, bwu_manager_.get());
+  FlushBwuManager();
 
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   ExceptionOr<OfflineFrame> safe_to_close_frame =
       parser::FromBytes(parser::ForBwuSafeToClose());
   bwu_manager_->OnIncomingFrame(safe_to_close_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   auto old_channel =
       dynamic_cast<FakeEndpointChannel*>(shared_initial_channel.get());
@@ -1421,6 +1468,7 @@ TEST_F(BwuManagerTest, ProcessUpgradePathRequest_CanHost_True) {
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -1456,6 +1504,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_aware_r4_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -1492,6 +1541,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_aware_r4_bwu_handler_->handle_initialize_calls().size(),
             0u);
@@ -1516,6 +1566,7 @@ TEST_F(BwuManagerTest, ProcessUpgradePathRequest_CanHost_False) {
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             0u);
@@ -1541,6 +1592,7 @@ TEST_F(BwuManagerTest, ProcessUpgradePathRequest_DynamicRoleSwitchDisabled) {
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             0u);
@@ -1560,6 +1612,7 @@ TEST_F(BwuManagerTest, OnIncomingConnection_EndpointAliasesToLastEndpointId) {
   // Initiate upgrade for "OldEndpoint" (inserts into in_progress_upgrades_)
   bwu_manager_->InitiateBwuForEndpoint(&client_, "OldEndpoint",
                                        Medium::WEB_RTC);
+  FlushBwuManager();
 
   // Now simulate incoming upgraded connection. Set introduction read output:
   // - endpoint_id = "NewEndpoint"
@@ -1578,6 +1631,7 @@ TEST_F(BwuManagerTest, OnIncomingConnection_EndpointAliasesToLastEndpointId) {
 
   bwu_manager_->InvokeOnIncomingConnectionForTesting(&client_,
                                                      std::move(connection));
+  FlushBwuManager();
 
   EXPECT_NE(upgraded_channel_raw->GetLastWriteTimestamp(),
             absl::InfinitePast());
@@ -1593,11 +1647,13 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   ASSERT_EQ(initial_channel->GetWrittenFrames().size(), 1u);
 
   FakeEndpointChannel* upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0, bwu_manager_.get());
+  FlushBwuManager();
   ASSERT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), upgraded_channel);
   EXPECT_TRUE(upgraded_channel->IsPaused());
   EXPECT_EQ(initial_channel->GetWrittenFrames().size(), 2u);
@@ -1620,6 +1676,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->InvokeOnIncomingConnectionForTesting(
       &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
                     std::move(duplicate_channel)));
+  FlushBwuManager();
 
   EXPECT_TRUE(duplicate_closed);
   EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(), upgraded_channel);
@@ -1635,20 +1692,24 @@ TEST_F(BwuManagerTest,
   ASSERT_TRUE(last_write.ok());
   bwu_manager_->OnIncomingFrame(last_write.result(), std::string(kEndpointId1),
                                 &client_, Medium::WEB_RTC);
+  FlushBwuManager();
   ExceptionOr<OfflineFrame> safe_to_close =
       parser::FromBytes(parser::ForBwuSafeToClose());
   ASSERT_TRUE(safe_to_close.ok());
   bwu_manager_->OnIncomingFrame(safe_to_close.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::WEB_RTC);
+  FlushBwuManager();
   EXPECT_FALSE(upgraded_channel->IsPaused());
   EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_LAN);
+  FlushBwuManager();
   FakeEndpointChannel* second_upgraded_channel =
       fake_wifi_lan_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0, bwu_manager_.get());
+  FlushBwuManager();
   EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(),
             second_upgraded_channel);
 
@@ -1662,15 +1723,18 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   FakeEndpointChannel* first_upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0, bwu_manager_.get());
+  FlushBwuManager();
   EXPECT_TRUE(first_upgraded_channel->IsPaused());
 
   auto barrier = std::make_shared<absl::Notification>();
   bwu_manager_->OnEndpointDisconnect(&client_, std::string(kServiceIdA),
                                      std::string(kEndpointId1), barrier,
                                      DisconnectionReason::LOCAL_DISCONNECTION);
+  FlushBwuManager();
   barrier->WaitForNotification();
   client_.OnDisconnected(std::string(kEndpointId1), /*notify=*/false);
   UnRegisterChannelForEndpoint(kEndpointId1);
@@ -1678,9 +1742,11 @@ TEST_F(BwuManagerTest,
   CreateInitialEndpoint(&client_, kServiceIdA, kEndpointId1, Medium::BLUETOOTH);
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   FakeEndpointChannel* second_upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/1, bwu_manager_.get());
+  FlushBwuManager();
   EXPECT_EQ(ecm_.GetChannelForEndpoint(kEndpointId1).get(),
             second_upgraded_channel);
 
@@ -1702,6 +1768,7 @@ TEST_P(BwuManagerTestParam, InitiateBwu_Success) {
   // to the Responder over the initial Bluetooth channel.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
 
   // The appropriate upgrade medium handler is informed of the BWU initiation.
   ASSERT_EQ(1u, fake_web_rtc_bwu_handler_->handle_initialize_calls().size());
@@ -1723,6 +1790,7 @@ TEST_P(BwuManagerTestParam, InitiateBwu_Success) {
   FakeEndpointChannel* upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0u, bwu_manager_.get());
+  FlushBwuManager();
   EXPECT_EQ(upgraded_channel, ecm_.GetChannelForEndpoint(kEndpointId1).get());
 
   // Confirm that upgrade channel is paused until initial channel is shut down.
@@ -1737,11 +1805,13 @@ TEST_P(BwuManagerTestParam, InitiateBwu_Success) {
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   ExceptionOr<OfflineFrame> safe_to_close_frame =
       parser::FromBytes(parser::ForBwuSafeToClose());
   bwu_manager_->OnIncomingFrame(safe_to_close_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   // Confirm that upgrade channel is resumed after initial channel is shut down.
   // Note: If we didn't grab the shared initial channel pointer above, this
@@ -1765,6 +1835,7 @@ TEST_P(BwuManagerTestParam,
   // Ignore request to upgrade to WebRTC if we're already connected.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->handle_initialize_calls().size());
   UnRegisterChannelForEndpoint(kEndpointId1);
 }
@@ -1776,6 +1847,7 @@ TEST_P(BwuManagerTestParam,
   // Ignore request to upgrade to WebRTC if we're already connected.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_HOTSPOT);
+  FlushBwuManager();
   EXPECT_TRUE(
       fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().empty());
   UnRegisterChannelForEndpoint(kEndpointId1);
@@ -1785,6 +1857,7 @@ TEST_P(BwuManagerTestParam, InitiateBwu_Error_NoInitialMedium) {
   // Try to upgrade to a Medium without an initial Medium.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_HOTSPOT);
+  FlushBwuManager();
 
   // Make sure none of the other medium handlers are called.
   EXPECT_TRUE(fake_web_rtc_bwu_handler_->handle_initialize_calls().empty());
@@ -1799,12 +1872,14 @@ TEST_P(BwuManagerTestParam, InitiateBwu_Error_UpgradeAlreadyInProgress) {
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
   EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->handle_initialize_calls().size());
 
   // Try to upgrade an endpoint that already has an ungrade in progress. Should
   // just early return with no action.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_LAN);
+  FlushBwuManager();
   EXPECT_EQ(1u, fake_web_rtc_bwu_handler_->handle_initialize_calls().size());
   EXPECT_TRUE(fake_wifi_lan_bwu_handler_->handle_initialize_calls().empty());
   EXPECT_TRUE(
@@ -1825,6 +1900,7 @@ TEST_P(BwuManagerTestParam,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
 
   // After we notify the WebRTC handler, we try to write the
   // UPGRADE_PATH_AVAILABLE frame, but fail by just early returning.
@@ -1837,6 +1913,7 @@ TEST_P(BwuManagerTestParam,
   FakeEndpointChannel* upgraded_channel =
       fake_web_rtc_bwu_handler_->NotifyBwuManagerOfIncomingConnection(
           /*initialize_call_index=*/0u, bwu_manager_.get());
+  FlushBwuManager();
   EXPECT_NE(upgraded_channel, ecm_.GetChannelForEndpoint(kEndpointId1).get());
   EXPECT_EQ(initial_channel, ecm_.GetChannelForEndpoint(kEndpointId1).get());
   UnRegisterChannelForEndpoint(kEndpointId1);
@@ -2045,6 +2122,7 @@ TEST_F(BwuManagerTest,
   CreateConnectedEndpoint(kEndpointId1, remote_medium_role, allowed);
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  FlushBwuManager();
   ASSERT_EQ(fake_wifi_lan_bwu_handler_->handle_initialize_calls().size(), 1u);
 
   BandwidthUpgradeNegotiationFrame::UpgradePathInfo failure_info;
@@ -2056,6 +2134,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->OnIncomingFrame(upgrade_failure.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_lan_bwu_handler_->handle_revert_calls().size(), 1u);
   EXPECT_TRUE(
@@ -2223,6 +2302,7 @@ TEST_F(BwuManagerTest,
   ASSERT_TRUE(client_.IsConnectedToEndpoint(std::string(kEndpointId1)));
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  FlushBwuManager();
   ASSERT_EQ(channel_ptr->GetWrittenFrames().size(), 1u);
   ExceptionOr<OfflineFrame> request_frame =
       parser::FromBytes(channel_ptr->GetWrittenFrames()[0]);
@@ -2244,6 +2324,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->create_calls().size(), 1u);
   EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -2278,6 +2359,7 @@ TEST_F(BwuManagerTest,
       OsInfo::ANDROID, /*is_incoming_connection=*/true);
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  FlushBwuManager();
   ASSERT_EQ(channel_ptr->GetWrittenFrames().size(), 1u);
   ExceptionOr<OfflineFrame> request_frame =
       parser::FromBytes(channel_ptr->GetWrittenFrames()[0]);
@@ -2339,6 +2421,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -2374,6 +2457,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_aware_r4_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -2412,6 +2496,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_TRUE(fake_wifi_direct_bwu_handler_->handle_initialize_calls().empty());
   EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -2452,6 +2537,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_TRUE(fake_wifi_direct_bwu_handler_->handle_initialize_calls().empty());
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
@@ -2513,6 +2599,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(available_frame, std::string(kEndpointId1),
                                 &client_, Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->create_calls().size(), 1u);
   EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -2627,6 +2714,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_aware_r4_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -2662,6 +2750,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_TRUE(fake_wifi_lan_bwu_handler_->handle_initialize_calls().empty());
   EXPECT_TRUE(fake_wifi_direct_bwu_handler_->handle_initialize_calls().empty());
@@ -2702,6 +2791,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -2744,6 +2834,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(frame, std::string(kEndpointId1), &client_,
                                 Medium::WIFI_LAN);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -2924,6 +3015,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_AWARE_R4);
+  FlushBwuManager();
 
   // No role switch: falls back to hosting locally (pre-existing behavior).
   EXPECT_EQ(fake_wifi_aware_r4_bwu_handler_->handle_initialize_calls().size(),
@@ -2987,6 +3079,7 @@ TEST_F(BwuManagerTest,
   CreateConnectedEndpoint(kEndpointId1, remote_medium_role, allowed);
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  FlushBwuManager();
   ASSERT_EQ(fake_wifi_lan_bwu_handler_->handle_initialize_calls().size(), 1u);
 
   // Simulate WIFI_LAN failure on kEndpointId1; TryNextBestUpgradeMediums picks
@@ -3000,6 +3093,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->OnIncomingFrame(upgrade_failure.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_TRUE(
       fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().empty());
@@ -3023,6 +3117,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(available_frame, std::string(kEndpointId1),
                                 &client_, Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_lan_bwu_handler_->create_calls().size(), 1u);
   EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -3100,6 +3195,7 @@ TEST_F(BwuManagerTest,
   // UPGRADE_PATH_REQUEST.
   EXPECT_TRUE(client_.IsIncomingConnection(std::string(kEndpointId1)));
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  FlushBwuManager();
   ASSERT_EQ(bt_channel->GetWrittenFrames().size(), 1u);
   ExceptionOr<OfflineFrame> request_frame =
       parser::FromBytes(bt_channel->GetWrittenFrames()[0]);
@@ -3122,6 +3218,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->OnIncomingFrame(direct_available.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->create_calls().size(), 1u);
   EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -3154,6 +3251,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(hotspot_frame, std::string(kEndpointId1),
                                 &client_, Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->create_calls().size(), 1u);
   EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -3169,6 +3267,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   ExceptionOr<OfflineFrame> safe_to_close_frame =
       parser::FromBytes(parser::ForBwuSafeToClose());
   ASSERT_TRUE(safe_to_close_frame.ok());
@@ -3181,6 +3280,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(hotspot_frame, std::string(kEndpointId1),
                                 &client_, Medium::WIFI_HOTSPOT);
+  FlushBwuManager();
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->create_calls().size(), 1u);
   EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
 
@@ -3224,6 +3324,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(hotspot_frame, std::string(kEndpointId1),
                                 &client_, Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_TRUE(fake_wifi_hotspot_bwu_handler_->create_calls().empty());
   EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -3287,6 +3388,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->OnIncomingFrame(last_write_frame.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
   ExceptionOr<OfflineFrame> safe_to_close_frame =
       parser::FromBytes(parser::ForBwuSafeToClose());
   ASSERT_TRUE(safe_to_close_frame.ok());
@@ -3351,6 +3453,7 @@ TEST_F(BwuManagerTest,
   ASSERT_TRUE(request_frame.ParseFromString(request_bytes));
   bwu_manager_->OnIncomingFrame(request_frame, std::string(kEndpointId1),
                                 &client_, Medium::BLUETOOTH);
+  FlushBwuManager();
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->handle_initialize_calls().size(),
             1u);
   EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -3364,6 +3467,7 @@ TEST_F(BwuManagerTest,
   bwu_manager_->OnIncomingFrame(upgrade_failure.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
             1u);
@@ -3409,6 +3513,7 @@ TEST_F(BwuManagerTest,
           ConnectionAttemptDirection::INCOMING, ::testing::_,
           /*is_role_switched=*/false));
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+  FlushBwuManager();
 
   EXPECT_TRUE(fake_wifi_direct_bwu_handler_->handle_initialize_calls().empty());
   EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
@@ -3452,6 +3557,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->OnIncomingFrame(direct_frame, std::string(kEndpointId2),
                                 &client_, Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(fake_wifi_direct_bwu_handler_->create_calls().size(), 1u);
   EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId2)));
@@ -3489,6 +3595,7 @@ TEST_P(BwuManagerIncomingEncryptionPolicyTest,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_HOTSPOT);
+  FlushBwuManager();
   ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
             1u);
 
@@ -3506,6 +3613,7 @@ TEST_P(BwuManagerIncomingEncryptionPolicyTest,
 
   bwu_manager_->InvokeOnIncomingConnectionForTesting(&client_,
                                                      std::move(connection));
+  FlushBwuManager();
 
   bool expected_encrypted = strategy.RequiresEncryption();
   EXPECT_EQ(upgraded_channel_raw->IsEncrypted(), expected_encrypted);
@@ -3540,6 +3648,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_HOTSPOT);
+  FlushBwuManager();
   ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
             1u);
 
@@ -3557,6 +3666,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InvokeOnIncomingConnectionForTesting(&client_,
                                                      std::move(connection));
+  FlushBwuManager();
 
   EXPECT_FALSE(upgraded_channel_raw->IsEncrypted());
 
@@ -3588,6 +3698,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WIFI_HOTSPOT);
+  FlushBwuManager();
   ASSERT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
             1u);
 
@@ -3605,6 +3716,7 @@ TEST_F(BwuManagerTest,
 
   bwu_manager_->InvokeOnIncomingConnectionForTesting(&client_,
                                                      std::move(connection));
+  FlushBwuManager();
 
   EXPECT_TRUE(upgraded_channel_raw->IsEncrypted());
 
@@ -3639,7 +3751,7 @@ struct UpgradeFailureRetryResult {
 };
 
 UpgradeFailureRetryResult RunUpgradeFailureWithNoRemainingMediums(
-    Medium current_medium) {
+    Medium current_medium, bool disconnect_before_retry = false) {
   MediumEnvironment::Instance().Stop();
   MediumEnvironment::Instance().Start({.use_simulated_clock = true});
 
@@ -3695,6 +3807,13 @@ UpgradeFailureRetryResult RunUpgradeFailureWithNoRemainingMediums(
   // Flush serial_executor_ before advancing simulated clock.
   result.upgrade_ongoing_after_failure =
       bwu_manager->IsUpgradeOngoing(std::string(kEndpointId1));
+  if (disconnect_before_retry) {
+    auto barrier = std::make_shared<absl::Notification>();
+    bwu_manager->OnEndpointDisconnect(
+        &client, std::string(kServiceIdA), std::string(kEndpointId1), barrier,
+        DisconnectionReason::LOCAL_DISCONNECTION);
+    barrier->WaitForNotification();
+  }
   MediumEnvironment::Instance().FastForward(absl::Seconds(2));
   result.write_notified = write_notification.WaitForNotificationWithTimeout(
       absl::Milliseconds(200));
@@ -3729,6 +3848,17 @@ TEST_F(
 }
 
 TEST_F(
+    BwuManagerBaseTest,
+    UpgradeFailureWithNoRemainingMediums_CancelsPendingRetryOnDisconnect) {
+  UpgradeFailureRetryResult result = RunUpgradeFailureWithNoRemainingMediums(
+      Medium::BLUETOOTH, /*disconnect_before_retry=*/true);
+  ASSERT_TRUE(result.parsed_upgrade_failure);
+  EXPECT_FALSE(result.upgrade_ongoing_after_failure);
+  EXPECT_FALSE(result.write_notified);
+  EXPECT_EQ(result.written_frames, 0);
+}
+
+TEST_F(
     BwuManagerTest,
     OnIncomingConnectionClosesChannelWhenReadClientIntroductionFrameTimesOut) {
   ReinitBwuManager(BooleanMediumSelector{.web_rtc = true});
@@ -3737,6 +3867,7 @@ TEST_F(
 
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1),
                                        Medium::WEB_RTC);
+  FlushBwuManager();
 
   absl::Duration read_timeout = absl::ZeroDuration();
   bool channel_closed = false;
@@ -3751,6 +3882,7 @@ TEST_F(
   bwu_manager_->InvokeOnIncomingConnectionForTesting(
       &client_, std::make_unique<BwuHandler::IncomingSocketConnection>(
                     std::move(upgraded_channel)));
+  FlushBwuManager();
 
   EXPECT_EQ(read_timeout, absl::Seconds(5));
   EXPECT_TRUE(channel_closed);
@@ -3792,6 +3924,7 @@ TEST_F(
   bwu_manager_->OnIncomingFrame(path_available.result(),
                                 std::string(kEndpointId1), &client_,
                                 Medium::BLUETOOTH);
+  FlushBwuManager();
 
   EXPECT_EQ(read_timeout, absl::Seconds(5));
   EXPECT_TRUE(channel_closed);
