@@ -47,6 +47,7 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/runnable.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_checker.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -375,6 +376,7 @@ void EndpointManager::ProcessDisconnectionFrame(
         /* notify_stop_waiting */ false);
     RunOnEndpointManagerThread(
         "safe-to-disconnect", [this, client, endpoint_id]() {
+          NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
           // `ClientProxy` is destroyed before `EndpointManager` in
           // `~NearbyConnections`, which means "safe-to-disconnect" needs to
           // check if this task is being executed during `~EndpointManager` to
@@ -479,15 +481,24 @@ EndpointManager::~EndpointManager() {
     is_shutdown_ = true;
   }
   absl::Notification notification;
-  RunOnEndpointManagerThread("bring-down-endpoints", [this, &notification]() {
-    LOG(INFO) << "Bringing down endpoints";
-    endpoints_.clear();
-    notification.Notify();
-  });
-  notification.WaitForNotification();
+  bool scheduled = serial_executor_->Execute(
+      "bring-down-endpoints", [this, &notification]() {
+        NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
+        LOG(INFO) << "Bringing down endpoints";
+        endpoints_.clear();
+        notification.Notify();
+      });
+  if (scheduled) {
+    notification.WaitForNotification();
+  }
 
   LOG(INFO) << "Bringing down control thread";
   serial_executor_->Shutdown();
+  if (!scheduled) {
+    LOG(ERROR) << "Failed to schedule bring-down-endpoints; clearing endpoints "
+                  "directly.";
+    endpoints_.clear();
+  }
   LOG(INFO) << "EndpointManager is down";
 }
 
@@ -562,6 +573,7 @@ void EndpointManager::ReleaseFrameProcessor(V1Frame::FrameType frame_type,
 }
 
 void EndpointManager::RemoveEndpointState(const std::string& endpoint_id) {
+  NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
   VLOG(1) << "EnsureWorkersTerminated for endpoint " << endpoint_id;
   auto item = endpoints_.find(endpoint_id);
   if (item != endpoints_.end()) {
@@ -587,6 +599,7 @@ void EndpointManager::RegisterEndpoint(
       "register-endpoint",
       [this, client, channel, &endpoint_id, &info, &connection_options,
        &listener, &connection_token, &notification]() {
+        NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
         if (endpoints_.contains(endpoint_id)) {
           LOG(WARNING) << "Registering duplicate endpoint " << endpoint_id;
           // We must remove old endpoint state before registering a new one
@@ -613,7 +626,8 @@ void EndpointManager::RegisterEndpoint(
         EndpointState& endpoint_state =
             *endpoints_
                  .emplace(endpoint_id, std::make_unique<EndpointState>(
-                                           endpoint_id, channel_manager_))
+                                           endpoint_id, client->GetClientId(),
+                                           channel_manager_))
                  .first->second;
 
         LOG(INFO) << "Starting workers: endpoint " << endpoint_id;
@@ -676,6 +690,7 @@ void EndpointManager::UnregisterEndpoint(ClientProxy* client,
   absl::Notification notification;
   RunOnEndpointManagerThread(
       "unregister-endpoint", [this, client, endpoint_id, &notification]() {
+        NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
         RemoveEndpoint(client, endpoint_id,
                        /*notify=*/client->IsConnectedToEndpoint(endpoint_id),
                        DisconnectionReason::LOCAL_DISCONNECTION);
@@ -722,6 +737,7 @@ void EndpointManager::DiscardEndpoint(ClientProxy* client,
   }
   RunOnEndpointManagerThread("discard-endpoint", [this, client, endpoint_id,
                                                   reason]() {
+    NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
     // `ClientProxy` is destroyed before `EndpointManager` in
     // `~NearbyConnections`, which means "discard-endpoint" needs to check
     // if this task is being executing during `~EndpointManager` to
@@ -768,6 +784,55 @@ void EndpointManager::DiscardEndpoint(ClientProxy* client,
   });
 }
 
+void EndpointManager::UnregisterEndpointsForClient(
+    ClientProxy* absl_nonnull client) {
+  const std::int64_t client_id = client->GetClientId();
+
+  // Pass 1: Run after any previously queued RegisterEndpoint /
+  // UnregisterEndpoint / DiscardEndpoint / safe-to-disconnect tasks, and
+  // remove every EndpointState still owned by `client`. Each RemoveEndpoint
+  // call closes the channel, notifies FrameProcessors, and synchronously
+  // destroys EndpointState (joining both `reader_thread_` and
+  // `keep_alive_thread_` that captured `client`). Callers must ensure
+  // `EndpointManager` outlives this call (must not run concurrently with
+  // `~EndpointManager()`).
+  absl::Notification remove_done;
+  if (!serial_executor_->Execute(
+          "unregister-client-endpoints",
+          [this, client, client_id, &remove_done]() {
+            NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
+            std::vector<std::string> endpoints_to_remove;
+            for (const auto& [endpoint_id, state] : endpoints_) {
+              // Filter before calling RemoveEndpoint() to avoid redundant
+              // lookups and spurious "not owned by client" logs.
+              // NOMUTANTS(LCR): RemoveEndpoint() also enforces client_id.
+              if (state->client_id() == client_id) {
+                endpoints_to_remove.push_back(endpoint_id);
+              }
+            }
+            for (const std::string& endpoint_id : endpoints_to_remove) {
+              RemoveEndpoint(
+                  client, endpoint_id,
+                  /*notify=*/client->IsConnectedToEndpoint(endpoint_id),
+                  DisconnectionReason::LOCAL_DISCONNECTION);
+            }
+            remove_done.Notify();
+          })) {
+    return;
+  }
+  remove_done.WaitForNotification();
+
+  // Pass 2: Drain any trailing worker-exit `DiscardEndpoint(..., IO_ERROR)` or
+  // `safe-to-disconnect` tasks that `reader_thread_` or `keep_alive_thread_`
+  // enqueued right before Pass 1 (or an earlier RemoveEndpoint) joined them.
+  absl::Notification drain_done;
+  if (!serial_executor_->Execute("flush-endpoint-manager",
+                                 [&drain_done]() { drain_done.Notify(); })) {
+    return;
+  }
+  drain_done.WaitForNotification();
+}
+
 std::vector<std::string> EndpointManager::SendControlMessage(
     const PayloadTransferFrame::PayloadHeader& header,
     const PayloadTransferFrame::ControlMessage& control,
@@ -785,6 +850,19 @@ std::vector<std::string> EndpointManager::SendControlMessage(
 void EndpointManager::RemoveEndpoint(ClientProxy* client,
                                      const std::string& endpoint_id,
                                      bool notify, DisconnectionReason reason) {
+  NEARBY_DCHECK_ON_EXECUTOR(*serial_executor_);
+  auto it = endpoints_.find(endpoint_id);
+  if (it == endpoints_.end()) {
+    VLOG(1) << "RemoveEndpoint skipped for endpoint: " << endpoint_id
+            << " (already removed)";
+    return;
+  }
+  if (it->second->client_id() != client->GetClientId()) {
+    LOG(INFO) << "RemoveEndpoint skipped for endpoint: " << endpoint_id
+              << " (not owned by client " << client->GetClientId() << ")";
+    return;
+  }
+
   LOG(INFO) << "RemoveEndpoint for endpoint: " << endpoint_id
             << ", reason: " << reason;
 
