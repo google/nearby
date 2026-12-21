@@ -156,7 +156,7 @@ constexpr uint8_t kTestSampleSignature[] = {
 constexpr uint8_t kTestPayloadHashUsingSecretKey[] = {0xE2, 0xCB, 0x90,
                                                       0x58, 0xDE, 0x3A};
 
-constexpr int64_t kTestNotBeforeMillis = 1881702000000;
+constexpr absl::Time kTestNotBefore = absl::FromUnixSeconds(1881702000);
 
 constexpr int64_t kTestValidityOffsetMillis = 1800000;  // 30 minutes
 
@@ -223,10 +223,7 @@ GetNearbyShareTestEncryptedMetadataKey() {
   return *encrypted_metadata_key;
 }
 
-absl::Time GetNearbyShareTestNotBefore() {
-  static const absl::Time not_before = FromJavaTime(kTestNotBeforeMillis);
-  return not_before;
-}
+absl::Time GetNearbyShareTestNotBefore() { return kTestNotBefore; }
 
 absl::Duration GetNearbyShareTestValidityOffset() {
   static const absl::Duration offset =
