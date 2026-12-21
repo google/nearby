@@ -14,7 +14,8 @@
 
 #include "internal/platform/prng.h"
 
-#include <memory>
+#include <cstdint>
+#include <limits>
 #include <set>
 #include <thread>  // NOLINT(build/c++11)
 #include <vector>
@@ -145,5 +146,14 @@ TEST(PrngTest, ValidateLowerHalfOfInt64) {
 TEST(PrngTest, ValidateInt32) { ValidateRandom(TestMode::kInt32); }
 
 TEST(PrngTest, ValidateUint32) { ValidateRandom(TestMode::kUint32); }
+
+TEST(PrngTest, SeparateInstancesGenerateDistinctValues) {
+  constexpr int kSampleCount = 100;
+  std::set<std::int64_t> values;
+  for (int i = 0; i < kSampleCount; ++i) {
+    values.insert(Prng().NextInt64());
+  }
+  EXPECT_EQ(values.size(), kSampleCount);
+}
 
 }  // namespace nearby

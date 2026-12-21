@@ -15,17 +15,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <cstdlib>
+
 #include "absl/types/span.h"
 #include <openssl/rand.h>
 
 namespace nearby {
 
 void RandBytes(void* bytes, size_t length) {
-  RAND_bytes(reinterpret_cast<uint8_t*>(bytes), length);
+  if (RAND_bytes(reinterpret_cast<uint8_t*>(bytes), length) != 1) {
+    std::abort();
+  }
 }
 
 void RandBytes(absl::Span<uint8_t> bytes) {
-  RAND_bytes(bytes.data(), bytes.size());
+  if (RAND_bytes(bytes.data(), bytes.size()) != 1) {
+    std::abort();
+  }
 }
 
 }  // namespace nearby
