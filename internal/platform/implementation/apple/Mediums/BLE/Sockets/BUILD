@@ -56,7 +56,7 @@ objc_library(
         "//third_party/apple_frameworks:Foundation",
         "//third_party/apple_frameworks:QuartzCore",
     ] + select({
-        "@platforms//os:platform_ios": [
+        "@platforms//os:ios": [
             "//third_party/apple_frameworks:UIKit",
         ],
         "//conditions:default": [],
