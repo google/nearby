@@ -17,9 +17,9 @@
 
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/synchronization/notification.h"
@@ -34,11 +34,10 @@
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/medium_selector.h"
 #include "internal/flags/nearby_flags.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/thread_timer.h"
 
 namespace nearby {
 namespace connections {
@@ -105,10 +104,6 @@ class BwuManager : public EndpointManager::FrameProcessor {
                             DisconnectionReason reason) override;
 
   void Shutdown();
-
-  // After this is called, all tasks intended for the serial executor are
-  // invoked immediately on the calling thread.
-  void MakeSingleThreadedForTesting();
 
   // OnIncomingConnection is passed to the handlers during handler creation in
   // InitBwuHandlers. When explicitly passing handlers into the BwuManager
@@ -239,14 +234,19 @@ class BwuManager : public EndpointManager::FrameProcessor {
       bool record_analytic,
       location::nearby::proto::connections::OperationResultCode
           operation_result_code);
-  void CancelRetryUpgradeAlarm(const std::string& endpoint_id);
-  void CancelAllRetryUpgradeAlarms();
+  void CancelRetryUpgradeTimer(const std::string& endpoint_id)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+  // Only called during `Shutdown()` after `ShutdownExecutors()`.
+  void CancelAllRetryUpgradeTimers() ABSL_NO_THREAD_SAFETY_ANALYSIS;
+  // Must be called on `serial_executor_`.
   void TryNextBestUpgradeMediums(ClientProxy* client,
                                  const std::string& endpoint_id,
                                  std::vector<Medium> upgrade_mediums);
-  absl::Duration CalculateNextRetryDelay(const std::string& endpoint_id);
+  absl::Duration CalculateNextRetryDelay(const std::string& endpoint_id)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
   void RetryUpgradesAfterDelay(ClientProxy* client,
-                               const std::string& endpoint_id);
+                               const std::string& endpoint_id)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
   void AttemptToRecordBandwidthUpgradeErrorForUnknownEndpoint(
       location::nearby::proto::connections::BandwidthUpgradeResult result,
       location::nearby::proto::connections::BandwidthUpgradeErrorStage
@@ -275,8 +275,6 @@ class BwuManager : public EndpointManager::FrameProcessor {
   virtual location::nearby::connections::OsInfo GetLocalOsInfo(
       ClientProxy* client) const;
 
-  bool is_single_threaded_for_testing_ = false;
-
   Config config_;
 
   // The current bandwidth upgrade medium.
@@ -293,7 +291,6 @@ class BwuManager : public EndpointManager::FrameProcessor {
 
   EndpointManager* endpoint_manager_;
   EndpointChannelManager* channel_manager_;
-  ScheduledExecutor alarm_executor_;
   SingleThreadExecutor serial_executor_;
   // Stores each upgraded endpoint's previous EndpointChannel (that was
   // displaced in favor of a new EndpointChannel) temporarily, until it can
@@ -320,14 +317,16 @@ class BwuManager : public EndpointManager::FrameProcessor {
   absl::flat_hash_set<std::string> endpoints_in_upgrade_protocol_;
   // Maps endpointId -> timestamp of when the SAFE_TO_CLOSE message was written.
   absl::flat_hash_map<std::string, absl::Time> safe_to_close_write_timestamps_;
-  absl::flat_hash_map<
-      std::string, std::pair<std::unique_ptr<CancelableAlarm>, absl::Duration>>
-      retry_upgrade_alarms_;
+  // Only accessed on `serial_executor_` (or during `Shutdown()` after
+  // `ShutdownExecutors()`).
+  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>
+      retry_upgrade_timers_ ABSL_GUARDED_BY(serial_executor_);
   // Maps endpointId -> duration of delay before bwu retry.
-  // When bwu failed, retry_upgrade_alarms_ will clear the entry before the
-  // retry happen, then we can not find the last delay used in the alarm. Thus
+  // When bwu failed, retry_upgrade_timers_ will clear the entry before the
+  // retry happen, then we can not find the last delay used in the timer. Thus
   // using a different map to keep track of the delays per endpoint.
-  absl::flat_hash_map<std::string, absl::Duration> retry_delays_;
+  absl::flat_hash_map<std::string, absl::Duration> retry_delays_
+      ABSL_GUARDED_BY(serial_executor_);
 
   // Whether the dynamic role switch feature is enabled.
   bool is_dynamic_role_switch_enabled_ = NearbyFlags::GetInstance().GetBoolFlag(
