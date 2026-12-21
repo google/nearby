@@ -86,6 +86,7 @@ static const NSInteger kPacketSize = 20;
 @property(nonatomic) XCTestExpectation *dataReceivedExpectation;
 @property(nonatomic) XCTestExpectation *connectedExpectation;
 @property(nonatomic) XCTestExpectation *disconnectExpectation;
+@property(nonatomic) NSError *disconnectedError;
 @end
 
 @implementation GNSFakeSocketDelegate
@@ -99,6 +100,7 @@ static const NSInteger kPacketSize = 20;
 }
 
 - (void)socket:(GNSSocket *)socket didDisconnectWithError:(NSError *)error {
+  self.disconnectedError = error;
   [self.disconnectExpectation fulfill];
 }
 @end
@@ -924,6 +926,92 @@ static const NSInteger kPacketSize = 20;
       [[peripheralServiceManager description] containsString:@"CBService state: NotAdded"],
       @"Description should indicate NotAdded state after didRemoveCBService: %@",
       [peripheralServiceManager description]);
+}
+
+- (void)testSendDataOnDisconnectedSocketInvokesCompletionWithError {
+  CBUUID *serviceUUID = [CBUUID UUIDWithString:@"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"];
+  GNSPeripheralServiceManager *peripheralServiceManager =
+      [[GNSPeripheralServiceManager alloc] initWithBleServiceUUID:serviceUUID
+                                         addPairingCharacteristic:NO
+                                        shouldAcceptSocketHandler:^BOOL(GNSSocket *socket) {
+                                          return YES;
+                                        }];
+  GNSFakePeripheralManager *cbPeripheralManager = [[GNSFakePeripheralManager alloc] init];
+  GNSPeripheralManager *peripheralManager = [[GNSPeripheralManager alloc]
+      initWithPeripheralManager:(CBPeripheralManager *)cbPeripheralManager];
+  [peripheralServiceManager addedToPeripheralManager:peripheralManager
+                           bleServiceAddedCompletion:nil];
+  [peripheralServiceManager willAddCBService];
+  [peripheralServiceManager didAddCBServiceWithError:nil];
+
+  GNCFakeCBCentral *central = [[GNCFakeCBCentral alloc] initWithIdentifier:[NSUUID UUID]
+                                                  maximumUpdateValueLength:kPacketSize];
+  GNSSocket *socket = [[GNSSocket alloc] initWithOwner:peripheralServiceManager
+                                           centralPeer:(CBCentral *)central
+                                                 queue:dispatch_get_main_queue()];
+  XCTAssertFalse(socket.isConnected);
+
+  XCTestExpectation *completionExpectation =
+      [self expectationWithDescription:@"Completion invoked on disconnected socket"];
+  [peripheralServiceManager sendData:[@"hi" dataUsingEncoding:NSUTF8StringEncoding]
+                              socket:socket
+                          completion:^(NSError *error) {
+                            XCTAssertNotNil(error);
+                            XCTAssertEqual(error.code, GNSErrorLostConnection);
+                            [completionExpectation fulfill];
+                          }];
+  [self waitForExpectationsWithTimeout:2.0 handler:nil];
+}
+
+- (void)testErrorPacketWithMismatchedCounterDisconnects {
+  GNSFakeSocketDelegate *delegate = [[GNSFakeSocketDelegate alloc] init];
+  __block GNSSocket *strongSocket = nil;
+  GNSPeripheralServiceManager *peripheralServiceManager = [[GNSPeripheralServiceManager alloc]
+         initWithBleServiceUUID:[CBUUID UUIDWithString:@"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"]
+       addPairingCharacteristic:NO
+      shouldAcceptSocketHandler:^BOOL(GNSSocket *socket) {
+        strongSocket = socket;
+        strongSocket.delegate = delegate;
+        return YES;
+      }];
+
+  GNSFakePeripheralManager *cbPeripheralManager = [[GNSFakePeripheralManager alloc] init];
+  GNSPeripheralManager *peripheralManager = [[GNSPeripheralManager alloc]
+      initWithPeripheralManager:(CBPeripheralManager *)cbPeripheralManager];
+  [peripheralServiceManager addedToPeripheralManager:peripheralManager
+                           bleServiceAddedCompletion:nil];
+  [peripheralServiceManager willAddCBService];
+  [peripheralServiceManager didAddCBServiceWithError:nil];
+
+  GNCFakeCBCentral *central = [[GNCFakeCBCentral alloc] initWithIdentifier:[NSUUID UUID]
+                                                  maximumUpdateValueLength:kPacketSize];
+  GNSFakeCBATTRequest *req = [[GNSFakeCBATTRequest alloc] init];
+  req.central = (CBCentral *)central;
+  req.characteristic = peripheralServiceManager.weaveIncomingCharacteristic;
+  GNSWeaveConnectionRequestPacket *connReq =
+      [[GNSWeaveConnectionRequestPacket alloc] initWithMinVersion:1
+                                                       maxVersion:1
+                                                    maxPacketSize:0
+                                                             data:nil];
+  req.value = [connReq serialize];
+  [peripheralServiceManager processWriteRequest:(CBATTRequest *)req];
+  XCTAssertNotNil(strongSocket);
+  strongSocket.packetSize = kPacketSize;
+  [strongSocket didConnect];
+
+  delegate.disconnectExpectation =
+      [self expectationWithDescription:@"Socket disconnected on error packet"];
+  UInt8 wrongCounter = (strongSocket.receivePacketCounter + 3) % (kGNSMaxPacketCounterValue + 1);
+  GNSWeaveErrorPacket *errPacket =
+      [[GNSWeaveErrorPacket alloc] initWithPacketCounter:wrongCounter];
+  GNSFakeCBATTRequest *errReq = [[GNSFakeCBATTRequest alloc] init];
+  errReq.central = (CBCentral *)central;
+  errReq.characteristic = peripheralServiceManager.weaveIncomingCharacteristic;
+  errReq.value = [errPacket serialize];
+  [peripheralServiceManager processWriteRequest:(CBATTRequest *)errReq];
+
+  [self waitForExpectationsWithTimeout:2.0 handler:nil];
+  XCTAssertEqual(delegate.disconnectedError.code, GNSErrorWeaveErrorPacketReceived);
 }
 
 @end

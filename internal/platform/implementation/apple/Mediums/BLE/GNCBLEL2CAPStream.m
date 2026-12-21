@@ -206,6 +206,8 @@ enum { READ_BUFFER_SIZE = 409600 };
   GNCBLEL2CAPStreamWriteOperation *write =
       [[GNCBLEL2CAPStreamWriteOperation alloc] initWithData:data completionBlock:completionBlock];
   BOOL streamUnavailable = NO;
+  BOOL writeFailed = NO;
+  NSError *writeError = nil;
   @synchronized(_writeBufferArray) {
     if (_tornDown || !self.outputStream) {
       streamUnavailable = YES;
@@ -214,9 +216,12 @@ enum { READ_BUFFER_SIZE = 409600 };
 
       if (_writeBufferReadyForData) {
         _writeBufferReadyForData = NO;
-        [self sendWriteBufferData];
+        writeFailed = ![self sendWriteBufferDataWithError:&writeError];
       }
     }
+  }
+  if (writeFailed) {
+    [self handleWriteFailureWithError:writeError];
   }
   if (streamUnavailable) {
     GNCLoggerInfo(@"[NEARBY] Failing sendData because stream is unavailable or torn down.");
@@ -254,6 +259,8 @@ enum { READ_BUFFER_SIZE = 409600 };
   if ([stream isEqual:self.outputStream]) {
     switch (eventCode) {
       case NSStreamEventHasSpaceAvailable: {
+        BOOL writeFailed = NO;
+        NSError *writeError = nil;
         @synchronized(_writeBufferArray) {
           if (_tornDown || !self.outputStream) {
             return;
@@ -262,7 +269,10 @@ enum { READ_BUFFER_SIZE = 409600 };
             _writeBufferReadyForData = YES;
             return;
           }
-          [self sendWriteBufferData];
+          writeFailed = ![self sendWriteBufferDataWithError:&writeError];
+        }
+        if (writeFailed) {
+          [self handleWriteFailureWithError:writeError];
         }
         break;
       }
@@ -346,10 +356,11 @@ enum { READ_BUFFER_SIZE = 409600 };
 
 /// Sends data in the write buffer to the remote device.
 /// Must be called after synchronizing on |_writeBufferArray|.
-- (void)sendWriteBufferData {
+/// Returns NO if writing failed with an error (populated in |outError|).
+- (BOOL)sendWriteBufferDataWithError:(NSError **)outError {
   if (!_writeBufferArray.count) {
     GNCLoggerError(@"[NEARBY] sendWriteBufferData should not be called with empty buffer");
-    return;
+    return YES;
   }
 
   NSUInteger totalBytesToWrite = _writeBufferArray.firstObject.remainingData.length;
@@ -357,8 +368,12 @@ enum { READ_BUFFER_SIZE = 409600 };
       [self.outputStream write:(const uint8_t *)_writeBufferArray.firstObject.remainingData.bytes
                      maxLength:totalBytesToWrite];
   if (result < 0) {
-    GNCLoggerError(@"[NEARBY] Stream write error %@", self.outputStream.streamError);
-    return;
+    NSError *error = self.outputStream.streamError;
+    GNCLoggerError(@"[NEARBY] Stream write error %@", error);
+    if (outError) {
+      *outError = error;
+    }
+    return NO;
   }
 
   NSUInteger totalBytesWritten = (NSUInteger)result;
@@ -376,8 +391,17 @@ enum { READ_BUFFER_SIZE = 409600 };
     [_writeBufferArray.firstObject consumeBytes:totalBytesWritten];
     if (_writeBufferArray.firstObject.remainingData.length == 0) {
       GNCLoggerError(@"[NEARBY] Remaining data cannot be empty.");
-      return;
+      return YES;
     }
+  }
+  return YES;
+}
+
+- (void)handleWriteFailureWithError:(nullable NSError *)error {
+  [self tearDown];
+  [_delegate stream:self didDisconnectWithError:error];
+  if (_closedBlock) {
+    _closedBlock();
   }
 }
 

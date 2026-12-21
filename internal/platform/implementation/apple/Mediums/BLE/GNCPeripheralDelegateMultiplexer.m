@@ -102,6 +102,15 @@ NS_ASSUME_NONNULL_BEGIN
   }
 }
 
+- (void)gnc_peripheral:(id<GNCPeripheral>)peripheral
+     didModifyServices:(NSArray<CBService *> *)invalidatedServices {
+  for (id<GNCPeripheralDelegate> listener in [self allListeners]) {
+    if ([listener respondsToSelector:@selector(gnc_peripheral:didModifyServices:)]) {
+      [listener gnc_peripheral:peripheral didModifyServices:invalidatedServices];
+    }
+  }
+}
+
 #pragma mark - CBPeripheralDelegate
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(nullable NSError *)error {
@@ -140,6 +149,15 @@ NS_ASSUME_NONNULL_BEGIN
   for (id<GNCPeripheralDelegate> listener in [self allListeners]) {
     if ([listener respondsToSelector:@selector(peripheral:didOpenL2CAPChannel:error:)]) {
       [listener peripheral:peripheral didOpenL2CAPChannel:channel error:error];
+    }
+  }
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral
+    didModifyServices:(NSArray<CBService *> *)invalidatedServices {
+  for (id<GNCPeripheralDelegate> listener in [self allListeners]) {
+    if ([listener respondsToSelector:@selector(peripheral:didModifyServices:)]) {
+      [listener peripheral:peripheral didModifyServices:invalidatedServices];
     }
   }
 }
