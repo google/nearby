@@ -421,7 +421,7 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
-        "@googletest//:gtest_for_library_testonly",
+        "@googletest//:gtest_for_library",
     ],
 )
 

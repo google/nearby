@@ -90,7 +90,6 @@ cc_library(
         "webrtc.h",
         "webrtc_platform.h",
     ],
-    compatible_with = ["//buildenv/target:non_prod"],
     visibility = [
         "//:__subpackages__",
     ],
@@ -183,7 +182,7 @@ cc_library(
     ],
     deps = [
     ] + select({
-        "@platforms//os:platform_macos": [
+        "@platforms//os:macos": [
             "//internal/platform/implementation/apple",
         ],
         "@platforms//os:windows": [
