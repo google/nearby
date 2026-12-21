@@ -557,6 +557,10 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
     [self handleWeaveError:GNSErrorParsingWeavePacket socket:_socket];
     return;
   }
+  if ([packet isKindOfClass:[GNSWeaveErrorPacket class]]) {
+    [packet visitWithHandler:self context:nil];
+    return;
+  }
   if (packet.packetCounter != _socket.receivePacketCounter) {
     GNCLoggerError(@"Wrong packet counter, [received %d, expected %d].", packet.packetCounter,
                    _socket.receivePacketCounter);
@@ -565,6 +569,20 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
   }
   [packet visitWithHandler:self context:nil];
   [_socket incrementReceivePacketCounter];
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral
+    didModifyServices:(NSArray<CBService *> *)invalidatedServices {
+  if (peripheral != _cbPeripheral) {
+    return;
+  }
+  if (_state == GNSCentralPeerManagerStateNotConnected ||
+      _state == GNSCentralPeerManagerStateBleDisconnecting) {
+    return;
+  }
+  GNCLoggerInfo(@"Peripheral modified services (%lu invalidated); disconnecting peer %@.",
+                (unsigned long)invalidatedServices.count, _cbPeripheral);
+  [self disconnectingWithError:GNSErrorWithCode(GNSErrorLostConnection)];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral

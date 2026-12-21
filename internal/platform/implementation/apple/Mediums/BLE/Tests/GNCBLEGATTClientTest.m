@@ -1367,4 +1367,45 @@ static NSString *const kCharacteristicUUID2 = @"00000000-0000-3000-8000-00000000
   [self waitForExpectations:@[ broadcasterStoppedExpectation ] timeout:2];
 }
 
+- (void)testDidModifyServicesRetiresLinkAndFailsPendingDiscovery {
+  CBUUID *serviceUUID = [CBUUID UUIDWithString:kServiceUUID1];
+  CBUUID *characteristicUUID = [CBUUID UUIDWithString:kCharacteristicUUID1];
+  GNCInterceptingFakePeripheral *fakePeripheral = [[GNCInterceptingFakePeripheral alloc] init];
+  GNCPeripheralDelegateMultiplexer *multiplexer =
+      [[GNCPeripheralDelegateMultiplexer alloc] init];
+  fakePeripheral.peripheralDelegate = multiplexer;
+
+  XCTestExpectation *discoverStartedExpectation =
+      [self expectationWithDescription:@"Discover services started"];
+  XCTestExpectation *discoverFailedExpectation =
+      [self expectationWithDescription:@"Discover failed on didModifyServices"];
+  XCTestExpectation *disconnectExpectation =
+      [self expectationWithDescription:@"Disconnect requested on didModifyServices"];
+
+  fakePeripheral.discoverServicesDelayProvider =
+      ^NSTimeInterval(NSArray<CBUUID *> *__unused serviceUUIDs) {
+        [discoverStartedExpectation fulfill];
+        return 5.0;
+      };
+
+  GNCBLEGATTClient *gattClient = [[GNCBLEGATTClient alloc]
+               initWithPeripheral:fakePeripheral
+      requestDisconnectionHandler:^(id<GNCPeripheral> peripheral) {
+        XCTAssertEqualObjects(peripheral.identifier, fakePeripheral.identifier);
+        [disconnectExpectation fulfill];
+      }];
+
+  [gattClient discoverCharacteristicsWithUUIDs:@[ characteristicUUID ]
+                                   serviceUUID:serviceUUID
+                             completionHandler:^(NSError *error) {
+                               XCTAssertNotNil(error);
+                               XCTAssertEqual(error.code, GNCBLEErrorInvalidServiceData);
+                               [discoverFailedExpectation fulfill];
+                             }];
+
+  [self waitForExpectations:@[ discoverStartedExpectation ] timeout:2];
+  [multiplexer gnc_peripheral:fakePeripheral didModifyServices:@[]];
+  [self waitForExpectations:@[ discoverFailedExpectation, disconnectExpectation ] timeout:2];
+}
+
 @end

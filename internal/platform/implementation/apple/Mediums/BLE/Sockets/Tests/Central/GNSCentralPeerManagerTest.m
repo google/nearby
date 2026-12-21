@@ -878,4 +878,28 @@ static FakeTimer *gTimer;
   XCTAssertEqual(_socketDelegate.disconnectedError.code, GNSErrorUnexpectedWeaveControlPacket);
 }
 
+- (void)testErrorPacketWithMismatchedCounterDisconnectsAsWeaveError {
+  [self simulateConnectedSocketWithPairingChar:NO];
+  XCTAssertNotNil(_socket);
+  UInt8 wrongCounter = (_socket.receivePacketCounter + 3) % (kGNSMaxPacketCounterValue + 1);
+  GNSWeaveErrorPacket *errorPacket =
+      [[GNSWeaveErrorPacket alloc] initWithPacketCounter:wrongCounter];
+  _fromPeripheralCharacteristic.value = [errorPacket serialize];
+
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral
+      didUpdateValueForCharacteristic:(CBCharacteristic *)_fromPeripheralCharacteristic
+                                error:nil];
+
+  XCTAssertTrue(_centralManager.cancelConnectionCalled);
+}
+
+- (void)testDidModifyServicesDisconnectsConnectedPeer {
+  [self simulateConnectedSocketWithPairingChar:NO];
+  XCTAssertNotNil(_socket);
+
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral didModifyServices:@[]];
+
+  XCTAssertTrue(_centralManager.cancelConnectionCalled);
+}
+
 @end

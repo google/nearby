@@ -18,6 +18,53 @@
 
 #import "internal/platform/implementation/apple/Mediums/BLE/Tests/GNCBLEL2CAPFakeInputOutputStream.h"
 
+@interface GNCBLEL2CAPStream (Testing)
+- (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)eventCode;
+@end
+
+@interface GNCFailingOutputStream : NSOutputStream
+@property(nonatomic) NSError *simulatedError;
+@end
+
+@implementation GNCFailingOutputStream {
+  NSStreamStatus _status;
+  __weak id<NSStreamDelegate> _delegate;
+}
+
+- (id<NSStreamDelegate>)delegate {
+  return _delegate;
+}
+
+- (void)setDelegate:(id<NSStreamDelegate>)delegate {
+  _delegate = delegate;
+}
+
+- (void)open {
+  _status = NSStreamStatusOpen;
+}
+
+- (void)close {
+  _status = NSStreamStatusClosed;
+}
+
+- (NSStreamStatus)streamStatus {
+  return _status;
+}
+
+- (NSError *)streamError {
+  return _simulatedError;
+}
+
+- (BOOL)hasSpaceAvailable {
+  return YES;
+}
+
+- (NSInteger)write:(const uint8_t *)buffer maxLength:(NSUInteger)len {
+  return -1;
+}
+
+@end
+
 @interface GNCBLEL2CAPStreamTest : XCTestCase
 @end
 
@@ -530,6 +577,35 @@
                    [drainExpectation fulfill];
                  });
   [self waitForExpectations:@[ drainExpectation ] timeout:1.0];
+}
+
+- (void)testSendDataWriteErrorTearsDownAndFailsPendingWrite {
+  NSData *dummyData = [@"dummyData" dataUsingEncoding:NSASCIIStringEncoding];
+  _fakeInputOutputStream =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:dummyData.length * 2];
+
+  GNCFailingOutputStream *failingOutputStream = [[GNCFailingOutputStream alloc] init];
+  failingOutputStream.simulatedError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
+
+  XCTestExpectation *closedExpectation = [self expectationWithDescription:@"closedBlock called"];
+  XCTestExpectation *failedWriteExpectation =
+      [self expectationWithDescription:@"write failed with NO"];
+
+  _stream = [[GNCBLEL2CAPStream alloc]
+      initWithClosedBlock:^{
+        [closedExpectation fulfill];
+      }
+              inputStream:_fakeInputOutputStream.inputStream
+             outputStream:failingOutputStream];
+
+  [_stream sendData:dummyData
+      completionBlock:^(BOOL result) {
+        XCTAssertFalse(result);
+        [failedWriteExpectation fulfill];
+      }];
+  [_stream stream:failingOutputStream handleEvent:NSStreamEventHasSpaceAvailable];
+
+  [self waitForExpectations:@[ closedExpectation, failedWriteExpectation ] timeout:2.0];
 }
 
 @end

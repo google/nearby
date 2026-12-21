@@ -564,6 +564,32 @@ static dispatch_semaphore_t GNCDiscoverySemaphoreForPeripheral(id<GNCPeripheral>
   });
 }
 
+- (void)gnc_peripheral:(id<GNCPeripheral>)peripheral
+     didModifyServices:(NSArray<CBService *> *)invalidatedServices {
+  if (![peripheral.identifier isEqual:_peripheral.identifier]) {
+    return;
+  }
+  GNCLoggerInfo(@"Peripheral modified services (%lu invalidated); retiring GATT client link.",
+                (unsigned long)invalidatedServices.count);
+  NSError *error = InvalidServiceDataError();
+  [_dataLock lock];
+  GNCDiscoverCharacteristicsRequest *discoverRequest = _currentDiscoverCharacteristicsRequest;
+  _currentDiscoverCharacteristicsRequest = nil;
+  GNCReadCharacteristicValueRequest *readRequest = _currentReadCharacteristicValueRequest;
+  _currentReadCharacteristicValueRequest = nil;
+  [_dataLock unlock];
+
+  if (discoverRequest) {
+    [self completeDiscoverCharacteristicsRequest:discoverRequest
+                                           error:error
+                          signalRequestSemaphore:YES];
+  }
+  if (readRequest) {
+    [self completeReadCharacteristicValueRequest:readRequest value:nil error:error];
+  }
+  [self disconnect];
+}
+
 #pragma mark - CBPeripheralDelegate
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(nullable NSError *)error {
@@ -586,6 +612,13 @@ static dispatch_semaphore_t GNCDiscoverySemaphoreForPeripheral(id<GNCPeripheral>
                               error:(nullable NSError *)error {
   if ([self respondsToSelector:@selector(gnc_peripheral:didUpdateValueForCharacteristic:error:)]) {
     [self gnc_peripheral:peripheral didUpdateValueForCharacteristic:characteristic error:error];
+  }
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral
+    didModifyServices:(NSArray<CBService *> *)invalidatedServices {
+  if ([self respondsToSelector:@selector(gnc_peripheral:didModifyServices:)]) {
+    [self gnc_peripheral:peripheral didModifyServices:invalidatedServices];
   }
 }
 

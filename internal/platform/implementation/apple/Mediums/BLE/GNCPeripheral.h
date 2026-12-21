@@ -190,6 +190,15 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)gnc_peripheral:(id<GNCPeripheral>)peripheral
     didOpenL2CAPChannel:(CBL2CAPChannel *)characteristic
                   error:(nullable NSError *)error;
+
+/**
+ * Tells the delegate that a peripheral's services changed.
+ *
+ * @param peripheral The peripheral providing this information.
+ * @param invalidatedServices The invalidated services.
+ */
+- (void)gnc_peripheral:(id<GNCPeripheral>)peripheral
+     didModifyServices:(NSArray<CBService *> *)invalidatedServices;
 @end
 
 /**

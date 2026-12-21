@@ -327,6 +327,10 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
     GNCLoggerInfo(@"Non-request weave packet received when no socket exists -- ignoring");
     return;
   }
+  if ([packet isKindOfClass:[GNSWeaveErrorPacket class]]) {
+    [packet visitWithHandler:self context:request];
+    return;
+  }
   UInt8 expectedCounter = [packet isKindOfClass:[GNSWeaveConnectionRequestPacket class]]
                               ? 0
                               : socket.receivePacketCounter;
@@ -459,6 +463,14 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
   [_peripheralManager
       updateOutgoingCharOnSocket:socket
                      withHandler:^{
+                       if (!socket.isConnected) {
+                         if (completion) {
+                           dispatch_async(_queue, ^{
+                             completion(GNSErrorWithCode(GNSErrorLostConnection));
+                           });
+                         }
+                         return YES;
+                       }
                        if (self.cbServiceState == GNSBluetoothServiceStateNotAdded) {
                          if (completion) {
                            dispatch_async(_queue, ^{
@@ -541,6 +553,10 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
     _sockets[socket.peerIdentifier] = socket;
 
     dispatch_async(_queue, ^{
+      if (_sockets[socket.peerIdentifier] != socket) {
+        GNCLoggerInfo(@"Socket %@ removed before connection confirm could be sent.", socket);
+        return;
+      }
       GNCLoggerInfo(@"Sending connection confirm packet.");
       GNSWeaveConnectionConfirmPacket *confirm =
           [[GNSWeaveConnectionConfirmPacket alloc] initWithVersion:kWeaveVersionSupported
