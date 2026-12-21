@@ -2239,6 +2239,44 @@ TEST_F(
   env_.Stop();
 }
 
+TEST_F(BleTest, StartRegularAdvertisingStopsExtendedAndRetriesLegacyOnGattFail) {
+  std::vector<bool> gatt_extended_flags;
+  int stop_extended_calls = 0;
+
+  bool result = Ble::StartRegularAdvertisingWithFallback(
+      /*extended_available=*/true,
+      /*start_extended=*/[]() { return true; },
+      /*stop_extended=*/[&]() { ++stop_extended_calls; },
+      /*start_gatt=*/
+      [&](bool extended_advertised) {
+        gatt_extended_flags.push_back(extended_advertised);
+        return !extended_advertised;
+      });
+
+  EXPECT_TRUE(result);
+  EXPECT_EQ(stop_extended_calls, 1);
+  EXPECT_THAT(gatt_extended_flags, testing::ElementsAre(true, false));
+}
+
+TEST_F(BleTest, StartRegularAdvertisingDoesNotStopExtendedWhenGattSucceeds) {
+  std::vector<bool> gatt_extended_flags;
+  int stop_extended_calls = 0;
+
+  bool result = Ble::StartRegularAdvertisingWithFallback(
+      /*extended_available=*/true,
+      /*start_extended=*/[]() { return true; },
+      /*stop_extended=*/[&]() { ++stop_extended_calls; },
+      /*start_gatt=*/
+      [&](bool extended_advertised) {
+        gatt_extended_flags.push_back(extended_advertised);
+        return true;
+      });
+
+  EXPECT_TRUE(result);
+  EXPECT_EQ(stop_extended_calls, 0);
+  EXPECT_THAT(gatt_extended_flags, testing::ElementsAre(true));
+}
+
 }  // namespace
 }  // namespace connections
 }  // namespace nearby

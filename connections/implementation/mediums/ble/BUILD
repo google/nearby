@@ -141,6 +141,7 @@ cc_library(
         "//internal/platform:util",
         "//internal/platform:uuid",
         "//internal/platform/implementation:comm",
+        "//internal/platform/implementation:platform",
         "//internal/platform/implementation:types",
         "//proto/mediums:ble_frames_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
@@ -186,6 +187,7 @@ cc_test(
         "//internal/platform:types",
         "//internal/platform:uuid",
         "//internal/platform/implementation:comm",
+        "//internal/platform/implementation:platform",
         "//internal/platform/implementation/g3",  # buildcleaner: keep
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/hash:hash_testing",

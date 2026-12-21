@@ -18,10 +18,14 @@
 #include <string>
 
 #include "gtest/gtest.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "connections/implementation/mediums/ble/ble_utils.h"
+#include "connections/implementation/mediums/ble/instant_on_lost_advertisement.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/medium_environment.h"
 
 namespace nearby {
@@ -150,6 +154,42 @@ TEST_F(InstantOnLostManagerTest, RemoveExpiredOnLostAdvertisement) {
   instant_on_lost_manager().OnAdvertisingStopped(std::string(kServiceIdA));
   EXPECT_TRUE(instant_on_lost_manager().IsOnLostAdvertisingForTesting());
   EXPECT_EQ(instant_on_lost_manager().GetOnLostHashesForTesting().size(), 2);
+}
+
+TEST_F(InstantOnLostManagerTest, AppleMaxHashCountFitsMacOsLocalNameLimit) {
+  int apple_max =
+      InstantOnLostManager::GetMaxAdvertisingOnLostHashCount(api::OSName::kApple);
+  EXPECT_EQ(apple_max, 3);
+  EXPECT_EQ(InstantOnLostManager::GetMaxAdvertisingOnLostHashCount(
+                api::OSName::kLinux),
+            InstantOnLostAdvertisement::kMaxHashCount);
+
+  InstantOnLostManager apple_manager(apple_max);
+  apple_manager.OnAdvertisingStarted(std::string(kServiceIdA),
+                                     ByteArray(kData1.data(), kData1.size()));
+  apple_manager.OnAdvertisingStopped(std::string(kServiceIdA));
+  apple_manager.OnAdvertisingStarted(std::string(kServiceIdA),
+                                     ByteArray(kData2.data(), kData2.size()));
+  apple_manager.OnAdvertisingStopped(std::string(kServiceIdA));
+  apple_manager.OnAdvertisingStarted(std::string(kServiceIdA),
+                                     ByteArray(kData3.data(), kData3.size()));
+  apple_manager.OnAdvertisingStopped(std::string(kServiceIdA));
+  apple_manager.OnAdvertisingStarted(std::string(kServiceIdB),
+                                     ByteArray(kData4.data(), kData4.size()));
+  apple_manager.OnAdvertisingStopped(std::string(kServiceIdB));
+
+  auto hashes = apple_manager.GetOnLostHashesForTesting();
+  EXPECT_EQ(hashes.size(), 3);
+  auto on_lost_adv = InstantOnLostAdvertisement::CreateFromHashes(hashes);
+  ASSERT_TRUE(on_lost_adv.ok());
+  std::string encoded;
+  absl::WebSafeBase64Escape(on_lost_adv->ToBytes(), &encoded);
+  // Strip any padding '=' if present.
+  while (!encoded.empty() && encoded.back() == '=') {
+    encoded.pop_back();
+  }
+  EXPECT_LE(encoded.size(), 20);
+  apple_manager.Shutdown();
 }
 
 }  // namespace

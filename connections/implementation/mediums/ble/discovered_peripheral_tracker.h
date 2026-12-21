@@ -16,6 +16,7 @@
 #define CORE_INTERNAL_MEDIUMS_BLE_DISCOVERED_PERIPHERAL_TRACKER_H_
 
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -163,6 +164,12 @@ class DiscoveredPeripheralTracker {
     BleAdvertisementHeader advertisement_header;
     AdvertisementFetcher advertisement_fetcher;
     absl::Time scheduled_time;
+    uint64_t fetch_epoch = 0;
+  };
+
+  struct LostHashInfo {
+    absl::Time timestamp;
+    uint64_t epoch;
   };
 
   friend class DiscoveredPeripheralTrackerTest;
@@ -221,7 +228,9 @@ class DiscoveredPeripheralTracker {
       BlePeripheral peripheral,
       const BleAdvertisementHeader& advertisement_header,
       const std::vector<const ByteArray*>& gatt_advertisement_bytes_list,
-      const Uuid& service_uuid) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+      const Uuid& service_uuid,
+      std::optional<uint64_t> fetch_epoch = std::nullopt)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Returns a map of service IDs to GATT advertisements who belong to a tracked
   // service ID.
@@ -285,7 +294,7 @@ class DiscoveredPeripheralTracker {
   void FetchRawAdvertisementsInThread(
       BlePeripheral peripheral,
       const BleAdvertisementHeader& advertisement_header,
-      AdvertisementFetcher advertisement_fetcher);
+      AdvertisementFetcher advertisement_fetcher, uint64_t fetch_epoch);
 
   // The main loop for the GATT fetching thread.
   void GattFetchingLoop();
@@ -312,6 +321,9 @@ class DiscoveredPeripheralTracker {
   // Helps to handle advertisement for Instant On lost.
   bool IsInstantLostAdvertisement(
       const BleAdvertisementHeader& advertisement_header)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  bool IsFencedByLostHistory(const BleAdvertisement& gatt_advertisement,
+                             uint64_t fetch_epoch)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void AddInstantLostAdvertisement(
       const BleAdvertisementHeader& advertisement_header)
@@ -384,6 +396,9 @@ class DiscoveredPeripheralTracker {
   // Maps an advertisement header's hash with the time it's reported lost.
   // Ignores subsequent discovery events for the same advertisement header.
   absl::flat_hash_map<std::string, absl::Time> lost_advertisment_infos_
+      ABSL_GUARDED_BY(mutex_);
+  uint64_t lost_history_epoch_ ABSL_GUARDED_BY(mutex_) = 0;
+  absl::flat_hash_map<std::string, LostHashInfo> lost_hash_history_
       ABSL_GUARDED_BY(mutex_);
   absl::Time last_lost_info_update_time_ ABSL_GUARDED_BY(mutex_) =
       absl::InfinitePast();
