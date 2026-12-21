@@ -485,6 +485,80 @@ TEST_F(BaseSocketTest, TestDisconnectOnBadDataPacketCounter) {
   EXPECT_FALSE(connected_);
 }
 
+TEST_F(BaseSocketTest, TestMultiPacketSurvivesDelayBetweenPackets) {
+  socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
+  connection_.OnRemoteTransmitProxy(
+      CreateDataPacket(0, true, false, ByteArray("\x01\x02")).GetBytes());
+  absl::SleepFor(absl::Milliseconds(20));
+  EXPECT_TRUE(socket_.IsConnected());
+  connection_.OnRemoteTransmitProxy(
+      CreateDataPacket(1, false, true, ByteArray("\x03")).GetBytes());
+  ASSERT_EQ(1, messages_read_.size());
+  EXPECT_EQ(messages_read_[0], "\x01\x02\x03");
+}
+
+TEST_F(BaseSocketTest, TestDisconnectQuietlyWhenConnectedInvokesCallback) {
+  socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_TRUE(socket_.IsConnected());
+  socket_.DisconnectQuietlyProxy();
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_FALSE(socket_.IsConnected());
+  absl::MutexLock lock(mutex_);
+  EXPECT_FALSE(connected_);
+}
+
+TEST_F(BaseSocketTest, TestErrorPacketWithWrongCounterDisconnectsWithoutDataLoss) {
+  socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
+  Packet err = Packet::CreateErrorPacket();
+  EXPECT_OK(err.SetPacketCounter(5));
+  connection_.OnRemoteTransmitProxy(err.GetBytes());
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_TRUE(error_status_.ok());
+  EXPECT_FALSE(socket_.IsConnected());
+  absl::MutexLock lock(mutex_);
+  EXPECT_FALSE(connected_);
+}
+
+TEST_F(BaseSocketTest, TestDisconnectFailsQueuedWriteFuture) {
+  connection_.SetInstantTransmit(false);
+  socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
+  auto future = socket_.Write(ByteArray("\x01\x02\x03"));
+  absl::SleepFor(absl::Milliseconds(10));
+  socket_.Disconnect();
+  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_TRUE(future.IsSet());
+  EXPECT_THAT(future.Get().GetResult(),
+              testing::status::StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST_F(BaseSocketTest, TestPartialWriteFailureFailsFutureAndStopsNextFragment) {
+  connection_.SetInstantTransmit(false);
+  socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
+  auto future = socket_.Write(ByteArray("\x01\x02\x03"));
+  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_FALSE(connection_.NoMorePackets());
+  (void)connection_.PollWrittenPacket();
+
+  connection_.OnTransmitProxy(absl::InternalError("write failed"));
+  absl::SleepFor(absl::Milliseconds(10));
+
+  ASSERT_TRUE(future.IsSet());
+  EXPECT_THAT(future.Get().GetResult(),
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+  // Next packet written (if any) must be the error control packet, NOT the
+  // second data fragment.
+  while (!connection_.NoMorePackets()) {
+    auto pkt = Packet::FromBytes(ByteArray(connection_.PollWrittenPacket()));
+    ASSERT_OK(pkt);
+    EXPECT_TRUE(pkt->IsControlPacket());
+  }
+}
+
 }  // namespace
 }  // namespace weave
 }  // namespace nearby

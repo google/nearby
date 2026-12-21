@@ -33,16 +33,27 @@ absl::Status Packetizer::AddPacket(Packet packet) {
         "Call GetMessage() first to retrieve message before adding another "
         "packet.");
   }
-  if (pending_payloads_.empty() && !packet.IsFirstPacket()) {
+  if (!in_progress_ && !packet.IsFirstPacket()) {
     return absl::InvalidArgumentError(
         "First packet added must be marked as the first packet.");
   }
-  if (!pending_payloads_.empty() && packet.IsFirstPacket()) {
+  if (in_progress_ && packet.IsFirstPacket()) {
     return absl::InvalidArgumentError(
         "Packet marked as first packet cannot be added if there are existing "
         "packets.");
   }
-  absl::StrAppend(&pending_payloads_, packet.GetPayload());
+  std::string payload = packet.GetPayload();
+  if (payload.empty() && !packet.IsLastPacket()) {
+    ++consecutive_empty_packets_;
+    if (consecutive_empty_packets_ > kMaxConsecutiveEmptyPackets) {
+      return absl::ResourceExhaustedError(
+          "Too many consecutive empty non-last data packets.");
+    }
+  } else {
+    consecutive_empty_packets_ = 0;
+  }
+  in_progress_ = true;
+  absl::StrAppend(&pending_payloads_, payload);
   if (packet.IsLastPacket()) {
     is_message_complete_ = true;
   }
@@ -57,14 +68,18 @@ absl::StatusOr<ByteArray> Packetizer::TakeMessage() {
   }
   ByteArray message = ByteArray(std::move(pending_payloads_));
   pending_payloads_.clear();
+  in_progress_ = false;
   is_message_complete_ = false;
+  consecutive_empty_packets_ = 0;
   return message;
 }
 
 void Packetizer::Reset() {
   absl::MutexLock lock(mutex_);
   pending_payloads_.clear();
+  in_progress_ = false;
   is_message_complete_ = false;
+  consecutive_empty_packets_ = 0;
 }
 
 }  // namespace weave

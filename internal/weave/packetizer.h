@@ -47,9 +47,13 @@ class Packetizer {
   void Reset() ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
+  static constexpr int kMaxConsecutiveEmptyPackets = 32;
+
   absl::Mutex mutex_;
   std::string pending_payloads_ ABSL_GUARDED_BY(mutex_);
+  bool in_progress_ ABSL_GUARDED_BY(mutex_) = false;
   bool is_message_complete_ ABSL_GUARDED_BY(mutex_) = false;
+  int consecutive_empty_packets_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 }  // namespace weave
 }  // namespace nearby

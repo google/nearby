@@ -58,16 +58,17 @@ BaseSocket::BaseSocket(const Connection& connection, SocketCallback&& callback)
                DisconnectInternal(packet.status());
                return;
              }
-             bool isRemotePacketCounterExpected =
-                 IsRemotePacketCounterExpected(packet->GetPacketCounter());
              if (packet->IsControlPacket()) {
-               if (!isRemotePacketCounterExpected) {
-                 // Increment the counter by 1, ignoring the result.
-                 remote_packet_counter_generator_.Next();
+               if (packet->GetControlCommandNumber() ==
+                   Packet::ControlPacketType::kControlError) {
+                 OnReceiveControlPacket(std::move(*packet));
+                 DisconnectQuietly();
+                 return;
                }
+               IsRemotePacketCounterExpected(packet->GetPacketCounter());
                OnReceiveControlPacket(std::move(*packet));
              } else {
-               if (isRemotePacketCounterExpected) {
+               if (IsRemotePacketCounterExpected(packet->GetPacketCounter())) {
                  OnReceiveDataPacket(std::move(*packet));
                } else {
                  Disconnect();
@@ -155,8 +156,8 @@ void BaseSocket::OnWriteRequestWriteComplete(absl::Status status) {
                 control_request_queue_.pop_front();
               } else if (current_message_ != nullptr) {
                 LOG(INFO) << "OnWriteResult current is not null";
-                if (current_message_->IsFinished()) {
-                  LOG(INFO) << "OnWriteResult current finished";
+                if (!status.ok() || current_message_->IsFinished()) {
+                  LOG(INFO) << "OnWriteResult current finished or failed";
                   current_message_->SetWriteStatus(status);
                   if (!message_request_queue_.empty() &&
                       current_message_ == &message_request_queue_.front()) {
@@ -166,6 +167,9 @@ void BaseSocket::OnWriteRequestWriteComplete(absl::Status status) {
                   }
                 }
               }
+            }
+            if (!status.ok()) {
+              return;
             }
             TryWriteNextMessage();
           });
@@ -195,6 +199,9 @@ void BaseSocket::Disconnect() {
       WriteControlPacket(Packet::CreateErrorPacket());
       {
         absl::MutexLock lock(mutex_);
+        for (auto& request : message_request_queue_) {
+          request.SetWriteStatus(absl::CancelledError("Socket disconnected."));
+        }
         current_message_ = nullptr;
         message_request_queue_.clear();
         state_ = SocketConnectionState::kDisconnecting;
@@ -212,6 +219,7 @@ void BaseSocket::DisconnectQuietly() {
                           {
                             absl::MutexLock lock(mutex_);
                             was_connected =
+                                state_ == SocketConnectionState::kConnected ||
                                 state_ == SocketConnectionState::kDisconnecting;
                           }
 
@@ -224,6 +232,10 @@ void BaseSocket::DisconnectQuietly() {
                           // Dump message and control queue.
                           {
                             absl::MutexLock lock(mutex_);
+                            for (auto& request : message_request_queue_) {
+                              request.SetWriteStatus(
+                                  absl::CancelledError("Socket disconnected."));
+                            }
                             message_request_queue_.clear();
                             control_request_queue_.clear();
                             current_control_ = nullptr;
@@ -243,7 +255,9 @@ void BaseSocket::OnReceiveDataPacket(Packet packet) {
   }
   absl::StatusOr<ByteArray> message = packetizer_.TakeMessage();
   if (!message.ok()) {
-    DisconnectInternal(message.status());
+    if (!absl::IsUnavailable(message.status())) {
+      DisconnectInternal(message.status());
+    }
     return;
   }
   socket_callback_.on_receive_cb(message->string_data());
