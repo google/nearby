@@ -76,6 +76,6 @@ cc_library(
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
-        "@googletest//:gtest_for_library_testonly",
+        "@googletest//:gtest_for_library",
     ],
 )

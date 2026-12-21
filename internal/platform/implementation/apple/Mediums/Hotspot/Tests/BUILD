@@ -14,7 +14,7 @@
 
 load("@rules_apple//apple:ios.bzl", "ios_unit_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
-load("//third_party/nearby:minimum_os.bzl", "IOS_MINIMUM_OS")
+load("//:minimum_os.bzl", "IOS_MINIMUM_OS")
 
 objc_library(
     name = "HotspotTestslib",
@@ -31,7 +31,7 @@ objc_library(
         "//third_party/apple_frameworks:XCTest",
         "//third_party/objective_c/ocmock/v3:OCMock",
     ] + select({
-        "@platforms//os:platform_macos": [
+        "@platforms//os:macos": [
             "//third_party/apple_frameworks:CoreWLAN",
         ],
         "//conditions:default": [],

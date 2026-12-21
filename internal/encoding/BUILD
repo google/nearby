@@ -23,7 +23,6 @@ cc_library(
     name = "base85",
     srcs = ["base85.cc"],
     hdrs = ["base85.h"],
-    compatible_with = ["//buildenv/target:non_prod"],
     deps = [
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:string_view",
