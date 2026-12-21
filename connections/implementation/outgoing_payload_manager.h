@@ -57,9 +57,15 @@ class OutgoingPayloadManager {
                    const std::vector<std::string>& endpoint_ids,
                    Payload payload);
 
-  // Returns true if `payload_id` was tracked as an outgoing payload and
-  // marked canceled.
-  bool CancelPayload(Payload::Id payload_id);
+  // Returns true if `payload_id` for `client_id` was tracked as an outgoing
+  // payload and marked canceled.
+  bool CancelPayload(int64_t client_id, Payload::Id payload_id);
+  // Cancels and closes all outgoing payloads belonging to `client_id` and
+  // blocks until any already-started `SendPayload` tasks for `client_id`
+  // have completed on the outgoing payload executors (unstarted queued tasks
+  // are marked canceled and skipped without blocking behind other clients).
+  void CancelPayloadsForClientAndWait(int64_t client_id)
+      ABSL_LOCKS_EXCLUDED(mutex_);
   void CancelAllPayloadsAndWait() ABSL_LOCKS_EXCLUDED(mutex_);
   void ShutdownExecutors();
   void StopTrackingAllPayloads();
@@ -79,6 +85,15 @@ class OutgoingPayloadManager {
                                 payload_transfer_frame);
 
  private:
+  struct SendTask {
+    int64_t client_id = 0;
+    Payload::Id payload_id = 0;
+    // Guarded by OutgoingPayloadManager::mutex_.
+    bool started = false;
+    // Guarded by OutgoingPayloadManager::mutex_.
+    bool canceled = false;
+  };
+
   // Information about an endpoint for a particular payload.
   struct EndpointInfo {
     // Status set for the endpoint out-of-band via a ControlMessage.
@@ -173,34 +188,41 @@ class OutgoingPayloadManager {
   };
 
   // Tracks and manages OutgoingPendingPayload objects in a synchronized
-  // manner.
+  // manner, segregated by client ID.
   class OutgoingPendingPayloads {
    public:
     OutgoingPendingPayloads() = default;
     ~OutgoingPendingPayloads() = default;
 
     void StartTrackingPayload(
-        Payload::Id payload_id,
+        int64_t client_id, Payload::Id payload_id,
         std::unique_ptr<OutgoingPendingPayload> pending_payload)
         ABSL_LOCKS_EXCLUDED(mutex_);
-    void StopTrackingPayload(Payload::Id payload_id)
+    void StopTrackingPayload(int64_t client_id, Payload::Id payload_id)
         ABSL_LOCKS_EXCLUDED(mutex_);
     void StopTrackingAllPayloads() ABSL_LOCKS_EXCLUDED(mutex_);
     std::shared_ptr<OutgoingPendingPayload> GetPayload(
-        Payload::Id payload_id) const ABSL_LOCKS_EXCLUDED(mutex_);
-    // Calls `callback` for each tracked payload. The callback must not call
-    // other `OutgoingPendingPayloads` methods.
+        int64_t client_id, Payload::Id payload_id) const
+        ABSL_LOCKS_EXCLUDED(mutex_);
+    // Calls `callback` for each tracked payload across all clients. The
+    // callback must not call other `OutgoingPendingPayloads` methods.
     void ForEachPayload(
+        absl::AnyInvocable<void(OutgoingPendingPayload*)> callback)
+        ABSL_LOCKS_EXCLUDED(mutex_);
+    // Calls `callback` for each tracked payload belonging to `client_id`.
+    // Snapshots the matching payloads under `mutex_` and invokes `callback`
+    // after unlocking, so `callback` may safely invoke other methods or client
+    // callbacks without risking reentrant lock deadlocks.
+    void ForEachPayloadForClient(
+        int64_t client_id,
         absl::AnyInvocable<void(OutgoingPendingPayload*)> callback)
         ABSL_LOCKS_EXCLUDED(mutex_);
 
    private:
-    void Remove(
-        absl::flat_hash_map<
-            Payload::Id, std::shared_ptr<OutgoingPendingPayload>>::iterator it)
-        ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
     mutable absl::Mutex mutex_;
-    absl::flat_hash_map<Payload::Id, std::shared_ptr<OutgoingPendingPayload>>
+    absl::flat_hash_map<
+        int64_t, absl::flat_hash_map<Payload::Id,
+                                     std::shared_ptr<OutgoingPendingPayload>>>
         pending_payloads_ ABSL_GUARDED_BY(mutex_);
   };
 
@@ -231,11 +253,11 @@ class OutgoingPayloadManager {
   CreatePayloadChunk(int64_t offset, ByteArray body, int index);
 
   Payload::Id CreateOutgoingPayload(
-      Payload payload, const std::vector<std::string>& endpoint_ids)
-      ABSL_LOCKS_EXCLUDED(mutex_);
+      int64_t client_id, Payload payload,
+      const std::vector<std::string>& endpoint_ids) ABSL_LOCKS_EXCLUDED(mutex_);
 
   std::shared_ptr<OutgoingPendingPayload> GetOutgoingPayload(
-      Payload::Id payload_id) const;
+      int64_t client_id, Payload::Id payload_id) const;
 
   void SendClientCallbacksForFinishedOutgoingPayload(
       ClientProxy* client,
@@ -284,8 +306,13 @@ class OutgoingPayloadManager {
       location::nearby::proto::connections::OperationResultCode
           operation_result_code);
 
+  void EraseSendTaskLocked(const std::shared_ptr<SendTask>& task)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   mutable absl::Mutex mutex_;
   int pending_shutdown_payloads_ ABSL_GUARDED_BY(mutex_) = 0;
+  absl::flat_hash_map<int64_t, std::vector<std::shared_ptr<SendTask>>>
+      active_send_tasks_ ABSL_GUARDED_BY(mutex_);
   SingleThreadExecutor bytes_payload_executor_;
   SingleThreadExecutor file_payload_executor_;
   SingleThreadExecutor stream_payload_executor_;
