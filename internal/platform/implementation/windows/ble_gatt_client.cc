@@ -134,113 +134,131 @@ bool BleGattClient::DiscoverServiceAndCharacteristics(
       return false;
     }
 
-    // Gets the GATT services on the BLE device.
-    auto get_gatt_services_async =
-        ble_device_.GetGattServicesAsync(BluetoothCacheMode::Cached);
+    for (BluetoothCacheMode cache_mode :
+         {BluetoothCacheMode::Cached, BluetoothCacheMode::Uncached}) {
+      // Gets the GATT services on the BLE device.
+      auto get_gatt_services_async =
+          ble_device_.GetGattServicesAsync(cache_mode);
 
-    switch (get_gatt_services_async.wait_for(
-        TimeSpan(std::chrono::seconds(kGattTimeoutInSeconds)))) {
-      case winrt::Windows::Foundation::AsyncStatus::Completed:
-        gatt_devices_services_result_ = get_gatt_services_async.GetResults();
-        break;
-      case winrt::Windows::Foundation::AsyncStatus::Started:
-        LOG(ERROR) << __func__
-                   << ": Failed to get GATT services due to timeout.";
-        get_gatt_services_async.Cancel();
-        return false;
-      default:
-        LOG(ERROR) << __func__
-                   << ": Failed to get GATT services due to unknown reasons.";
-        return false;
-    }
-
-    if (gatt_devices_services_result_.Status() !=
-        GattCommunicationStatus::Success) {
-      LOG(ERROR) << __func__ << ": Failed to get gatt service with error: "
-                 << GattCommunicationStatusToString(
-                        gatt_devices_services_result_.Status());
-      gatt_devices_services_result_ = nullptr;
-      return false;
-    }
-
-    IVectorView<GattDeviceService> services =
-        gatt_devices_services_result_.Services();
-
-    std::string flat_services = absl::StrJoin(
-        services, ",", [](std::string* out, GattDeviceService service) {
-          absl::StrAppend(out,
-                          winrt::to_string(winrt::to_hstring(service.Uuid())));
-        });
-
-    LOG(INFO) << __func__ << ": Found GATT services=" << flat_services
-              << " from BLE device.";
-
-    // Needs to check each service to make sure it includes all characteristic
-    // uuids. Services may include duplicate service UUID, but each of them may
-    // have different characteristic.
-    for (auto&& service : services) {
-      winrt::guid uuid = service.Uuid();
-      std::string uuid_string = winrt::to_string(winrt::to_hstring(uuid));
-
-      VLOG(1) << __func__ << ": Found service UUID=" << uuid_string;
-      if (!is_nearby_uuid_equal_to_winrt_guid(service_uuid, uuid)) {
-        LOG(WARNING)
-            << __func__
-            << ": Service uuid not match, continue check other services.";
-        continue;
+      switch (get_gatt_services_async.wait_for(
+          TimeSpan(std::chrono::seconds(kGattTimeoutInSeconds)))) {
+        case winrt::Windows::Foundation::AsyncStatus::Completed:
+          gatt_devices_services_result_ = get_gatt_services_async.GetResults();
+          break;
+        case winrt::Windows::Foundation::AsyncStatus::Started:
+          LOG(ERROR) << __func__
+                     << ": Failed to get GATT services due to timeout.";
+          get_gatt_services_async.Cancel();
+          return false;
+        default:
+          LOG(ERROR) << __func__
+                     << ": Failed to get GATT services due to unknown reasons.";
+          return false;
       }
 
-      LOG(INFO) << __func__
-                << ": Found the discovery service UUID=" << uuid_string;
-
-      // Try to check the characteristic uuids.
-      GattCharacteristicsResult gatt_characteristics_result =
-          service.GetCharacteristicsAsync(BluetoothCacheMode::Uncached).get();
-      if (gatt_characteristics_result.Status() !=
+      if (gatt_devices_services_result_.Status() !=
           GattCommunicationStatus::Success) {
-        LOG(ERROR) << __func__ << ": Failed to get characteristics with error: "
+        LOG(ERROR) << __func__ << ": Failed to get gatt service with error: "
                    << GattCommunicationStatusToString(
-                          gatt_characteristics_result.Status());
-        continue;
+                          gatt_devices_services_result_.Status());
+        gatt_devices_services_result_ = nullptr;
+        return false;
       }
 
-      std::string flat_characteristics = absl::StrJoin(
-          gatt_characteristics_result.Characteristics(), ",",
-          [](std::string* out, GattCharacteristic gatt_characteristic) {
-            absl::StrAppend(out, winrt::to_string(winrt::to_hstring(
-                                     gatt_characteristic.Uuid())));
+      IVectorView<GattDeviceService> services =
+          gatt_devices_services_result_.Services();
+
+      std::string flat_services = absl::StrJoin(
+          services, ",", [](std::string* out, GattDeviceService service) {
+            absl::StrAppend(
+                out, winrt::to_string(winrt::to_hstring(service.Uuid())));
           });
 
-      VLOG(1) << __func__
-              << ": Found GATT characteristics=" << flat_characteristics;
+      LOG(INFO) << __func__ << ": Found GATT services=" << flat_services
+                << " from BLE device (cache_mode="
+                << (cache_mode == BluetoothCacheMode::Cached ? "Cached"
+                                                             : "Uncached")
+                << ").";
 
-      bool found_all = true;
+      bool matched_service = false;
+      // Needs to check each service to make sure it includes all characteristic
+      // uuids. Services may include duplicate service UUID, but each of them
+      // may have different characteristic.
+      for (auto&& service : services) {
+        winrt::guid uuid = service.Uuid();
+        std::string uuid_string = winrt::to_string(winrt::to_hstring(uuid));
 
-      for (const auto& characteristic_uuid : characteristic_uuids) {
-        bool found = false;
-        for (const auto& gatt_characteristic :
-             gatt_characteristics_result.Characteristics()) {
-          if (is_nearby_uuid_equal_to_winrt_guid(characteristic_uuid,
-                                                 gatt_characteristic.Uuid())) {
-            found = true;
+        VLOG(1) << __func__ << ": Found service UUID=" << uuid_string;
+        if (!is_nearby_uuid_equal_to_winrt_guid(service_uuid, uuid)) {
+          LOG(WARNING)
+              << __func__
+              << ": Service uuid not match, continue check other services.";
+          continue;
+        }
+        matched_service = true;
+
+        LOG(INFO) << __func__
+                  << ": Found the discovery service UUID=" << uuid_string;
+
+        // Try to check the characteristic uuids.
+        GattCharacteristicsResult gatt_characteristics_result =
+            service.GetCharacteristicsAsync(BluetoothCacheMode::Uncached).get();
+        if (gatt_characteristics_result.Status() !=
+            GattCommunicationStatus::Success) {
+          LOG(ERROR) << __func__
+                     << ": Failed to get characteristics with error: "
+                     << GattCommunicationStatusToString(
+                            gatt_characteristics_result.Status());
+          continue;
+        }
+
+        std::string flat_characteristics = absl::StrJoin(
+            gatt_characteristics_result.Characteristics(), ",",
+            [](std::string* out, GattCharacteristic gatt_characteristic) {
+              absl::StrAppend(out, winrt::to_string(winrt::to_hstring(
+                                       gatt_characteristic.Uuid())));
+            });
+
+        VLOG(1) << __func__
+                << ": Found GATT characteristics=" << flat_characteristics;
+
+        bool found_all = true;
+
+        for (const auto& characteristic_uuid : characteristic_uuids) {
+          bool found = false;
+          for (const auto& gatt_characteristic :
+               gatt_characteristics_result.Characteristics()) {
+            if (is_nearby_uuid_equal_to_winrt_guid(
+                    characteristic_uuid, gatt_characteristic.Uuid())) {
+              found = true;
+              break;
+            }
+          }
+          if (found == false) {
+            LOG(WARNING) << __func__ << ": Cannot find characteristic: "
+                         << std::string(characteristic_uuid);
+            found_all = false;
             break;
           }
         }
-        if (found == false) {
-          LOG(WARNING) << __func__ << ": Cannot find characteristic: "
-                       << std::string(characteristic_uuid);
-          found_all = false;
-          break;
+
+        if (!found_all) {
+          continue;
         }
+
+        // found all characteristics.
+        VLOG(1) << __func__ << ": Found all characteristics.";
+        return true;
       }
 
-      if (!found_all) {
-        continue;
+      if (matched_service) {
+        break;
       }
-
-      // found all characteristics.
-      VLOG(1) << __func__ << ": Found all characteristics.";
-      return true;
+      if (cache_mode == BluetoothCacheMode::Cached) {
+        LOG(INFO) << __func__
+                  << ": Service UUID not found in Cached GATT services; "
+                     "retrying Uncached.";
+      }
     }
 
     LOG(ERROR) << __func__

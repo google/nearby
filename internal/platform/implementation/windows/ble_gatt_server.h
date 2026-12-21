@@ -72,6 +72,11 @@ class BleGattServer : public api::ble::GattServer {
   void SetCloseNotifier(absl::AnyInvocable<void()> notifier)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // Slices `data` starting at `offset` for a GATT ReadRequested response.
+  // Returns `std::nullopt` if `offset > data.size()`, indicating InvalidOffset.
+  static std::optional<ByteArray> SliceCharacteristicReadValue(
+      const ByteArray& data, size_t offset);
+
  private:
   // Used to save native data related to the GATT characteristic.
   struct GattCharacteristicData {

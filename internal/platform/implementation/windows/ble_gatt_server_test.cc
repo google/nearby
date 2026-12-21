@@ -101,6 +101,25 @@ TEST(BleV2GattServer, DISABLED_UpdateCharacteristic) {
       ble_gatt_server.UpdateCharacteristic(gatt_characteristic.value(), value));
 }
 
+TEST(BleV2GattServer, SliceCharacteristicReadValue) {
+  ByteArray data("abcdef");
+
+  auto from_zero = BleGattServer::SliceCharacteristicReadValue(data, 0);
+  ASSERT_TRUE(from_zero.has_value());
+  EXPECT_EQ(from_zero->AsStringView(), "abcdef");
+
+  auto from_mid = BleGattServer::SliceCharacteristicReadValue(data, 2);
+  ASSERT_TRUE(from_mid.has_value());
+  EXPECT_EQ(from_mid->AsStringView(), "cdef");
+
+  auto from_end = BleGattServer::SliceCharacteristicReadValue(data, 6);
+  ASSERT_TRUE(from_end.has_value());
+  EXPECT_TRUE(from_end->Empty());
+
+  auto out_of_bounds = BleGattServer::SliceCharacteristicReadValue(data, 7);
+  EXPECT_FALSE(out_of_bounds.has_value());
+}
+
 }  // namespace
 }  // namespace windows
 }  // namespace nearby

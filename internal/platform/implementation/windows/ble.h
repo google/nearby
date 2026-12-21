@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,28 @@ class BleMedium : public api::ble::BleMedium {
 
   void AddAlternateUuidForService(uint16_t uuid,
                                   const std::string& service_id) override;
+
+  // Tracks publisher start status transitions from WinRT StatusChanged events.
+  // Transient Aborted(Success) is waited out, while a definite non-Success
+  // abort error is latched and cannot be overwritten by a later Error=Success.
+  class PublisherStartState {
+   public:
+    void Reset();
+    void OnStatusChanged(
+        winrt::Windows::Devices::Bluetooth::Advertisement::
+            BluetoothLEAdvertisementPublisherStatus status,
+        winrt::Windows::Devices::Bluetooth::BluetoothError error);
+    bool IsStarted() const { return started_; }
+    std::optional<winrt::Windows::Devices::Bluetooth::BluetoothError>
+    GetDefiniteAbortError() const {
+      return definite_abort_error_;
+    }
+
+   private:
+    bool started_ = false;
+    std::optional<winrt::Windows::Devices::Bluetooth::BluetoothError>
+        definite_abort_error_;
+  };
 
  private:
   friend class BleMediumTest;
@@ -195,6 +218,10 @@ class BleMedium : public api::ble::BleMedium {
 
   bool is_ble_publisher_started_ ABSL_GUARDED_BY(mutex_) = false;
   bool is_gatt_publisher_started_ ABSL_GUARDED_BY(mutex_) = false;
+
+  absl::Mutex publisher_state_mutex_;
+  PublisherStartState publisher_start_state_
+      ABSL_GUARDED_BY(publisher_state_mutex_);
 
   winrt::event_token publisher_token_ ABSL_GUARDED_BY(mutex_);
 

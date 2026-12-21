@@ -61,6 +61,8 @@ using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
 using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
     GattProtectionLevel;
 using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+    GattProtocolError;
+using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
     GattReadRequest;
 using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
     GattReadRequestedEventArgs;
@@ -530,6 +532,14 @@ bool BleGattServer::StopAdvertisement() {
   return false;
 }
 
+std::optional<ByteArray> BleGattServer::SliceCharacteristicReadValue(
+    const ByteArray& data, size_t offset) {
+  if (offset > data.size()) {
+    return std::nullopt;
+  }
+  return ByteArray(data.data() + offset, data.size() - offset);
+}
+
 void BleGattServer::SetCloseNotifier(absl::AnyInvocable<void()> notifier) {
   absl::MutexLock lock(mutex_);
   close_notifier_ = std::move(notifier);
@@ -564,9 +574,22 @@ void BleGattServer::SetCloseNotifier(absl::AnyInvocable<void()> notifier) {
       return {};
     }
 
-    Buffer buffer = Buffer(data->size());
-    std::memcpy(buffer.data(), data->data(), data->size());
-    buffer.Length(data->size());
+    uint32_t offset = request.Offset();
+    std::optional<ByteArray> slice =
+        SliceCharacteristicReadValue(*data, static_cast<size_t>(offset));
+    if (!slice.has_value()) {
+      LOG(WARNING) << __func__ << ": Invalid GATT read offset=" << offset
+                   << " for characteristic size=" << data->size();
+      request.RespondWithProtocolError(GattProtocolError::InvalidOffset());
+      deferral.Complete();
+      return {};
+    }
+
+    Buffer buffer = Buffer(slice->size());
+    if (!slice->Empty()) {
+      std::memcpy(buffer.data(), slice->data(), slice->size());
+    }
+    buffer.Length(slice->size());
     request.RespondWithValue(buffer);
     deferral.Complete();
 
