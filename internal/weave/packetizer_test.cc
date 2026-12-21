@@ -116,6 +116,32 @@ TEST(PacketizerTest, TestAddTwoFirstPacketsFails) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(PacketizerTest, TestEmptyFirstPacketThenContinuationSucceeds) {
+  Packetizer packetizer;
+  Packet first = Packet::CreateDataPacket(
+      /*is_first_packet=*/true, /*is_last_packet=*/false, ByteArray(""));
+  Packet last = Packet::CreateDataPacket(
+      /*is_first_packet=*/false, /*is_last_packet=*/true, ByteArray("ok"));
+  EXPECT_OK(packetizer.AddPacket(std::move(first)));
+  EXPECT_OK(packetizer.AddPacket(std::move(last)));
+  auto message = packetizer.TakeMessage();
+  ASSERT_OK(message);
+  EXPECT_EQ(message->string_data(), "ok");
+}
+
+TEST(PacketizerTest, TestTooManyConsecutiveEmptyNonLastPacketsFails) {
+  Packetizer packetizer;
+  for (int i = 0; i < 32; ++i) {
+    Packet empty = Packet::CreateDataPacket(
+        /*is_first_packet=*/i == 0, /*is_last_packet=*/false, ByteArray(""));
+    EXPECT_OK(packetizer.AddPacket(std::move(empty)));
+  }
+  Packet flood = Packet::CreateDataPacket(
+      /*is_first_packet=*/false, /*is_last_packet=*/false, ByteArray(""));
+  EXPECT_THAT(packetizer.AddPacket(std::move(flood)),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
 }  // namespace
 }  // namespace weave
 }  // namespace nearby
