@@ -398,7 +398,7 @@ cc_library(
         "//internal/platform/implementation:comm",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/types:optional",
-        "@googletest//:gtest_for_library_testonly",
+        "@googletest//:gtest_for_library",
     ],
 )
 
