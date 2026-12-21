@@ -678,6 +678,23 @@ bool BleMedium::IsExtendedAdvertisementsAvailable() {
   return adapter_->IsExtendedAdvertisingSupported();
 }
 
+void BleMedium::PublisherStartState::Reset() {
+  started_ = false;
+  definite_abort_error_.reset();
+}
+
+void BleMedium::PublisherStartState::OnStatusChanged(
+    BluetoothLEAdvertisementPublisherStatus status, BluetoothError error) {
+  if (status == BluetoothLEAdvertisementPublisherStatus::Started) {
+    started_ = true;
+    return;
+  }
+  if (status == BluetoothLEAdvertisementPublisherStatus::Aborted &&
+      error != BluetoothError::Success && !definite_abort_error_.has_value()) {
+    definite_abort_error_ = error;
+  }
+}
+
 bool BleMedium::StartBleAdvertising(
     const api::ble::BleAdvertisementData& advertising_data,
     api::ble::AdvertiseParameters advertising_parameters) {
@@ -759,6 +776,10 @@ bool BleMedium::StartBleAdvertising(
       publisher_ = BluetoothLEAdvertisementPublisher(advertisement);
       publisher_.UseExtendedAdvertisement(false);
     }
+    {
+      absl::MutexLock lock(publisher_state_mutex_);
+      publisher_start_state_.Reset();
+    }
     publisher_token_ =
         publisher_.StatusChanged({this, &BleMedium::PublisherHandler});
 
@@ -768,6 +789,19 @@ bool BleMedium::StartBleAdvertising(
     absl::Duration wait_duration;
     while (publisher_.Status() !=
            BluetoothLEAdvertisementPublisherStatus::Started) {
+      std::optional<BluetoothError> abort_error;
+      {
+        absl::MutexLock lock(publisher_state_mutex_);
+        abort_error = publisher_start_state_.GetDefiniteAbortError();
+      }
+      if (abort_error.has_value()) {
+        LOG(ERROR) << __func__ << ": BLE advertising aborted with error="
+                   << static_cast<int>(*abort_error);
+        publisher_.StatusChanged(publisher_token_);
+        publisher_ = nullptr;
+        is_ble_publisher_started_ = false;
+        return false;
+      }
       absl::SleepFor(kMediumCheckInterval);
       wait_duration += kMediumCheckInterval;
       if (wait_duration > kMediumTimeout) {
@@ -969,6 +1003,10 @@ bool BleMedium::StopGattAdvertising() {
 void BleMedium::PublisherHandler(
     BluetoothLEAdvertisementPublisher publisher,
     BluetoothLEAdvertisementPublisherStatusChangedEventArgs args) {
+  {
+    absl::MutexLock lock(publisher_state_mutex_);
+    publisher_start_state_.OnStatusChanged(args.Status(), args.Error());
+  }
   // This method is called when publisher's status is changed.
   switch (args.Status()) {
     case BluetoothLEAdvertisementPublisherStatus::Created:

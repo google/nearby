@@ -30,6 +30,8 @@
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/uuid.h"
+#include "winrt/Windows.Devices.Bluetooth.Advertisement.h"
+#include "winrt/Windows.Devices.Bluetooth.h"
 
 namespace nearby {
 namespace windows {
@@ -183,6 +185,39 @@ TEST(BleMedium, DISABLED_StartThenStopScanning) {
       service_uuid, api::ble::TxPowerLevel::kHigh, std::move(callback));
   EXPECT_NE(scanning_session, nullptr);
   EXPECT_TRUE(scanning_session->stop_scanning().ok());
+}
+
+TEST(BleMedium, PublisherStartStateWaitsOutAbortedSuccessAndPreservesError) {
+  using ::winrt::Windows::Devices::Bluetooth::BluetoothError;
+  using ::winrt::Windows::Devices::Bluetooth::Advertisement::
+      BluetoothLEAdvertisementPublisherStatus;
+
+  BleMedium::PublisherStartState state;
+  // Transient Aborted(Success) should not fast-fail.
+  state.OnStatusChanged(BluetoothLEAdvertisementPublisherStatus::Aborted,
+                        BluetoothError::Success);
+  EXPECT_FALSE(state.IsStarted());
+  EXPECT_FALSE(state.GetDefiniteAbortError().has_value());
+
+  // Definite abort error is latched.
+  state.OnStatusChanged(BluetoothLEAdvertisementPublisherStatus::Aborted,
+                        BluetoothError::ResourceInUse);
+  ASSERT_TRUE(state.GetDefiniteAbortError().has_value());
+  EXPECT_EQ(*state.GetDefiniteAbortError(), BluetoothError::ResourceInUse);
+
+  // Subsequent Aborted(Success) must NOT overwrite the definite abort error.
+  state.OnStatusChanged(BluetoothLEAdvertisementPublisherStatus::Aborted,
+                        BluetoothError::Success);
+  ASSERT_TRUE(state.GetDefiniteAbortError().has_value());
+  EXPECT_EQ(*state.GetDefiniteAbortError(), BluetoothError::ResourceInUse);
+
+  // Reset clears both fields and Started marks completion.
+  state.Reset();
+  EXPECT_FALSE(state.IsStarted());
+  EXPECT_FALSE(state.GetDefiniteAbortError().has_value());
+  state.OnStatusChanged(BluetoothLEAdvertisementPublisherStatus::Started,
+                        BluetoothError::Success);
+  EXPECT_TRUE(state.IsStarted());
 }
 
 }  // namespace
