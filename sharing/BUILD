@@ -502,7 +502,7 @@ cc_library(
     hdrs = ["transfer_metadata_matchers.h"],
     deps = [
         ":transfer_metadata",
-        "@googletest//:gtest_for_library_testonly",
+        "@googletest//:gtest_for_library",
     ],
 )
 

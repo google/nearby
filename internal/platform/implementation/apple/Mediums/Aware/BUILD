@@ -14,7 +14,7 @@
 
 load("@rules_apple//apple:ios.bzl", "ios_unit_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
-load("//third_party/nearby:minimum_os.bzl", "IOS_LATEST_TEST_RUNNER", "IOS_MINIMUM_OS")
+load("//:minimum_os.bzl", "IOS_LATEST_TEST_RUNNER", "IOS_MINIMUM_OS")
 load("//tools/build_defs/swift:swift_library.bzl", "swift_library")
 
 licenses(["notice"])
@@ -28,7 +28,7 @@ swift_library(
     srcs = ["WiFiAwareMedium.swift"],
     copts = ["-enable-testing"],
     generates_header = True,
-    target_compatible_with = ["//third_party/bazel_platforms/os:ios"],
+    target_compatible_with = ["@platforms//os:ios"],
     deps = [
         "//third_party/apple_frameworks:DeviceDiscoveryUI",
         "//third_party/apple_frameworks:Foundation",
@@ -36,7 +36,7 @@ swift_library(
         "//third_party/apple_frameworks:WiFiAware",
         "//third_party/apple_frameworks:os",
     ] + select({
-        "@platforms//os:platform_ios": [
+        "@platforms//os:ios": [
             "//third_party/apple_frameworks:UIKit",
         ],
         "//conditions:default": [],
@@ -62,14 +62,14 @@ swift_library(
     name = "WiFiAwareMediumTestsLib",
     testonly = True,
     srcs = ["Tests/WiFiAwareMediumTests.swift"],
-    target_compatible_with = ["//third_party/bazel_platforms/os:ios"],
+    target_compatible_with = ["@platforms//os:ios"],
     deps = [
         ":WiFiAwareMedium",
         "//third_party/apple_frameworks:Foundation",
         "//third_party/apple_frameworks:XCTest",
         "//third_party/apple_frameworks:os",
     ] + select({
-        "@platforms//os:platform_ios": [
+        "@platforms//os:ios": [
             "//third_party/apple_frameworks:UIKit",
         ],
         "//conditions:default": [],

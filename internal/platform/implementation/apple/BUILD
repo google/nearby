@@ -141,7 +141,7 @@ objc_library(
         "//internal/platform:cancellation_flag",
         "@protobuf",
     ] + select({
-        "@platforms//os:platform_ios": [
+        "@platforms//os:ios": [
             "//internal/platform/implementation/apple/Mediums/Aware:WiFiAwareMedium",
             "//third_party/apple_frameworks:UIKit",
         ],
@@ -175,7 +175,7 @@ objc_library(
         "//internal/platform/implementation/apple/Log:GNCLogger",
         "//third_party/apple_frameworks:Foundation",
     ] + select({
-        "@platforms//os:platform_ios": [
+        "@platforms//os:ios": [
             "//third_party/apple_frameworks:UIKit",
         ],
         "//conditions:default": [],
