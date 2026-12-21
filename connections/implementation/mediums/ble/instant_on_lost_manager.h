@@ -27,6 +27,7 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_timer.h"
 
@@ -38,7 +39,14 @@ namespace mediums {
 // executed on a single thread.
 class InstantOnLostManager {
  public:
-  InstantOnLostManager() = default;
+  // Apple local-name base64url carrier fits at most 20 characters on macOS;
+  // 3 hashes encode to 14 raw bytes -> 19 base64url chars (<= 20).
+  static constexpr int kMaxAppleAdvertisingOnLostHashCount = 3;
+
+  static int GetMaxAdvertisingOnLostHashCount(api::OSName os);
+
+  InstantOnLostManager();
+  explicit InstantOnLostManager(int max_on_lost_hash_count);
   ~InstantOnLostManager() = default;
 
   void OnAdvertisingStarted(const std::string& service_id,
@@ -72,6 +80,7 @@ class InstantOnLostManager {
   void RunOnInstantOnLostThread(absl::string_view task_name,
                                 absl::AnyInvocable<void()> task);
 
+  const int max_on_lost_hash_count_;
   bool is_shutdown_ ABSL_GUARDED_BY(service_thread_) = false;
   std::unique_ptr<ThreadTimer> stop_advertising_timer_
       ABSL_GUARDED_BY(service_thread_);

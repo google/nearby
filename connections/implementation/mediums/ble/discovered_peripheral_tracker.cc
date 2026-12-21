@@ -227,7 +227,10 @@ bool DiscoveredPeripheralTracker::HandleOnLostAdvertisementLocked(
   }
 
   std::vector<BleAdvertisement> advertisements_to_clear;
+  absl::Time now = SystemClock::ElapsedRealtime();
   for (const auto& hash : on_lost_advertisement->hashes()) {
+    ++lost_history_epoch_;
+    lost_hash_history_[hash] = {.timestamp = now, .epoch = lost_history_epoch_};
     for (const auto& it : gatt_advertisement_infos_) {
       if (it.second.instant_on_lost_hash.string_data() == hash) {
         auto discovery_cb_it = service_id_infos_.find(it.second.service_id);
@@ -455,7 +458,7 @@ BleAdvertisementHeader DiscoveredPeripheralTracker::HandleRawGattAdvertisements(
     BlePeripheral peripheral,
     const BleAdvertisementHeader& advertisement_header,
     const std::vector<const ByteArray*>& gatt_advertisement_bytes_list,
-    const Uuid& service_uuid) {
+    const Uuid& service_uuid, std::optional<uint64_t> fetch_epoch) {
   absl::flat_hash_map<std::string, BleAdvertisement>
       parsed_gatt_advertisements = ParseRawGattAdvertisements(
           gatt_advertisement_bytes_list, service_uuid);
@@ -463,9 +466,17 @@ BleAdvertisementHeader DiscoveredPeripheralTracker::HandleRawGattAdvertisements(
   // Update state for each GATT advertisement.
   BleAdvertisementSet ble_advertisement_set;
   BleAdvertisementHeader new_advertisement_header = advertisement_header;
+  bool fenced_any = false;
   for (const auto& item : parsed_gatt_advertisements) {
     const std::string& service_id = item.first;
     const BleAdvertisement& gatt_advertisement = item.second;
+    if (fetch_epoch.has_value() &&
+        IsFencedByLostHistory(gatt_advertisement, *fetch_epoch)) {
+      LOG(INFO) << "Skip fetched GATT advertisement because an InstantOnLost "
+                   "hint arrived after the fetch was enqueued.";
+      fenced_any = true;
+      continue;
+    }
     BleAdvertisementHeader old_advertisement_header;
 
     const auto gai_it = gatt_advertisement_infos_.find(gatt_advertisement);
@@ -549,6 +560,12 @@ BleAdvertisementHeader DiscoveredPeripheralTracker::HandleRawGattAdvertisements(
 
   // Insert the list of read GATT advertisements for this advertisement
   // header.
+  if (ble_advertisement_set.empty()) {
+    if (fenced_any) {
+      advertisement_read_results_.erase(new_advertisement_header);
+    }
+    return new_advertisement_header;
+  }
   gatt_advertisements_.insert(
       {new_advertisement_header, std::move(ble_advertisement_set)});
   return new_advertisement_header;
@@ -785,6 +802,7 @@ void DiscoveredPeripheralTracker::HandleAdvertisementHeader(
           .advertisement_header = advertisement_header,
           .advertisement_fetcher = std::move(advertisement_fetcher),
           .scheduled_time = SystemClock::ElapsedRealtime(),
+          .fetch_epoch = lost_history_epoch_,
       });
     } else {
       for (auto& item : gatt_fetch_tasks_) {
@@ -800,6 +818,7 @@ void DiscoveredPeripheralTracker::HandleAdvertisementHeader(
           .advertisement_header = advertisement_header,
           .advertisement_fetcher = std::move(advertisement_fetcher),
           .scheduled_time = SystemClock::ElapsedRealtime(),
+          .fetch_epoch = lost_history_epoch_,
       });
     }
     cond_.SignalAll();
@@ -918,7 +937,7 @@ DiscoveredPeripheralTracker::FetchRawAdvertisements(
 void DiscoveredPeripheralTracker::FetchRawAdvertisementsInThread(
     BlePeripheral peripheral,
     const BleAdvertisementHeader& advertisement_header,
-    AdvertisementFetcher advertisement_fetcher) {
+    AdvertisementFetcher advertisement_fetcher, uint64_t fetch_epoch) {
   std::vector<std::string> service_ids;
 
   {
@@ -966,7 +985,7 @@ void DiscoveredPeripheralTracker::FetchRawAdvertisementsInThread(
 
     HandleRawGattAdvertisements(peripheral, advertisement_header,
                                 gatt_advertisement_bytes_list,
-                                /*service_uuid=*/{});
+                                /*service_uuid=*/{}, fetch_epoch);
     UpdateCommonStateForFoundBleAdvertisement(advertisement_header);
     VLOG(1) << ": Completed to handle GATT advertisement header with hash "
             << absl::BytesToHexString(
@@ -1025,7 +1044,8 @@ void DiscoveredPeripheralTracker::GattFetchingLoop() {
               << " is expired, skip to fetch raw advertisement.";
     } else {
       FetchRawAdvertisementsInThread(task.peripheral, task.advertisement_header,
-                                     std::move(task.advertisement_fetcher));
+                                     std::move(task.advertisement_fetcher),
+                                     task.fetch_epoch);
     }
     // Clear in progress header after the task is done.
     {
@@ -1087,6 +1107,18 @@ bool DiscoveredPeripheralTracker::IsInstantLostAdvertisement(
       std::string(advertisement_header.GetAdvertisementHash()));
 }
 
+bool DiscoveredPeripheralTracker::IsFencedByLostHistory(
+    const BleAdvertisement& gatt_advertisement, uint64_t fetch_epoch) {
+  RemoveExpiredInstantLostAdvertisements();
+  if (lost_history_epoch_ <= fetch_epoch) {
+    return false;
+  }
+  ByteArray on_lost_hash = bleutils::GenerateAdvertisementHash(
+      gatt_advertisement.ByteArrayWithExtraField());
+  auto it = lost_hash_history_.find(std::string(on_lost_hash));
+  return it != lost_hash_history_.end() && it->second.epoch > fetch_epoch;
+}
+
 void DiscoveredPeripheralTracker::AddInstantLostAdvertisement(
     const BleAdvertisementHeader& advertisement_header) {
   LOG(INFO) << "Add instant lost advertisement header with hash "
@@ -1114,6 +1146,15 @@ void DiscoveredPeripheralTracker::RemoveExpiredInstantLostAdvertisements() {
       ++count;
     } else {
       ++it;
+    }
+  }
+
+  for (auto hist_it = lost_hash_history_.begin();
+       hist_it != lost_hash_history_.end();) {
+    if (now - hist_it->second.timestamp >= kInstantLostAdvertisementTimeout) {
+      lost_hash_history_.erase(hist_it++);
+    } else {
+      ++hist_it;
     }
   }
 

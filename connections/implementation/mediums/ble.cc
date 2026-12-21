@@ -1609,37 +1609,49 @@ bool Ble::StartRegularAdvertisingLocked(
   ByteArray medium_advertisement_bytes =
       medium_advertisement.ByteArrayWithExtraField();
 
-  // Start extended advertisement first if available.
-  bool extended_regular_advertisement_success = false;
-  if (medium_.IsExtendedAdvertisementsAvailable()) {
-    advertising_data.is_extended_advertisement = true;
-    advertising_data.service_data.insert(
-        {mediums::bleutils::kCopresenceServiceUuid,
-         medium_advertisement_bytes});
+  return StartRegularAdvertisingWithFallback(
+      medium_.IsExtendedAdvertisementsAvailable(),
+      /*start_extended=*/
+      [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+        advertising_data.is_extended_advertisement = true;
+        advertising_data.service_data.insert(
+            {mediums::bleutils::kCopresenceServiceUuid,
+             medium_advertisement_bytes});
 
-    // Start the extended regular advertising operation.
-    extended_regular_advertisement_success = medium_.StartAdvertising(
-        advertising_data,
-        {.tx_power_level = PowerLevelToTxPowerLevel(power_level),
-         .is_connectable = true});
-    if (!extended_regular_advertisement_success) {
-      LOG(ERROR) << "Failed to turn on BLE extended regular advertising with "
-                    "advertisement bytes="
-                 << absl::BytesToHexString(medium_advertisement_bytes.data());
-    } else {
-      instant_on_lost_manager_.OnAdvertisingStarted(service_id,
-                                                    medium_advertisement_bytes);
-    }
-  }
-
-  // Start GATT advertisement no matter extended advertisement succeeded or not.
-  // This is to ensure that legacy devices which don't support extended
-  // advertisement can get the advertisement via GATT connection.
-  bool gatt_advertisement_success = StartGattAdvertisingLocked(
-      service_id, power_level, medium_advertisement.GetPsm(),
-      medium_advertisement_bytes, extended_regular_advertisement_success);
-
-  return extended_regular_advertisement_success || gatt_advertisement_success;
+        // Start the extended regular advertising operation.
+        bool extended_success = medium_.StartAdvertising(
+            advertising_data,
+            {.tx_power_level = PowerLevelToTxPowerLevel(power_level),
+             .is_connectable = true});
+        if (!extended_success) {
+          LOG(ERROR) << "Failed to turn on BLE extended regular advertising "
+                        "with advertisement bytes="
+                     << absl::BytesToHexString(
+                            medium_advertisement_bytes.data());
+        } else {
+          instant_on_lost_manager_.OnAdvertisingStarted(
+              service_id, medium_advertisement_bytes);
+        }
+        return extended_success;
+      },
+      /*stop_extended=*/
+      [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+        LOG(WARNING) << "GATT advertising failed after extended advertising "
+                        "succeeded; stopping extended advertising and retrying "
+                        "GATT advertising without the extended flag.";
+        medium_.StopAdvertising();
+      },
+      /*start_gatt=*/
+      [&](bool extended_advertisement_advertised)
+          ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+            // Start GATT advertisement no matter extended advertisement
+            // succeeded or not. This is to ensure that legacy devices which
+            // don't support extended advertisement can get the advertisement
+            // via GATT connection.
+            return StartGattAdvertisingLocked(
+                service_id, power_level, medium_advertisement.GetPsm(),
+                medium_advertisement_bytes, extended_advertisement_advertised);
+          });
 }
 
 bool Ble::StartGattAdvertisingLocked(

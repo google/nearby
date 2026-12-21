@@ -85,6 +85,24 @@ class Ble final {
   explicit Ble(BluetoothRadio& bluetooth_radio);
   ~Ble();
 
+  // Starts regular advertising with extended + GATT fallback: if extended
+  // advertising succeeds and GATT advertising fails, stops extended and retries
+  // GATT with `extended_advertised = false`.
+  template <typename StartExtendedFn, typename StopExtendedFn,
+            typename StartGattFn>
+  static bool StartRegularAdvertisingWithFallback(
+      bool extended_available, StartExtendedFn&& start_extended,
+      StopExtendedFn&& stop_extended, StartGattFn&& start_gatt) {
+    bool extended_success = extended_available && start_extended();
+    bool gatt_success = start_gatt(extended_success);
+    if (extended_success && !gatt_success) {
+      stop_extended();
+      extended_success = false;
+      gatt_success = start_gatt(false);
+    }
+    return extended_success || gatt_success;
+  }
+
   // Returns true, if BLE communications are supported by a platform.
   bool IsAvailable() const ABSL_LOCKS_EXCLUDED(mutex_);
 

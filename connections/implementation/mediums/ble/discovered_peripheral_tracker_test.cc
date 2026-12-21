@@ -2095,6 +2095,71 @@ TEST_P(DiscoveredPeripheralTrackerTest,
   }
 }
 
+TEST_P(DiscoveredPeripheralTrackerTest,
+       InstantOnLostDuringInFlightGattFetchDropsStaleAdvertisement) {
+  std::vector<std::string> service_ids = {std::string(kServiceIdA)};
+  ByteArray advertisement_hash = GenerateRandomAdvertisementHash();
+  ByteArray advertisement_header_bytes =
+      CreateBleAdvertisementHeader(advertisement_hash, service_ids);
+  ByteArray advertisement_bytes = CreateBleAdvertisement(
+      std::string(kServiceIdA), ByteArray(std::string(kData)),
+      ByteArray(std::string(kDeviceToken)));
+  auto parsed_adv = BleAdvertisement::CreateBleAdvertisement(advertisement_bytes);
+  ASSERT_OK(parsed_adv);
+  std::string on_lost_hash(bleutils::GenerateAdvertisementHash(
+      parsed_adv->ByteArrayWithExtraField()));
+
+  absl::Notification fetch_started;
+  absl::Notification release_fetch;
+  absl::Notification fetch_done;
+  std::atomic<int> discovered_count = 0;
+
+  discovered_peripheral_tracker_->StartTracking(
+      std::string(kServiceIdA), /*include_dct_advertisement=*/false,
+      Pcp::kP2pPointToPoint,
+      {
+          .peripheral_discovered_cb =
+              [&discovered_count](BlePeripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                ++discovered_count;
+              },
+      },
+      /*fast_advertisement_service_uuid=*/{});
+  discovered_peripheral_tracker_->StartFetchExecutorForTesting();
+
+  api::ble::BleAdvertisementData advertisement_data{};
+  advertisement_data.service_data.insert(
+      {bleutils::kCopresenceServiceUuid, advertisement_header_bytes});
+
+  discovered_peripheral_tracker_->ProcessFoundBleAdvertisement(
+      CreateBlePeripheral(), advertisement_data,
+      [&](BlePeripheral, int, int, const std::vector<std::string>&,
+          mediums::AdvertisementReadResult& read_result) {
+        fetch_started.Notify();
+        release_fetch.WaitForNotification();
+        read_result.AddAdvertisement(/*slot=*/0, advertisement_bytes);
+        read_result.RecordLastReadStatus(/*succeeded=*/true);
+        fetch_done.Notify();
+      });
+
+  ASSERT_TRUE(fetch_started.WaitForNotificationWithTimeout(kWaitDuration));
+
+  // InstantOnLost arrives while the GATT fetch is in flight and before the
+  // peripheral is inserted into gatt_advertisement_infos_.
+  auto on_lost_adv = InstantOnLostAdvertisement::CreateFromHashes({on_lost_hash});
+  ASSERT_OK(on_lost_adv);
+  api::ble::BleAdvertisementData loss_data{};
+  loss_data.service_data.insert(
+      {bleutils::kCopresenceServiceUuid, ByteArray(on_lost_adv->ToBytes())});
+  ASSERT_TRUE(CallHandleOnLostAdvertisementLocked(loss_data));
+
+  release_fetch.Notify();
+  ASSERT_TRUE(fetch_done.WaitForNotificationWithTimeout(kWaitDuration));
+  absl::SleepFor(absl::Milliseconds(200));
+
+  EXPECT_EQ(discovered_count.load(), 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     DiscoveredPeripheralTrackerFlagsTest, DiscoveredPeripheralTrackerTest,
     ::testing::Combine(

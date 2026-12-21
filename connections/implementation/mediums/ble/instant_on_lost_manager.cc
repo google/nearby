@@ -32,6 +32,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/implementation/ble.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/thread_checker.h"
@@ -48,6 +49,20 @@ constexpr absl::Duration kInstantOnLostAdvertiseDuration = absl::Seconds(2);
 constexpr absl::Duration kShutdownWaitDuration = absl::Seconds(1);
 constexpr absl::Duration kTestWaitDuration = absl::Seconds(3);
 }  // namespace
+
+int InstantOnLostManager::GetMaxAdvertisingOnLostHashCount(api::OSName os) {
+  if (os == api::OSName::kApple) {
+    return kMaxAppleAdvertisingOnLostHashCount;
+  }
+  return kMaxAdvertisingOnLostHashCount;
+}
+
+InstantOnLostManager::InstantOnLostManager()
+    : InstantOnLostManager(GetMaxAdvertisingOnLostHashCount(
+          api::ImplementationPlatform::GetCurrentOS())) {}
+
+InstantOnLostManager::InstantOnLostManager(int max_on_lost_hash_count)
+    : max_on_lost_hash_count_(max_on_lost_hash_count) {}
 
 void InstantOnLostManager::OnAdvertisingStarted(
     const std::string& service_id, const ByteArray& advertisement_data) {
@@ -105,8 +120,7 @@ void InstantOnLostManager::OnAdvertisingStopped(const std::string& service_id) {
 
     const ByteArray& advertisement_hash = active_advertising.mapped();
 
-    if (active_on_lost_advertising_list_.size() >=
-        kMaxAdvertisingOnLostHashCount) {
+    if (active_on_lost_advertising_list_.size() >= max_on_lost_hash_count_) {
       active_on_lost_advertising_list_.pop_front();
     }
 
