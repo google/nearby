@@ -71,7 +71,6 @@
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_connection_info.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/connection_info.h"
 #include "internal/platform/crypto.h"
 #include "internal/platform/exception.h"
@@ -85,6 +84,7 @@
 #include "internal/platform/prng.h"
 #include "internal/platform/runnable.h"
 #include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 #include "internal/platform/wifi.h"
 #include "internal/platform/wifi_aware_connection_info.h"
 #include "internal/platform/wifi_lan_connection_info.h"
@@ -177,7 +177,6 @@ void BasePcpHandler::Shutdown() {
   mediums_->GetBluetoothClassic().StopAllDiscovery();
 
   serial_executor_.Shutdown();
-  alarm_executor_.Shutdown();
   LOG(INFO) << "BasePcpHandler(" << strategy_.GetName() << ") has shut down.";
 }
 
@@ -1478,26 +1477,23 @@ void BasePcpHandler::StartEndpointLostByMediumAlarms(
     std::string endpoint_id = discovered_endpoint->endpoint_id;
     std::string key = GetEndpointLostByMediumAlarmKey(endpoint_id, medium);
     StopEndpointLostByMediumAlarm(endpoint_id, medium);
-    endpoint_lost_by_medium_alarms_.emplace(
-        key, std::make_unique<CancelableAlarm>(
-                 absl::StrCat("EndpointLostByMediumAlarm_", key),
-                 [this, client, endpoint_id, medium, key]() {
-                   RunOnPcpHandlerThread(
-                       "endpoint-lost-by-medium-alarm",
-                       [this, client, endpoint_id, medium, key]() {
-                         NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-                         if (endpoint_lost_by_medium_alarms_.erase(key) != 0) {
-                           for (const auto* endpoint :
-                                GetDiscoveredEndpoints(endpoint_id)) {
-                             if (endpoint->medium == medium) {
-                               OnEndpointLost(client, *endpoint);
-                               break;
-                             }
-                           }
-                         }
-                       });
-                 },
-                 absl::Seconds(kEndpointCancelAlarmTimeout), &alarm_executor_));
+    endpoint_lost_by_medium_timers_.emplace(
+        key,
+        std::make_unique<ThreadTimer>(
+            serial_executor_, absl::StrCat("EndpointLostByMediumTimer_", key),
+            absl::Seconds(kEndpointCancelAlarmTimeout),
+            [this, client, endpoint_id, medium, key]() {
+              NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+              if (endpoint_lost_by_medium_timers_.erase(key) != 0) {
+                for (const auto* endpoint :
+                     GetDiscoveredEndpoints(endpoint_id)) {
+                  if (endpoint->medium == medium) {
+                    OnEndpointLost(client, *endpoint);
+                    break;
+                  }
+                }
+              }
+            }));
   }
 }
 
@@ -1506,10 +1502,7 @@ void BasePcpHandler::StopEndpointLostByMediumAlarm(
     location::nearby::proto::connections::Medium medium) {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   std::string key = GetEndpointLostByMediumAlarmKey(endpoint_id, medium);
-  if (endpoint_lost_by_medium_alarms_.contains(key)) {
-    endpoint_lost_by_medium_alarms_[key]->Cancel();
-    endpoint_lost_by_medium_alarms_.erase(key);
-  }
+  endpoint_lost_by_medium_timers_.erase(key);
 }
 
 void BasePcpHandler::StripOutWifiHotspotMedium(
@@ -1832,12 +1825,7 @@ void BasePcpHandler::OnEndpointDisconnect(
       "on-endpoint-disconnect",
       [this, client, endpoint_id, barrier = std::move(barrier), reason]() {
         NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-        auto item = pending_alarms_.find(endpoint_id);
-        if (item != pending_alarms_.end()) {
-          auto& alarm = item->second;
-          alarm->Cancel();
-          pending_alarms_.erase(item);
-        }
+        pending_timers_.erase(endpoint_id);
         ProcessPreConnectionResultFailure(
             client, endpoint_id,
             /* should_call_disconnect_endpoint= */ false, reason);
@@ -2571,15 +2559,17 @@ void BasePcpHandler::EvaluateConnectionResult(ClientProxy* client,
       endpoint_manager_->DiscardEndpoint(client, endpoint_id,
                                          DisconnectionReason::UNFINISHED);
     } else {
-      pending_alarms_.emplace(
+      pending_timers_.insert_or_assign(
           endpoint_id,
-          std::make_unique<CancelableAlarm>(
+          std::make_unique<ThreadTimer>(
+              serial_executor_,
               "BasePcpHandler.evaluateConnectionResult() delayed close",
-              [this, client, endpoint_id]() {
+              kRejectedConnectionCloseDelay, [this, client, endpoint_id]() {
+                NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+                pending_timers_.erase(endpoint_id);
                 endpoint_manager_->DiscardEndpoint(
                     client, endpoint_id, DisconnectionReason::UNFINISHED);
-              },
-              kRejectedConnectionCloseDelay, &alarm_executor_));
+              }));
     }
 
     return;

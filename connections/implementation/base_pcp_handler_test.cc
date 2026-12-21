@@ -1852,6 +1852,79 @@ TEST_P(BasePcpHandlerTest, RejectConnectionChangesState) {
   env_.Stop();
 }
 
+TEST_P(BasePcpHandlerTest, RejectConnectionDelayedCloseDiscardsEndpoint) {
+  env_.Start({.use_simulated_clock = true});
+  std::string endpoint_id{"1234"};
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+  StartDiscovery(client_.get(), &pcp_handler);
+  auto mediums = pcp_handler.GetDiscoveryMediums(client_.get());
+  auto connect_medium = mediums[mediums.size() - 1];
+  auto channel_pair = SetupConnection(connect_medium);
+  MockEndpointChannel* channel_a_ptr = channel_pair.first.get();
+  std::shared_ptr<MockEndpointChannel> channel_b =
+      std::move(channel_pair.second);
+  absl::Notification channel_a_closed;
+  EXPECT_CALL(*channel_a_ptr, CloseImpl).WillOnce([&channel_a_closed]() {
+    channel_a_closed.Notify();
+  });
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(1);
+  RequestConnection(endpoint_id, std::move(channel_pair.first), channel_b,
+                    client_.get(), &pcp_handler, connect_medium);
+  EXPECT_EQ(pcp_handler.RejectConnection(client_.get(), endpoint_id),
+            Status{Status::kSuccess});
+  EXPECT_FALSE(channel_a_closed.HasBeenNotified());
+  env_.FastForward(absl::Seconds(3));
+  EXPECT_TRUE(channel_a_closed.WaitForNotificationWithTimeout(absl::Seconds(1)));
+  channel_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_P(BasePcpHandlerTest, RejectConnectionDelayedCloseCancelledOnDisconnect) {
+  env_.Start({.use_simulated_clock = true});
+  std::string endpoint_id{"1234"};
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+  StartDiscovery(client_.get(), &pcp_handler);
+  auto mediums = pcp_handler.GetDiscoveryMediums(client_.get());
+  auto connect_medium = mediums[mediums.size() - 1];
+  auto channel_pair = SetupConnection(connect_medium);
+  MockEndpointChannel* channel_a_ptr = channel_pair.first.get();
+  std::shared_ptr<MockEndpointChannel> channel_b =
+      std::move(channel_pair.second);
+  absl::Notification channel_a_closed;
+  EXPECT_CALL(*channel_a_ptr, CloseImpl).WillRepeatedly([&channel_a_closed]() {
+    if (!channel_a_closed.HasBeenNotified()) {
+      channel_a_closed.Notify();
+    }
+  });
+  EXPECT_CALL(mock_connection_listener_.rejected_cb, Call).Times(1);
+  RequestConnection(endpoint_id, std::move(channel_pair.first), channel_b,
+                    client_.get(), &pcp_handler, connect_medium);
+  EXPECT_EQ(pcp_handler.RejectConnection(client_.get(), endpoint_id),
+            Status{Status::kSuccess});
+  auto barrier = std::make_shared<absl::Notification>();
+  pcp_handler.OnEndpointDisconnect(client_.get(), "service", endpoint_id,
+                                   barrier,
+                                   DisconnectionReason::REMOTE_DISCONNECTION);
+  barrier->WaitForNotification();
+  env_.FastForward(absl::Seconds(3));
+  EXPECT_FALSE(
+      channel_a_closed.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
+  channel_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
 TEST_P(BasePcpHandlerTest, OnIncomingFrameChangesState) {
   env_.Start();
   std::string endpoint_id{"1234"};

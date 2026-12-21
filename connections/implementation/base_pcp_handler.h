@@ -59,16 +59,15 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancelable_alarm.h"
 #include "internal/platform/connection_info.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/future.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/runnable.h"
-#include "internal/platform/scheduled_executor.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_checker.h"
+#include "internal/platform/thread_timer.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
 namespace nearby {
@@ -448,7 +447,7 @@ class BasePcpHandler : public PcpHandler,
   // Test only.
   int GetEndpointLostByMediumAlarmsCount() RUN_ON_PCP_HANDLER_THREAD() {
     NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-    return endpoint_lost_by_medium_alarms_.size();
+    return endpoint_lost_by_medium_timers_.size();
   }
 
   Mediums* mediums_;
@@ -696,7 +695,6 @@ class BasePcpHandler : public PcpHandler,
                       std::ostringstream& result) const;
 
   AtomicBoolean closed_{false};
-  ScheduledExecutor alarm_executor_;
   SingleThreadExecutor serial_executor_;
   absl::Mutex discovered_endpoint_mutex_;
 
@@ -710,24 +708,24 @@ class BasePcpHandler : public PcpHandler,
   // A map of endpoint id -> DiscoveredEndpoint.
   absl::btree_multimap<std::string, std::shared_ptr<DiscoveredEndpoint>>
       discovered_endpoints_ ABSL_GUARDED_BY(discovered_endpoint_mutex_);
-  // A map of endpoint id -> alarm. These alarms delay closing the
+  // A map of endpoint id -> timer. These timers delay closing the
   // EndpointChannel to give the other side enough time to read the rejection
   // message. It's expected that the other side will close the connection
-  // after reading the message (in which case, this alarm should be cancelled
-  // as it's no longer needed), but this alarm is the fallback in case that
+  // after reading the message (in which case, this timer should be cancelled
+  // as it's no longer needed), but this timer is the fallback in case that
   // doesn't happen.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
-      pending_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
+  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>
+      pending_timers_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // The active ClientProxy's connection lifecycle listener. Non-null while
   // advertising.
   ConnectionListener advertising_listener_
       ABSL_GUARDED_BY(GetPcpHandlerThread());
 
-  // Mapping from endpoint_id -> CancelableAlarm for triggering endpoint loss
+  // Mapping from endpoint_id -> ThreadTimer for triggering endpoint loss
   // while discovery options are updated.
-  absl::flat_hash_map<std::string, std::unique_ptr<CancelableAlarm>>
-      endpoint_lost_by_medium_alarms_ ABSL_GUARDED_BY(GetPcpHandlerThread());
+  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>
+      endpoint_lost_by_medium_timers_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   Pcp pcp_;
   Strategy strategy_{PcpToStrategy(pcp_)};
