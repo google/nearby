@@ -80,7 +80,6 @@
 #include "internal/platform/pipe.h"
 #include "internal/platform/thread_checker.h"
 #include "proto/connections_enums.pb.h"
-#include "proto/connections_enums.proto.h"
 
 namespace nearby::connections {
 namespace {

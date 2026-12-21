@@ -17,7 +17,7 @@
 #include <memory>
 
 #include "gtest/gtest.h"
-#include "proto/connections_enums.proto.h"
+#include "proto/connections_enums.pb.h"
 
 namespace nearby {
 using ::location::nearby::proto::connections::OperationResultCode;
