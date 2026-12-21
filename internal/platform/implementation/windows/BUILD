@@ -536,7 +536,7 @@ cc_library(
         "@abseil-cpp//absl/types:span",
         "@nlohmann_json//:json",
         "@protobuf",
-        "@protobuf//json",
+        "@protobuf//:json",
     ],
 )
 

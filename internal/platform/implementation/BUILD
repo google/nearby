@@ -183,7 +183,7 @@ cc_library(
     ],
     deps = [
     ] + select({
-        "@platforms//os:platform_macos": [
+        "@platforms//os:macos": [
             "//internal/platform/implementation/apple",
         ],
         "@platforms//os:windows": [

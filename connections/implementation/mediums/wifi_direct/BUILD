@@ -25,7 +25,7 @@ cc_library(
         "//connections/implementation/mediums:__pkg__",
     ],
     deps = select({
-        "@platforms//os:ios": [":wifi_direct_stub"],
+        "//:apple": [":wifi_direct_stub"],
         "//conditions:default": [":wifi_direct_internal"],
     }),
 )
@@ -104,7 +104,7 @@ cc_test(
     deps = [
         ":wifi_direct_interface",
     ] + select({
-        "@platforms//os:ios": [":wifi_direct_stub"],
+        "//:apple": [":wifi_direct_stub"],
         "//conditions:default": [":wifi_direct_internal"],
     }) + [
         "//connections/implementation:endpoint_channel",
@@ -127,7 +127,7 @@ cc_test(
         "wifi_direct_bwu_handler_test.cc",
     ],
     deps = select({
-        "@platforms//os:ios": [":wifi_direct_stub"],
+        "//:apple": [":wifi_direct_stub"],
         "//conditions:default": [":wifi_direct_internal"],
     }) + [
         "//connections/implementation:bwu_handler",
