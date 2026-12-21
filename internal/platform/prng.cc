@@ -16,44 +16,33 @@
 
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
 
-#include "absl/time/clock.h"
+#include <openssl/rand.h>
 
 namespace nearby {
 
-#define UNSIGNED_INT_BITMASK (std::numeric_limits<unsigned int>::max())
+Prng::Prng() = default;
 
-Prng::Prng() {
-  // absl::GetCurrentTimeNanos() returns 64 bits, but srand() wants an unsigned
-  // int, so we may have to lose some of those 64 bits.
-  //
-  // The lower bits of the current-time-in-nanos are likely to have more entropy
-  // than the upper bits, so choose the former.
-  srand(static_cast<unsigned int>(absl::GetCurrentTimeNanos() &
-                                  UNSIGNED_INT_BITMASK));
-}
-
-Prng::~Prng() {
-  // Nothing to do.
-}
-
-#define RANDOM_BYTE (rand() & 0x0FF)  // NOLINT
+Prng::~Prng() = default;
 
 std::int32_t Prng::NextInt32() {
-  return (static_cast<std::int32_t>(RANDOM_BYTE) << 24) |
-         (static_cast<std::int32_t>(RANDOM_BYTE) << 16) |
-         (static_cast<std::int32_t>(RANDOM_BYTE) << 8) |
-         (static_cast<std::int32_t>(RANDOM_BYTE));
+  return static_cast<std::int32_t>(NextUint32());
 }
 
 std::uint32_t Prng::NextUint32() {
-  return static_cast<std::uint32_t>(NextInt32());
+  std::uint32_t value = 0;
+  if (RAND_bytes(reinterpret_cast<uint8_t*>(&value), sizeof(value)) != 1) {
+    std::abort();
+  }
+  return value;
 }
 
 std::int64_t Prng::NextInt64() {
-  return (static_cast<std::int64_t>(NextInt32()) << 32) |
-         (static_cast<std::int64_t>(NextUint32()));
+  std::int64_t value = 0;
+  if (RAND_bytes(reinterpret_cast<uint8_t*>(&value), sizeof(value)) != 1) {
+    std::abort();
+  }
+  return value;
 }
 
 }  // namespace nearby

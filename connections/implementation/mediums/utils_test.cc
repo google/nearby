@@ -19,6 +19,7 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "internal/platform/byte_array.h"
 
 namespace nearby {
 namespace connections {
@@ -57,6 +58,30 @@ TEST(UtilsTest, GenerateWifiAwareServiceNameIsPinned) {
   EXPECT_EQ(Utils::GenerateWifiAwareServiceName("A"), "_93D474A2A379._tcp");
   EXPECT_EQ(Utils::GenerateWifiAwareServiceName("A_UPGRADE"),
             "_646124107DD7._tcp");
+}
+
+TEST(UtilsTest, GenerateRandomBytesZeroLengthReturnsEmpty) {
+  EXPECT_TRUE(Utils::GenerateRandomBytes(0).Empty());
+}
+
+TEST(UtilsTest, GenerateRandomBytesReturnsRequestedLengthAndDistinctValues) {
+  ByteArray first = Utils::GenerateRandomBytes(16);
+  ByteArray second = Utils::GenerateRandomBytes(16);
+  ByteArray longer = Utils::GenerateRandomBytes(32);
+
+  EXPECT_EQ(first.size(), 16);
+  EXPECT_EQ(second.size(), 16);
+  EXPECT_EQ(longer.size(), 32);
+  EXPECT_NE(first, second);
+}
+
+TEST(UtilsTest, GenerateSaltReturnsDistinctNonEmptyStrings) {
+  std::string first = Utils::GenerateSalt();
+  std::string second = Utils::GenerateSalt();
+
+  EXPECT_FALSE(first.empty());
+  EXPECT_FALSE(second.empty());
+  EXPECT_NE(first, second);
 }
 
 }  // namespace

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
@@ -24,11 +25,11 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
+#include "absl/types/span.h"
 #include "internal/platform/base64_utils.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/crypto.h"  //NOLINT
 #include "internal/platform/nsd_service_info.h"
-#include "internal/platform/prng.h"
 
 namespace nearby {
 namespace connections {
@@ -43,23 +44,13 @@ constexpr absl::string_view kWifiAwareServiceIdSuffixForServiceName = "_AWARE";
 }  // namespace
 
 ByteArray Utils::GenerateRandomBytes(size_t length) {
-  Prng prng;
-  std::string data;
-  data.reserve(length);
-
-  // Adds 4 random bytes per iteration.
-  while (length > 0) {
-    std::uint32_t val = prng.NextUint32();
-    for (int i = 0; i < 4; i++) {
-      data += val & 0xFF;
-      val >>= 8;
-      length--;
-
-      if (!length) break;
-    }
+  if (length == 0) {
+    return ByteArray();
   }
-
-  return ByteArray(data);
+  std::vector<uint8_t> random_bytes(length);
+  nearby::RandBytes(absl::MakeSpan(random_bytes));
+  return ByteArray(reinterpret_cast<const char*>(random_bytes.data()),
+                   random_bytes.size());
 }
 
 ByteArray Utils::Sha256Hash(const ByteArray& source, size_t length) {

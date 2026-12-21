@@ -19,7 +19,7 @@
 
 namespace nearby {
 
-// A (non-cryptographic) pseudo-random number generator.
+// A cryptographically secure pseudo-random number generator.
 class Prng {
  public:
   Prng();
