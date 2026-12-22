@@ -726,7 +726,8 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
         ble_endpoint_state.ble = true;
         found_endpoints_in_ble_discover_cb_[peripheral_id] = ble_endpoint_state;
         VLOG(1) << "Found " << advertisement.ToReadableString();
-        StopEndpointLostByMediumAlarm(advertisement.GetEndpointId(), BLE);
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      advertisement.GetEndpointId(), BLE);
         OnEndpointFound(
             client,
             std::make_shared<BleEndpoint>(BleEndpoint{
@@ -756,7 +757,8 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
 
         ble_endpoint_state.bt = true;
         found_endpoints_in_ble_discover_cb_[peripheral_id] = ble_endpoint_state;
-        StopEndpointLostByMediumAlarm(advertisement.GetEndpointId(), BLUETOOTH);
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      advertisement.GetEndpointId(), BLUETOOTH);
 
         OnEndpointFound(
             client,
@@ -962,7 +964,8 @@ void P2pClusterPcpHandler::AwdlServiceDiscoveredHandler(
                 << absl::BytesToHexString(
                        wifi_lan_service_info.GetEndpointInfo().AsStringView())
                 << ").";
-        StopEndpointLostByMediumAlarm(wifi_lan_service_info.GetEndpointId(),
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      wifi_lan_service_info.GetEndpointId(),
                                       AWDL);
         OnEndpointFound(client, std::make_shared<AwdlEndpoint>(AwdlEndpoint{
                                     {
@@ -1082,7 +1085,8 @@ void P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler(
                 << absl::BytesToHexString(
                        wifi_lan_service_info.GetEndpointInfo().data())
                 << ").";
-        StopEndpointLostByMediumAlarm(wifi_lan_service_info.GetEndpointId(),
+        StopEndpointLostByMediumAlarm(client->GetClientId(),
+                                      wifi_lan_service_info.GetEndpointId(),
                                       WIFI_LAN);
         OnEndpointFound(client,
                         std::make_shared<WifiLanEndpoint>(WifiLanEndpoint{
@@ -2949,7 +2953,8 @@ void P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler(
                            wifi_aware_service_info.GetEndpointInfo().data())
                     << ").";
             StopEndpointLostByMediumAlarm(
-                wifi_aware_service_info.GetEndpointId(), WIFI_AWARE_R4);
+                client->GetClientId(), wifi_aware_service_info.GetEndpointId(),
+                WIFI_AWARE_R4);
             OnEndpointFound(
                 client,
                 std::make_shared<WifiAwareEndpoint>(WifiAwareEndpoint{

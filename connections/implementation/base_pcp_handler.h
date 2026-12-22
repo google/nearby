@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "securegcm/ukey2_handshake.h"
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
@@ -420,8 +421,12 @@ class BasePcpHandler : public PcpHandler,
       RUN_ON_PCP_HANDLER_THREAD();
 
   void StopEndpointLostByMediumAlarm(
-      absl::string_view endpoint_id,
+      std::int64_t client_id, absl::string_view endpoint_id,
       location::nearby::proto::connections::Medium medium)
+      RUN_ON_PCP_HANDLER_THREAD();
+
+  void ScheduleDelayedCloseAlarm(ClientProxy* absl_nonnull client,
+                                 absl::string_view endpoint_id)
       RUN_ON_PCP_HANDLER_THREAD();
 
   // Returns a vector of ConnectionInfos generated from a StartOperationResult.
@@ -447,8 +452,25 @@ class BasePcpHandler : public PcpHandler,
   // Test only.
   int GetEndpointLostByMediumAlarmsCount() RUN_ON_PCP_HANDLER_THREAD() {
     NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-    return endpoint_lost_by_medium_timers_.size();
+    int count = 0;
+    for (const auto& entry : endpoint_lost_by_medium_timers_) {
+      count += static_cast<int>(entry.second.size());
+    }
+    return count;
   }
+
+  // Test only.
+  int GetPendingAlarmsCountForTesting() RUN_ON_PCP_HANDLER_THREAD() {
+    NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+    int count = 0;
+    for (const auto& entry : pending_timers_) {
+      count += static_cast<int>(entry.second.size());
+    }
+    return count;
+  }
+
+  // Test only.
+  void ShutdownSerialExecutorForTesting() { serial_executor_.Shutdown(); }
 
   Mediums* mediums_;
   EndpointManager* endpoint_manager_;
@@ -694,6 +716,9 @@ class BasePcpHandler : public PcpHandler,
   void OptionsAllowed(const BooleanMediumSelector& allowed,
                       std::ostringstream& result) const;
 
+  void CancelEndpointLostByMediumAlarms(std::int64_t client_id)
+      RUN_ON_PCP_HANDLER_THREAD();
+
   AtomicBoolean closed_{false};
   SingleThreadExecutor serial_executor_;
   absl::Mutex discovered_endpoint_mutex_;
@@ -708,13 +733,15 @@ class BasePcpHandler : public PcpHandler,
   // A map of endpoint id -> DiscoveredEndpoint.
   absl::btree_multimap<std::string, std::shared_ptr<DiscoveredEndpoint>>
       discovered_endpoints_ ABSL_GUARDED_BY(discovered_endpoint_mutex_);
-  // A map of endpoint id -> timer. These timers delay closing the
-  // EndpointChannel to give the other side enough time to read the rejection
-  // message. It's expected that the other side will close the connection
-  // after reading the message (in which case, this timer should be cancelled
-  // as it's no longer needed), but this timer is the fallback in case that
-  // doesn't happen.
-  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>
+  // A map of client id -> (endpoint id -> timer). These timers delay closing
+  // the EndpointChannel to give the other side enough time to read the
+  // rejection message. It's expected that the other side will close the
+  // connection after reading the message (in which case, this timer should be
+  // cancelled as it's no longer needed), but this timer is the fallback in case
+  // that doesn't happen.
+  absl::flat_hash_map<
+      std::int64_t,
+      absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>>
       pending_timers_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   // The active ClientProxy's connection lifecycle listener. Non-null while
@@ -722,9 +749,11 @@ class BasePcpHandler : public PcpHandler,
   ConnectionListener advertising_listener_
       ABSL_GUARDED_BY(GetPcpHandlerThread());
 
-  // Mapping from endpoint_id -> ThreadTimer for triggering endpoint loss
-  // while discovery options are updated.
-  absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>
+  // Mapping from client_id -> ((medium, endpoint_id) key -> ThreadTimer) for
+  // triggering endpoint loss while discovery options are updated.
+  absl::flat_hash_map<
+      std::int64_t,
+      absl::flat_hash_map<std::string, std::unique_ptr<ThreadTimer>>>
       endpoint_lost_by_medium_timers_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 
   Pcp pcp_;
