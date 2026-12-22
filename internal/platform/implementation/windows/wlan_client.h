@@ -19,6 +19,7 @@
 #include <wlanapi.h>
 #include <coguid.h>
 
+#include <functional>
 #include <vector>
 
 namespace nearby::windows {
@@ -33,9 +34,27 @@ class WlanClient {
     bool ready = false;
     // Interface GUID of the WLAN interface.
     GUID guid = GUID_NULL;
+    // Whether the interface has at least one PHY not reported off (falling back
+    // to true only when radio state is unsupported via ERROR_NOT_SUPPORTED).
+    bool radio_on = false;
   };
 
-  WlanClient() = default;
+  // Injectable Windows WLAN API hooks for testing. Any unset callbacks default
+  // to the real Windows WLAN API implementations.
+  struct WlanApi {
+    std::function<DWORD(DWORD, PVOID, PDWORD, PHANDLE)> open_handle;
+    std::function<DWORD(HANDLE, PVOID)> close_handle;
+    std::function<DWORD(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*)>
+        enum_interfaces;
+    std::function<DWORD(HANDLE, const GUID*, WLAN_INTF_OPCODE, PVOID, PDWORD,
+                        PVOID*, PWLAN_OPCODE_VALUE_TYPE)>
+        query_interface;
+  };
+
+  WlanClient();
+  explicit WlanClient(WlanApi wlan_api);
+  WlanClient(const WlanClient&) = delete;
+  WlanClient& operator=(const WlanClient&) = delete;
   ~WlanClient();
 
   // Initializes the wlan client handle. Returns true if successful.
@@ -46,9 +65,26 @@ class WlanClient {
   // If the client has not been initialized, this returns nullptr.
   HANDLE GetHandle() const { return wifi_; }
 
-  // Returns the state of all WLAN interfaces.
-  // If the client has not been initialized, this returns an empty vector.
+  // Returns the state of all WLAN interfaces, including each interface's live
+  // `radio_on` state.
+  // If the client has not been initialized or enumeration fails, this returns
+  // an empty vector.
   std::vector<InterfaceInfo> GetInterfaceInfos() const;
+
+  // Returns true if `interface_guid` has at least one PHY not reported off,
+  // false if the client is uninitialized or returns an invalid buffer, and
+  // falls back to true only when WlanQueryInterface returns
+  // ERROR_NOT_SUPPORTED.
+  bool IsInterfaceRadioOn(const GUID& interface_guid) const;
+
+  // Returns true if at least one WLAN interface is ready and its radio is not
+  // reported off (falling back to true only if radio state is unsupported).
+  bool HasReadyWifiInterface() const;
+
+  // Initializes a temporary WlanClient and returns whether any WLAN interface
+  // is ready with its radio not reported off (falling back to true only if
+  // radio state is unsupported).
+  static bool IsWifiRadioReady();
 
  private:
   friend class WlanClientTest;
@@ -56,6 +92,7 @@ class WlanClient {
   std::vector<InterfaceInfo> PopulateInterfaceInfos(
       PWLAN_INTERFACE_INFO_LIST interfaces) const;
 
+  const WlanApi wlan_api_;
   HANDLE wifi_ = nullptr;
 };
 

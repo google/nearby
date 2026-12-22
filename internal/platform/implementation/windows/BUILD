@@ -594,6 +594,7 @@ cc_library(
         ":network_info",
         ":socket_address",
         ":types",
+        ":wlan_client",
         "//internal/flags:nearby_flags",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
@@ -1084,6 +1085,22 @@ cc_test(
     deps = [
         ":mock_registry_accessor",
         ":registry",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "wifi_hotspot_native_test",
+    size = "small",
+    timeout = "short",
+    srcs = [
+        "wifi_hotspot_native_test.cc",
+    ],
+    tags = ["windows"],
+    deps = [
+        ":wifi_hotspot",
+        ":wlan_client",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
     ],

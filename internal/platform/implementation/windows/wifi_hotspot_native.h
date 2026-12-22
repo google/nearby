@@ -56,8 +56,13 @@ class WifiHotspotNative {
   // hotspot.
   // On error, returns std::nullopt.
   std::optional<uint32_t> GetWifiInterfaceIndex() const;
+  // Returns the GUID of an available ready WLAN interface whose radio is not
+  // reported off, or GUID_NULL if none is available.
+  GUID GetInterfaceGuid() const;
 
  private:
+  friend class WifiHotspotNativeTest;
+
   // Context for WLAN notification callback.
   struct WlanNotificationContext {
     // This is reset to false when we start connecting to a new network, and set
@@ -72,11 +77,13 @@ class WifiHotspotNative {
     absl::Notification connection_completed;
   };
 
+  // Test-only constructor that injects WlanApi hooks.
+  explicit WifiHotspotNative(WlanClient::WlanApi wlan_api);
+
   static void WlanNotificationCallback(
       PWLAN_NOTIFICATION_DATA wlan_notification_data, PVOID context);
   std::wstring BuildWlanProfile(absl::string_view ssid,
                                 absl::string_view password);
-  GUID GetInterfaceGuid() const;
   bool ConnectToWifiNetworkInternal(GUID interface_guid,
                                     const std::string& profile_name)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);

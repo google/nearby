@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include "internal/platform/implementation/windows/wifi_hotspot.h"
+
+#include <cguid.h>
+
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -38,7 +42,6 @@
 #include "internal/platform/implementation/windows/socket_address.h"
 #include "internal/platform/implementation/windows/string_utils.h"
 #include "internal/platform/implementation/windows/utils.h"
-#include "internal/platform/implementation/windows/wifi_hotspot.h"
 #include "internal/platform/implementation/windows/wifi_hotspot_server_socket.h"
 #include "internal/platform/implementation/windows/wifi_hotspot_socket.h"
 #include "internal/platform/implementation/windows/wifi_intel.h"
@@ -68,6 +71,12 @@ WifiHotspotMedium::~WifiHotspotMedium() {
 }
 
 bool WifiHotspotMedium::IsInterfaceValid() const {
+  if (wifi_hotspot_native_.GetInterfaceGuid() == GUID_NULL) {
+    LOG(INFO) << "WiFi interface is not ready or radio is off; can't support "
+                 "Hotspot";
+    return false;
+  }
+
   HANDLE wifi_direct_handle = nullptr;
   DWORD negotiated_version = 0;
   DWORD result = 0;

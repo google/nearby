@@ -87,7 +87,11 @@ std::string ReasonCodeToString(DWORD reason_code) {
 }  // namespace
 
 WifiHotspotNative::WifiHotspotNative()
-    : network_info_(NetworkInfo::GetNetworkInfo()) {
+    : WifiHotspotNative(WlanClient::WlanApi{}) {}
+
+WifiHotspotNative::WifiHotspotNative(WlanClient::WlanApi wlan_api)
+    : network_info_(NetworkInfo::GetNetworkInfo()),
+      wlan_client_(std::move(wlan_api)) {
   if (!wlan_client_.Initialize()) {
     LOG(ERROR) << "Failed to initialize WLAN client.";
     return;
@@ -216,14 +220,16 @@ GUID WifiHotspotNative::GetInterfaceGuid() const {
     return GUID_NULL;
   }
 
-  // Find WLAN interface, only support one interface for now.
-  std::vector<WlanClient::InterfaceInfo> interfaces =
-      wlan_client_.GetInterfaceInfos();
-  if (interfaces.empty()) {
-    LOG(ERROR) << "No WLAN interfaces found.";
-    return GUID_NULL;
+  // Find a ready WLAN interface with its radio on; only support one interface
+  // for now.
+  for (const WlanClient::InterfaceInfo& interface :
+       wlan_client_.GetInterfaceInfos()) {
+    if (interface.ready && interface.radio_on) {
+      return interface.guid;
+    }
   }
-  return interfaces[0].guid;
+  VLOG(1) << "No available WLAN interfaces found.";
+  return GUID_NULL;
 }
 
 bool WifiHotspotNative::ConnectToWifiNetworkInternal(
