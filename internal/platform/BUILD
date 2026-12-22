@@ -215,7 +215,6 @@ cc_library(
         "blocking_queue_stream.h",
         "borrowable.h",
         "cancelable.h",
-        "cancelable_alarm.h",
         "cancellable_task.h",
         "clock.h",
         "clock_impl.h",
@@ -550,7 +549,6 @@ cc_test(
     srcs = [
         "atomic_boolean_test.cc",
         "borrowable_test.cc",
-        "cancelable_alarm_test.cc",
         "cancellable_task_test.cc",
         "connection_info_test.cc",
         "crypto_test.cc",
