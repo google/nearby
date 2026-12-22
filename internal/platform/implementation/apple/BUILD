@@ -124,7 +124,6 @@ objc_library(
         "//internal/platform/implementation/apple/Flags",
         "//internal/platform/implementation/apple/Mediums/Aware:GNCWiFiAwarePairingUIState",
         "//internal/platform/implementation/apple/Mediums/Hotspot",
-        "//internal/account",
         "//internal/crypto_cros",
         "//internal/platform:comm",
         "//internal/platform:logging",
