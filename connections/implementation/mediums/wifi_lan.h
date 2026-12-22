@@ -26,6 +26,9 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
+#include "connections/implementation/pcp_medium.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
@@ -34,11 +37,11 @@
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/service_address.h"
 #include "internal/platform/wifi_lan.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
-class WifiLan {
+class WifiLan : public PcpMedium {
  public:
   using DiscoveredServiceCallback = WifiLanMedium::DiscoveredServiceCallback;
 
@@ -47,7 +50,11 @@ class WifiLan {
       const std::string& service_id, WifiLanSocket socket)>;
 
   WifiLan() = default;
-  ~WifiLan();
+  ~WifiLan() override;
+
+  location::nearby::proto::connections::Medium GetMedium() const override {
+    return location::nearby::proto::connections::Medium::WIFI_LAN;
+  }
 
   // Returns true, if WifiLan communications are supported by a platform.
   bool IsAvailable() const ABSL_LOCKS_EXCLUDED(mutex_);
@@ -91,6 +98,10 @@ class WifiLan {
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool IsAcceptingConnections(const std::string& service_id)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Establishes connection to WifiLan service that was might be started on
@@ -220,7 +231,6 @@ class WifiLan {
   int last_server_port_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_WIFI_LAN_H_

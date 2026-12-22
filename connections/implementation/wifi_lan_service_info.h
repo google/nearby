@@ -16,15 +16,15 @@
 #define CORE_INTERNAL_WIFI_LAN_SERVICE_INFO_H_
 
 #include <cstdint>
+#include <string>
 
 #include "absl/strings/string_view.h"
-#include "connections/implementation/base_pcp_handler.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/webrtc_state.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/nsd_service_info.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Represents the format of the WifiLan service info used in Advertising +
 // Discovery.
@@ -89,7 +89,6 @@ class WifiLanServiceInfo {
   WebRtcState web_rtc_state_{WebRtcState::kUndefined};
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_WIFI_LAN_SERVICE_INFO_H_

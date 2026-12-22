@@ -24,9 +24,11 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
 #include "internal/platform/cancellation_flag.h"
@@ -34,8 +36,7 @@
 #include "internal/platform/mac_address.h"
 #include "internal/platform/multi_thread_executor.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 class BluetoothClassic : public BluetoothClassicInterface {
  public:
@@ -112,6 +113,10 @@ class BluetoothClassic : public BluetoothClassicInterface {
     absl::MutexLock lock(mutex_);
     return adapter_.IsValid();
   }
+
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Establishes connection to BT service with internal retry for maximum
   // attempts of kConnectAttemptsLimit.
@@ -242,7 +247,6 @@ class BluetoothClassic : public BluetoothClassicInterface {
       discovery_callbacks_ ABSL_GUARDED_BY(discovery_callbacks_mutex_);
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_BLUETOOTH_BLUETOOTH_CLASSIC_H_

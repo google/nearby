@@ -19,16 +19,20 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/awdl/awdl_bwu_handler.h"
 #include "connections/implementation/mediums/awdl/awdl_endpoint_channel.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/utils.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/awdl.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
@@ -37,9 +41,9 @@
 #include "internal/platform/implementation/psk_info.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/nsd_service_info.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 namespace {
 
 using location::nearby::proto::connections::OperationResultCode;
@@ -425,6 +429,46 @@ ErrorOr<bool> Awdl::InternalStartAcceptingConnections(
   return {true};
 }
 
+ConnectResult Awdl::ConnectToEndpoint(ClientProxy& client,
+                                      DiscoveredEndpoint& endpoint) {
+  const auto* awdl_info = std::get_if<AwdlEndpointInfo>(&endpoint.medium_info);
+  if (awdl_info == nullptr) {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::AWDL,
+        .status = {Status::kError},
+    };
+  }
+  LOG(INFO) << "Client " << client.GetClientId()
+            << " is attempting to connect to endpoint(id="
+            << endpoint.endpoint_id << ") over Awdl.";
+  std::shared_ptr<CancellationFlag> cancellation_flag =
+      client.GetCancellationFlag(endpoint.endpoint_id);
+  ErrorOr<std::unique_ptr<EndpointChannel>> channel_result =
+      Connect(endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+              awdl_info->service_info, cancellation_flag.get());
+  if (channel_result.has_error()) {
+    LOG(ERROR) << "In Awdl::ConnectToEndpoint(), failed to connect to service "
+               << awdl_info->service_info.GetServiceName()
+               << " for endpoint(id=" << endpoint.endpoint_id << ").";
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::AWDL,
+        .status = {Status::kWifiLanError},
+        .operation_result_code =
+            channel_result.error().operation_result_code().value_or(
+                OperationResultCode::DETAIL_UNKNOWN),
+    };
+  }
+  LOG(INFO) << "Client " << client.GetClientId()
+            << " created Awdl endpoint channel to endpoint(id="
+            << endpoint.endpoint_id << ").";
+  return ConnectResult{
+      .medium = location::nearby::proto::connections::Medium::AWDL,
+      .status = {Status::kSuccess},
+      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
+      .endpoint_channel = std::move(channel_result.value()),
+  };
+}
+
 ErrorOr<std::unique_ptr<EndpointChannel>> Awdl::InternalConnect(
     const std::string& service_id, const std::string& channel_name,
     const NsdServiceInfo& service_info,
@@ -489,5 +533,4 @@ std::unique_ptr<AwdlInterface> CreateAwdl() {
   return std::make_unique<Awdl>();
 }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

@@ -17,16 +17,20 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_bwu_handler.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_endpoint_channel.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
@@ -35,9 +39,9 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 std::string WifiAware::GenerateServiceName(absl::string_view service_id) {
   return Utils::GenerateWifiAwareServiceName(service_id);
@@ -319,6 +323,49 @@ void WifiAware::SetExpectedPeerId(absl::string_view peer_id) {
   medium_.SetExpectedPeerId(std::string(peer_id));
 }
 
+ConnectResult WifiAware::ConnectToEndpoint(ClientProxy& client,
+                                           DiscoveredEndpoint& endpoint) {
+  const auto* wifi_aware_info =
+      std::get_if<WifiAwareEndpointInfo>(&endpoint.medium_info);
+  if (wifi_aware_info == nullptr) {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+        .status = {Status::kError},
+    };
+  }
+  LOG(INFO) << "Client " << client.GetClientId()
+            << " is attempting to connect to endpoint(id="
+            << endpoint.endpoint_id << ") over WifiAware.";
+  ErrorOr<std::unique_ptr<EndpointChannel>> channel_result = Connect(
+      endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+      wifi_aware_info->service_info,
+      client.GetCancellationFlag(endpoint.endpoint_id).get());
+  if (channel_result.has_error()) {
+    LOG(ERROR) << "In WifiAware::ConnectToEndpoint(), failed to connect to "
+                  "service "
+               << wifi_aware_info->service_info.GetServiceName()
+               << " for endpoint(id=" << endpoint.endpoint_id << ").";
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+        .status = {Status::kWifiAwareError},
+        .operation_result_code =
+            channel_result.error().operation_result_code().value_or(
+                location::nearby::proto::connections::OperationResultCode::
+                    DETAIL_UNKNOWN),
+    };
+  }
+  LOG(INFO) << "Client " << client.GetClientId()
+            << " created WifiAware endpoint channel to endpoint(id="
+            << endpoint.endpoint_id << ").";
+  return ConnectResult{
+      .medium = location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+      .status = {Status::kSuccess},
+      .operation_result_code = location::nearby::proto::connections::
+          OperationResultCode::DETAIL_SUCCESS,
+      .endpoint_channel = std::move(channel_result.value()),
+  };
+}
+
 ErrorOr<std::unique_ptr<EndpointChannel>> WifiAware::Connect(
     const std::string& service_id, absl::string_view channel_name,
     const WifiAwareServiceInfo& service_info,
@@ -391,5 +438,4 @@ std::unique_ptr<WifiAwareInterface> CreateWifiAware() {
   return std::make_unique<WifiAware>();
 }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

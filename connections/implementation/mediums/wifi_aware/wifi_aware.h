@@ -25,8 +25,10 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -35,8 +37,7 @@
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 class WifiAware : public WifiAwareInterface {
  public:
@@ -124,6 +125,10 @@ class WifiAware : public WifiAwareInterface {
   bool IsAcceptingConnections(const std::string& service_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
   // Establishes connection to WifiAware service.
   ErrorOr<std::unique_ptr<EndpointChannel>> Connect(
       const std::string& service_id,
@@ -174,7 +179,6 @@ class WifiAware : public WifiAwareInterface {
       ABSL_GUARDED_BY(mutex_);
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_WIFI_AWARE_WIFI_AWARE_H_

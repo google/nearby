@@ -23,17 +23,18 @@
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/pcp_medium.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/mac_address.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Polymorphic interface for the BluetoothClassic medium.
-class BluetoothClassicInterface {
+class BluetoothClassicInterface : public PcpMedium {
  public:
   using DiscoveredDeviceCallback = BluetoothClassicMedium::DiscoveryCallback;
   using ScanMode = BluetoothAdapter::ScanMode;
@@ -42,7 +43,11 @@ class BluetoothClassicInterface {
   using AcceptedConnectionCallback = absl::AnyInvocable<void(
       const std::string& service_id, std::unique_ptr<EndpointChannel> channel)>;
 
-  virtual ~BluetoothClassicInterface() = default;
+  ~BluetoothClassicInterface() override = default;
+
+  location::nearby::proto::connections::Medium GetMedium() const override {
+    return location::nearby::proto::connections::Medium::BLUETOOTH;
+  }
 
   virtual bool IsAvailable() const = 0;
 
@@ -94,7 +99,6 @@ class BluetoothClassicInterface {
 std::unique_ptr<BluetoothClassicInterface> CreateBluetoothClassic(
     BluetoothRadio& radio);
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_BLUETOOTH_BLUETOOTH_CLASSIC_INTERFACE_H_

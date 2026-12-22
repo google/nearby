@@ -37,10 +37,12 @@ cc_library(
     deps = [
         "//connections/implementation:bwu_handler",
         "//connections/implementation:endpoint_channel",
+        "//connections/implementation:pcp_medium",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform:comm",
         "//internal/platform/implementation:comm",
+        "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/functional:any_invocable",
     ],
 )
@@ -52,8 +54,11 @@ cc_library(
     visibility = ["//visibility:private"],
     deps = [
         ":awdl_interface",
+        "//connections:core_types",
         "//connections/implementation:bwu_handler",
+        "//connections/implementation:client_proxy",
         "//connections/implementation:endpoint_channel",
+        "//connections/implementation:pcp_medium_types",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform/implementation:comm",
@@ -76,10 +81,12 @@ cc_library(
     visibility = ["//visibility:private"],
     deps = [
         ":awdl_interface",
+        "//connections:core_types",
         "//connections/implementation:bwu_handler",
         "//connections/implementation:client_proxy",
         "//connections/implementation:endpoint_channel",
         "//connections/implementation:offline_frames",
+        "//connections/implementation:pcp_medium_types",
         "//connections/implementation:service_id_constants",
         "//connections/implementation/mediums:utils",
         "//internal/base:masker",
@@ -90,6 +97,7 @@ cc_library(
         "//internal/platform:types",
         "//internal/platform/implementation:comm",
         "//internal/platform/implementation:types",
+        "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -112,6 +120,11 @@ cc_test(
     ],
     deps = [
         ":awdl_interface",
+        "//connections:core_types",
+        "//connections/implementation:client_proxy",
+        "//connections/implementation:pcp_medium_types",
+        "//connections/implementation:types",
+        "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/synchronization",
     ] + select({
         "@platforms//os:windows": [":awdl_stub"],

@@ -30,6 +30,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/ble/advertisement_read_result.h"
 #include "connections/implementation/mediums/ble/ble_advertisement.h"
 #include "connections/implementation/mediums/ble/ble_socket.h"
@@ -38,6 +39,8 @@
 #include "connections/implementation/mediums/ble/instant_on_lost_manager.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/power_level.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
@@ -50,13 +53,13 @@
 #include "internal/platform/runnable.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_timer.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Provides the operations that can be performed on the Bluetooth Low Energy
 // (BLE) medium.
-class Ble final {
+class Ble final : public PcpMedium {
  public:
   using DiscoveredPeripheralCallback = mediums::DiscoveredPeripheralCallback;
 
@@ -83,7 +86,11 @@ class Ble final {
   };
 
   explicit Ble(BluetoothRadio& bluetooth_radio);
-  ~Ble();
+  ~Ble() override;
+
+  location::nearby::proto::connections::Medium GetMedium() const override {
+    return location::nearby::proto::connections::Medium::BLE;
+  }
 
   // Returns true, if BLE communications are supported by a platform.
   bool IsAvailable() const ABSL_LOCKS_EXCLUDED(mutex_);
@@ -198,6 +205,10 @@ class Ble final {
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool IsAcceptingL2capConnections(const std::string& service_id)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Establishes connection to Ble peripheral.
@@ -411,7 +422,6 @@ class Ble final {
   Lender<Ble*> lender_{this};
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_BLE_H_
