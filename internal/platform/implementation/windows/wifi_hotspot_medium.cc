@@ -15,16 +15,20 @@
 
 #include <cguid.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
-#include "absl/strings/str_format.h"
+#include "absl/strings/escaping.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "internal/base/masker.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
@@ -33,6 +37,7 @@
 #include "internal/platform/exception.h"
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/flags/nearby_platform_feature_flags.h"
+#include "internal/platform/implementation/crypto.h"
 #include "internal/platform/implementation/input_file.h"
 #include "internal/platform/implementation/output_file.h"
 #include "internal/platform/implementation/platform.h"
@@ -46,7 +51,6 @@
 #include "internal/platform/implementation/windows/wifi_hotspot_socket.h"
 #include "internal/platform/implementation/windows/wifi_intel.h"
 #include "internal/platform/logging.h"
-#include "internal/platform/prng.h"
 #include "internal/platform/wifi_credential.h"
 #include "winrt/Windows.Devices.Enumeration.h"  // IWYU pragma: keep
 #include "winrt/Windows.Security.Credentials.h"  // IWYU pragma: keep
@@ -63,6 +67,31 @@ using ::winrt::Windows::Security::Credentials::PasswordCredential;
 // Assuming the hotspot connection latency is similar to the wifi
 // connection latency.
 constexpr absl::Duration kConnectTimeout = absl::Milliseconds(700);
+
+// 16 random bytes (128 bits) encoded as 32 lowercase hex characters, within
+// the 8-63 character WPA2-PSK ASCII passphrase limit.
+constexpr size_t kSoftApPasswordBytes = 16;
+
+// 8 random bytes encoded as 16 lowercase hex characters after "DIRECT-"
+// (23 characters total, within the 32-byte IEEE 802.11 SSID limit).
+constexpr size_t kSoftApSsidRandomBytes = 8;
+constexpr absl::string_view kSoftApSsidPrefix = "DIRECT-";
+
+std::string GenerateRandomHexString(size_t num_bytes) {
+  std::vector<uint8_t> random_bytes(num_bytes);
+  nearby::RandBytes(absl::MakeSpan(random_bytes));
+  return absl::BytesToHexString(absl::string_view(
+      reinterpret_cast<const char*>(random_bytes.data()), random_bytes.size()));
+}
+
+std::string GeneratePassword() {
+  return GenerateRandomHexString(kSoftApPasswordBytes);
+}
+
+std::string GenerateSsid() {
+  return absl::StrCat(kSoftApSsidPrefix,
+                      GenerateRandomHexString(kSoftApSsidRandomBytes));
+}
 }  // namespace
 
 WifiHotspotMedium::~WifiHotspotMedium() {
@@ -202,15 +231,14 @@ bool WifiHotspotMedium::StartWifiHotspot(
     publisher_.Advertisement().IsAutonomousGroupOwnerEnabled(true);
 
     // Using WIFIDirect legacy mode to create a softAP. AP means "access point".
-    Prng prng;
     publisher_.Advertisement().LegacySettings().IsEnabled(true);
-    std::string password = absl::StrFormat("%08x", prng.NextUint32());
+    std::string password = GeneratePassword();
     hotspot_credentials->SetPassword(password);
     PasswordCredential creds;
     creds.Password(winrt::to_hstring(password));
     publisher_.Advertisement().LegacySettings().Passphrase(creds);
 
-    std::string ssid = "DIRECT-" + std::to_string(prng.NextUint32());
+    std::string ssid = GenerateSsid();
     hotspot_credentials->SetSSID(ssid);
     publisher_.Advertisement().LegacySettings().Ssid(winrt::to_hstring(ssid));
 
