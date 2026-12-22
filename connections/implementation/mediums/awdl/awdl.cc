@@ -21,18 +21,22 @@
 #include <utility>
 #include <variant>
 
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
+#include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/mediums/awdl/awdl_bwu_handler.h"
 #include "connections/implementation/mediums/awdl/awdl_endpoint_channel.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
+#include "internal/flags/nearby_flags.h"
 #include "internal/platform/awdl.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
@@ -427,6 +431,111 @@ ErrorOr<bool> Awdl::InternalStartAcceptingConnections(
       });
 
   return {true};
+}
+
+bool Awdl::IsPcpEnabled() const {
+  return NearbyFlags::GetInstance().GetBoolFlag(
+      config_package_nearby::nearby_connections_feature::kEnableAwdl);
+}
+
+ErrorOr<location::nearby::proto::connections::Medium> Awdl::StartPcpAdvertising(
+    ClientProxy& client, const PcpAdvertisingParams& params,
+    IncomingConnectionCallback on_incoming) {
+  LOG(INFO) << "Awdl::StartPcpAdvertising: service=" << params.service_id
+            << ": start";
+  if (!IsAcceptingConnections(params.service_id)) {
+    ErrorOr<bool> awdl_result = StartAcceptingConnections(
+        params.service_id, /*channel_name=*/params.local_endpoint_id,
+        [client_ptr = &client, device_type = params.device_type,
+         on_incoming = std::move(on_incoming)](
+            const std::string& service_id,
+            std::unique_ptr<EndpointChannel> channel) mutable {
+          ByteArray remote_service_name_byte{channel->GetName()};
+          on_incoming(client_ptr, std::move(remote_service_name_byte),
+                      std::move(channel),
+                      location::nearby::proto::connections::Medium::AWDL,
+                      device_type);
+        });
+    if (awdl_result.has_error()) {
+      LOG(WARNING)
+          << "In Awdl::StartPcpAdvertising("
+          << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+          << "), client=" << client.GetClientId()
+          << " failed to start listening for incoming Awdl connections "
+             "to service_id="
+          << params.service_id;
+      return {Error(awdl_result.error().operation_result_code().value())};
+    }
+    LOG(INFO) << "In Awdl::StartPcpAdvertising("
+              << absl::BytesToHexString(
+                     params.local_endpoint_info.AsStringView())
+              << "), client=" << client.GetClientId()
+              << " started listening for incoming Awdl connections "
+                 "to service_id = "
+              << params.service_id;
+  }
+
+  const ByteArray service_id_hash = Utils::Sha256Hash(
+      params.service_id, WifiLanServiceInfo::kServiceIdHashLength);
+  WifiLanServiceInfo service_info{WifiLanServiceInfo::Version::kV1,
+                                  params.pcp,
+                                  params.local_endpoint_id,
+                                  service_id_hash,
+                                  params.local_endpoint_info,
+                                  ByteArray{},
+                                  params.web_rtc_state};
+  NsdServiceInfo nsd_service_info(service_info);
+  if (!nsd_service_info.IsValid()) {
+    LOG(WARNING) << "In Awdl::StartPcpAdvertising("
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "), client=" << client.GetClientId()
+                 << " failed to generate WifiLanServiceInfo {version="
+                 << static_cast<int>(WifiLanServiceInfo::Version::kV1)
+                 << ", pcp=" << static_cast<int>(params.pcp)
+                 << ", endpoint_id=" << params.local_endpoint_id
+                 << ", service_id_hash="
+                 << absl::BytesToHexString(service_id_hash.AsStringView())
+                 << ", endpoint_info="
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "}.";
+    StopAcceptingConnections(params.service_id);
+    return {Error(OperationResultCode::NEARBY_AWDL_ADVERTISE_TO_BYTES_FAILURE)};
+  }
+  LOG(INFO) << "In Awdl::StartPcpAdvertising("
+            << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+            << "), client=" << client.GetClientId()
+            << " generated WifiLanServiceInfo "
+            << nsd_service_info.GetServiceName()
+            << " with service_id=" << params.service_id;
+
+  ErrorOr<bool> awdl_result =
+      StartAdvertising(params.service_id, nsd_service_info);
+  if (awdl_result.has_error()) {
+    LOG(INFO) << "In Awdl::StartPcpAdvertising("
+              << absl::BytesToHexString(
+                     params.local_endpoint_info.AsStringView())
+              << "), client=" << client.GetClientId()
+              << " couldn't advertise with WifiLanServiceInfo "
+              << nsd_service_info.GetServiceName();
+    StopAcceptingConnections(params.service_id);
+    return {Error(awdl_result.error().operation_result_code().value())};
+  }
+  LOG(INFO) << "In Awdl::StartPcpAdvertising("
+            << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+            << "), client=" << client.GetClientId()
+            << " advertised with WifiLanServiceInfo "
+            << nsd_service_info.GetServiceName();
+  return {location::nearby::proto::connections::Medium::AWDL};
+}
+
+void Awdl::StopPcpAdvertising(ClientProxy& client) {
+  if (!IsPcpEnabled()) {
+    return;
+  }
+  StopAdvertising(client.GetAdvertisingServiceId());
+  StopAcceptingConnections(client.GetAdvertisingServiceId());
 }
 
 ConnectResult Awdl::ConnectToEndpoint(ClientProxy& client,

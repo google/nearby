@@ -14,6 +14,7 @@
 
 #include "connections/implementation/mediums/wifi_lan.h"
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,11 +24,15 @@
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/implementation/client_proxy.h"
+#include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
+#include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/status.h"
+#include "connections/strategy.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/interop/device.h"
 #include "internal/platform/base64_utils.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
@@ -546,6 +551,116 @@ TEST_F(WifiLanTest, ConnectEndpointReturnsWifiLanErrorOnFailure) {
             location::nearby::proto::connections::OperationResultCode::
                 NEARBY_LOCAL_CLIENT_STATE_WRONG);
   EXPECT_EQ(result.endpoint_channel, nullptr);
+  env_.Stop();
+}
+
+TEST_F(WifiLanTest, StartAndStopPcpAdvertising) {
+  env_.Start();
+  WifiLan wifi_lan_server;
+  WifiLan wifi_lan_client;
+  ClientProxy server_client;
+  ClientProxy connecting_client;
+  std::string service_id(kServiceID);
+  server_client.StartedAdvertising(service_id, Strategy::kP2pCluster, {}, {},
+                                   {});
+
+  absl::Notification incoming_latch;
+  ClientProxy* accepted_client = nullptr;
+  ByteArray accepted_endpoint_info;
+  std::unique_ptr<EndpointChannel> accepted_channel;
+  location::nearby::proto::connections::Medium accepted_medium =
+      location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM;
+
+  PcpAdvertisingParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray(std::string(kEndpointName)),
+      .pcp = Pcp::kP2pCluster,
+      .web_rtc_state = WebRtcState::kConnectable,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> start_result =
+      wifi_lan_server.StartPcpAdvertising(
+          server_client, params,
+          [&](ClientProxy* client, ByteArray remote_endpoint_info,
+              std::unique_ptr<EndpointChannel> channel,
+              location::nearby::proto::connections::Medium medium,
+              NearbyDevice::Type device_type) {
+            accepted_client = client;
+            accepted_endpoint_info = std::move(remote_endpoint_info);
+            accepted_channel = std::move(channel);
+            accepted_medium = medium;
+            if (!incoming_latch.HasBeenNotified()) {
+              incoming_latch.Notify();
+            }
+          });
+  ASSERT_TRUE(start_result.has_value());
+  EXPECT_EQ(start_result.value(),
+            location::nearby::proto::connections::Medium::WIFI_LAN);
+  EXPECT_TRUE(wifi_lan_server.IsAdvertising(service_id));
+  EXPECT_TRUE(wifi_lan_server.IsAcceptingConnections(service_id));
+
+  absl::Notification discovered_latch;
+  NsdServiceInfo discovered_service_info;
+  ASSERT_TRUE(wifi_lan_client
+                  .StartDiscovery(
+                      service_id,
+                      {
+                          .service_discovered_cb =
+                              [&](NsdServiceInfo service_info,
+                                  const std::string&) {
+                                discovered_service_info = service_info;
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+
+  connecting_client.AddCancellationFlag("ABCD");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray(std::string(kEndpointName)), service_id,
+      location::nearby::proto::connections::Medium::WIFI_LAN,
+      WebRtcState::kConnectable,
+      WifiLanEndpointInfo{.service_info = discovered_service_info});
+  ConnectResult connect_result =
+      wifi_lan_client.ConnectToEndpoint(connecting_client, endpoint);
+  EXPECT_EQ(connect_result.status, Status{Status::kSuccess});
+
+  ASSERT_TRUE(incoming_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(accepted_client, &server_client);
+  EXPECT_EQ(accepted_endpoint_info, ByteArray("ABCD"));
+  ASSERT_NE(accepted_channel, nullptr);
+  EXPECT_EQ(accepted_medium,
+            location::nearby::proto::connections::Medium::WIFI_LAN);
+
+  EXPECT_TRUE(wifi_lan_client.StopDiscovery(service_id));
+  wifi_lan_server.StopPcpAdvertising(server_client);
+  EXPECT_FALSE(wifi_lan_server.IsAdvertising(service_id));
+  EXPECT_FALSE(wifi_lan_server.IsAcceptingConnections(service_id));
+  env_.Stop();
+}
+
+TEST_F(WifiLanTest, StartPcpAdvertisingFailsWithInvalidServiceInfo) {
+  env_.Start();
+  WifiLan wifi_lan_server;
+  ClientProxy server_client;
+  PcpAdvertisingParams params{
+      .service_id = std::string(kServiceID),
+      .local_endpoint_id = "INVALID_TOO_LONG",
+      .local_endpoint_info = ByteArray(std::string(kEndpointName)),
+      .pcp = Pcp::kP2pCluster,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> result =
+      wifi_lan_server.StartPcpAdvertising(
+          server_client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_error());
+  EXPECT_EQ(result.error().operation_result_code().value(),
+            location::nearby::proto::connections::OperationResultCode::
+                NEARBY_WIFI_LAN_ADVERTISE_TO_BYTES_FAILURE);
   env_.Stop();
 }
 

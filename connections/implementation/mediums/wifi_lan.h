@@ -100,6 +100,14 @@ class WifiLan : public PcpMedium {
   bool IsAcceptingConnections(const std::string& service_id)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
+      ClientProxy& client, const PcpAdvertisingParams& params,
+      IncomingConnectionCallback on_incoming) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpAdvertising(ClientProxy& client) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
   ConnectResult ConnectToEndpoint(ClientProxy& client,
                                   DiscoveredEndpoint& endpoint) override
       ABSL_LOCKS_EXCLUDED(mutex_);

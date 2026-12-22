@@ -284,14 +284,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                     const std::string& service_id);
   void AwdlServiceLostHandler(ClientProxy* client, NsdServiceInfo service_info,
                               const std::string& service_id);
-  void AwdlConnectionAcceptedHandler(ClientProxy* client,
-                                     NearbyDevice::Type device_type,
-                                     const std::string& service_id,
-                                     std::unique_ptr<EndpointChannel> channel);
-  ErrorOr<location::nearby::proto::connections::Medium> StartAwdlAdvertising(
-      ClientProxy* client, const std::string& service_id,
-      const std::string& local_endpoint_id,
-      const ByteArray& local_endpoint_info, WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartAwdlDiscovery(
       ClientProxy* client, const std::string& service_id);
 
@@ -328,12 +320,15 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                         NearbyDevice::Type device_type,
                                         const std::string& service_id,
                                         WifiLanSocket socket);
-  ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanAdvertising(
-      ClientProxy* client, const std::string& service_id,
-      const std::string& local_endpoint_id,
-      const ByteArray& local_endpoint_info, WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanDiscovery(
       ClientProxy* client, const std::string& service_id);
+
+  // Unified incoming-connection callback for PcpMedium implementations.
+  void OnMediumIncomingConnection(
+      ClientProxy* client, ByteArray remote_endpoint_info,
+      std::unique_ptr<EndpointChannel> channel,
+      location::nearby::proto::connections::Medium medium,
+      NearbyDevice::Type device_type);
 
   // Endpoints injection.
   Status InjectBluetoothEndpoint(ClientProxy* client,
