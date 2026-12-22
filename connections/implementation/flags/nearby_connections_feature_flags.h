@@ -105,11 +105,6 @@ constexpr auto kEnableWifiLanUpgrade =
 // connections (b/574970747).
 constexpr auto kEnforceBwuIncomingEncryptionPolicy =
     flags::Flag<bool>(kConfigPackage, "45868914", false);
-// Enforces frame filtering on unconfirmed endpoints in EndpointManager and
-// BaseEndpointChannel so application payloads and upgrade requests are blocked
-// before connection acceptance.
-constexpr auto kFilterUnconfirmedEndpointFrames =
-    flags::Flag<bool>(kConfigPackage, "45813128", true);
 // When true, fix the BleServerSocket deadlock/use-after-free (b/494335036).
 constexpr auto kFixBleServerSocketDeadlock =
     flags::Flag<bool>(kConfigPackage, "45782647", true);

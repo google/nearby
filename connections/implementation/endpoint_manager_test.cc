@@ -94,10 +94,6 @@ class SetSafeToDisconnect {
         config_package_nearby::nearby_connections_feature::
             kSafeToDisconnectVersion,
         safe_to_disconnect_version);
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::
-            kFilterUnconfirmedEndpointFrames,
-        false);
   }
 };
 
@@ -283,23 +279,11 @@ TEST_F(EndpointManagerTest,
 
 TEST_F(EndpointManagerTest, RegisterFrameProcessorWorks) {
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
-  auto connect_request = std::make_unique<MockFrameProcessor>();
-  ByteArray endpoint_info{"endpoint_name"};
-  ConnectionInfo connection_info{
-      "endpoint_id",
-      endpoint_info,
-      1234 /*nonce*/,
-      false /*supports_5_ghz*/,
-      "" /*bssid*/,
-      2412 /*ap_frequency*/,
-      std::vector<Medium>{Medium::BLE} /*supported_mediums*/,
-      0 /*keep_alive_interval_millis*/,
-      0 /*keep_alive_timeout_millis*/};
-
+  auto connection_response = std::make_unique<MockFrameProcessor>();
   std::string read_data =
-      parser::ForConnectionRequestConnections({}, connection_info);
-  EXPECT_CALL(*connect_request, OnIncomingFrame);
-  EXPECT_CALL(*connect_request, OnEndpointDisconnect);
+      parser::ForConnectionResponse(Status::kSuccess, {}, "endpoint_name");
+  EXPECT_CALL(*connection_response, OnIncomingFrame);
+  EXPECT_CALL(*connection_response, OnEndpointDisconnect);
   EXPECT_CALL(*endpoint_channel, Read())
       .WillOnce(Return(ExceptionOr<ByteArray>(ByteArray(read_data))))
       .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
@@ -308,9 +292,9 @@ TEST_F(EndpointManagerTest, RegisterFrameProcessorWorks) {
   // Register frame processor, then register endpoint.
   // Endpoint will read one frame, then fail to read more and terminate.
   // On disconnection, it will notify frame processor and we verify that.
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST,
-                             connect_request.get());
-  processors_.emplace_back(std::move(connect_request));
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
+                             connection_response.get());
+  processors_.emplace_back(std::move(connection_response));
   RegisterEndpoint(std::move(endpoint_channel));
 }
 
@@ -475,22 +459,11 @@ TEST_F(EndpointManagerTest, TryDecrypt) {
   // 4. Frame is processed.
   const ByteArray payload("valid encrypted frame");
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
-  auto connect_request = std::make_unique<MockFrameProcessor>();
-  ByteArray endpoint_info{"endpoint_name"};
-  ConnectionInfo connection_info{
-      "endpoint_id",
-      endpoint_info,
-      1234 /*nonce*/,
-      false /*supports_5_ghz*/,
-      "" /*bssid*/,
-      2412 /*ap_frequency*/,
-      std::vector<Medium>{Medium::BLE} /*supported_mediums*/,
-      0 /*keep_alive_interval_millis*/,
-      0 /*keep_alive_timeout_millis*/};
+  auto connection_response = std::make_unique<MockFrameProcessor>();
   std::string decrypted_data =
-      parser::ForConnectionRequestConnections({}, connection_info);
-  EXPECT_CALL(*connect_request, OnIncomingFrame);
-  EXPECT_CALL(*connect_request, OnEndpointDisconnect);
+      parser::ForConnectionResponse(Status::kSuccess, {}, "endpoint_name");
+  EXPECT_CALL(*connection_response, OnIncomingFrame);
+  EXPECT_CALL(*connection_response, OnEndpointDisconnect);
   EXPECT_CALL(*endpoint_channel, Read())
       .WillOnce(Return(ExceptionOr<ByteArray>(payload)))
       .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
@@ -499,18 +472,14 @@ TEST_F(EndpointManagerTest, TryDecrypt) {
       .WillOnce(Return(ExceptionOr<ByteArray>(ByteArray(decrypted_data))));
   EXPECT_CALL(*endpoint_channel, Write(_))
       .WillRepeatedly(Return(Exception{Exception::kSuccess}));
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST,
-                             connect_request.get());
-  processors_.emplace_back(std::move(connect_request));
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
+                             connection_response.get());
+  processors_.emplace_back(std::move(connection_response));
   RegisterEndpoint(std::move(endpoint_channel));
 }
 
 TEST_F(EndpointManagerTest,
        FilterUnconfirmedFrames_DiscardsPayloadBeforeConfirmation) {
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::
-          kFilterUnconfirmedEndpointFrames,
-      true);
   PayloadTransferFrame::PayloadHeader header;
   header.set_id(12345);
   header.set_type(PayloadTransferFrame::PayloadHeader::BYTES);
@@ -537,10 +506,6 @@ TEST_F(EndpointManagerTest,
 
 TEST_F(EndpointManagerTest,
        FilterUnconfirmedFrames_AllowsPayloadAfterConfirmation) {
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::
-          kFilterUnconfirmedEndpointFrames,
-      true);
   PayloadTransferFrame::PayloadHeader header;
   header.set_id(12345);
   header.set_type(PayloadTransferFrame::PayloadHeader::BYTES);
@@ -719,26 +684,18 @@ TEST_F(EndpointManagerTest,
   EXPECT_TRUE(cancelled_when_notified);
 }
 
-std::string MakeConnectionRequestFrameBytes() {
-  ByteArray endpoint_info{"endpoint_name"};
-  ConnectionInfo connection_info{
-      "endpoint_id",
-      endpoint_info,
-      1234 /*nonce*/,
-      false /*supports_5_ghz*/,
-      "" /*bssid*/,
-      2412 /*ap_frequency*/,
-      std::vector<Medium>{Medium::BLE} /*supported_mediums*/,
-      0 /*keep_alive_interval_millis*/,
-      0 /*keep_alive_timeout_millis*/};
-  return parser::ForConnectionRequestConnections({}, connection_info);
+// Uses CONNECTION_RESPONSE because EndpointManager::HandleData() permits it
+// before connection confirmation, whereas CONNECTION_REQUEST is discarded on an
+// unconfirmed endpoint.
+std::string MakeConnectionResponseFrameBytes() {
+  return parser::ForConnectionResponse(Status::kSuccess, {}, "endpoint_name");
 }
 
 TEST_F(EndpointManagerTest, ReRegisterFrameProcessorAfterUnregisterWorks) {
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   auto processor1 = std::make_unique<StrictMock<MockFrameProcessor>>();
   auto processor2 = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification incoming_done;
   absl::Notification disconnect_done;
@@ -764,9 +721,9 @@ TEST_F(EndpointManagerTest, ReRegisterFrameProcessorAfterUnregisterWorks) {
   EXPECT_CALL(*endpoint_channel, Write(_))
       .WillRepeatedly(Return(Exception{Exception::kSuccess}));
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor2.get());
   processors_.emplace_back(std::move(processor1));
   processors_.emplace_back(std::move(processor2));
 
@@ -780,7 +737,7 @@ TEST_F(EndpointManagerTest, RegisterFrameProcessorReplacesExistingProcessor) {
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   auto processor1 = std::make_unique<StrictMock<MockFrameProcessor>>();
   auto processor2 = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification incoming_done;
   absl::Notification disconnect_done;
@@ -806,10 +763,10 @@ TEST_F(EndpointManagerTest, RegisterFrameProcessorReplacesExistingProcessor) {
   EXPECT_CALL(*endpoint_channel, Write(_))
       .WillRepeatedly(Return(Exception{Exception::kSuccess}));
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor2.get());
   // Unregistering the previously replaced processor must not remove processor2.
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
   processors_.emplace_back(std::move(processor1));
   processors_.emplace_back(std::move(processor2));
 
@@ -822,7 +779,7 @@ TEST_F(EndpointManagerTest, RegisterFrameProcessorReplacesExistingProcessor) {
 TEST_F(EndpointManagerTest, UnregisterNullFrameProcessorIsNoOp) {
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   auto processor = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification incoming_done;
   absl::Notification disconnect_done;
@@ -848,8 +805,8 @@ TEST_F(EndpointManagerTest, UnregisterNullFrameProcessorIsNoOp) {
   EXPECT_CALL(*endpoint_channel, Write(_))
       .WillRepeatedly(Return(Exception{Exception::kSuccess}));
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor.get());
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, nullptr);
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, nullptr);
   processors_.emplace_back(std::move(processor));
 
   RegisterEndpoint(std::move(endpoint_channel));
@@ -862,7 +819,7 @@ TEST_F(EndpointManagerTest,
        UnregisterFrameProcessorWaitsForInFlightOnIncomingFrame) {
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   auto processor = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification entered_callback;
   absl::Notification allow_return;
@@ -892,14 +849,14 @@ TEST_F(EndpointManagerTest,
         }
       });
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor.get());
   RegisterEndpoint(std::move(endpoint_channel), /*should_close=*/false);
   absl::Cleanup cleanup = [&]() {
     if (!allow_return.HasBeenNotified()) allow_return.Notify();
     if (!channel_closed.HasBeenNotified()) channel_closed.Notify();
     em_.UnregisterEndpoint(client_.get(), endpoint_id_);
     if (processor != nullptr) {
-      em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST,
+      em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
                                    processor.get());
     }
   };
@@ -910,7 +867,7 @@ TEST_F(EndpointManagerTest,
   SingleThreadExecutor unregister_executor;
   unregister_executor.Execute([this, processor_ptr = processor.get(),
                                &unregistered]() {
-    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor_ptr);
+    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor_ptr);
     unregistered.Notify();
   });
 
@@ -933,7 +890,7 @@ TEST_F(EndpointManagerTest,
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   auto processor1 = std::make_unique<MockFrameProcessor>();
   auto processor2 = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification entered_p1;
   absl::Notification allow_p1_return;
@@ -980,7 +937,7 @@ TEST_F(EndpointManagerTest,
         }
       });
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
   RegisterEndpoint(std::move(endpoint_channel), /*should_close=*/false);
   absl::Cleanup cleanup = [&]() {
     if (!allow_p1_return.HasBeenNotified()) allow_p1_return.Notify();
@@ -988,23 +945,24 @@ TEST_F(EndpointManagerTest,
     if (!channel_closed.HasBeenNotified()) channel_closed.Notify();
     em_.UnregisterEndpoint(client_.get(), endpoint_id_);
     if (processor1 != nullptr) {
-      em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST,
+      em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
                                    processor1.get());
     }
-    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
+    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
+                                 processor2.get());
   };
 
   ASSERT_TRUE(entered_p1.WaitForNotificationWithTimeout(absl::Seconds(5)));
 
   // Replacing processor1 while its callback is in flight must not block.
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor2.get());
 
   // Unregistering the replaced processor1 must still wait for its in-flight
   // callback to finish before returning.
   SingleThreadExecutor unregister_executor;
   unregister_executor.Execute([this, processor1_ptr = processor1.get(),
                                &p1_unregistered]() {
-    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1_ptr);
+    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1_ptr);
     p1_unregistered.Notify();
   });
 
@@ -1020,7 +978,7 @@ TEST_F(EndpointManagerTest,
   EXPECT_TRUE(p2_received.WaitForNotificationWithTimeout(absl::Seconds(5)));
 
   em_.UnregisterEndpoint(client_.get(), endpoint_id_);
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor2.get());
   std::move(cleanup).Cancel();
 }
 
@@ -1102,7 +1060,7 @@ TEST_F(EndpointManagerTest,
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   auto processor1 = std::make_unique<MockFrameProcessor>();
   auto processor2 = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification incoming_done;
   absl::Notification disconnect_done;
@@ -1114,8 +1072,8 @@ TEST_F(EndpointManagerTest,
                                  const std::string& /*from_endpoint_id*/,
                                  ClientProxy* /*to_client*/,
                                  Medium /*current_medium*/) {
-        em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, p1);
-        em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, p2);
+        em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, p1);
+        em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, p2);
         incoming_done.Notify();
       });
   EXPECT_CALL(*processor1, OnEndpointDisconnect)
@@ -1150,22 +1108,22 @@ TEST_F(EndpointManagerTest,
         }
       });
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
   RegisterEndpoint(std::move(endpoint_channel), /*should_close=*/false);
   absl::Cleanup cleanup = [&]() {
     if (!channel_closed.HasBeenNotified()) channel_closed.Notify();
     em_.UnregisterEndpoint(client_.get(), endpoint_id_);
-    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
     em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
-                                 processor2.get());
+                                 processor1.get());
+    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
   };
 
   ASSERT_TRUE(incoming_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
   em_.UnregisterEndpoint(client_.get(), endpoint_id_);
   EXPECT_TRUE(disconnect_done.WaitForNotificationWithTimeout(absl::Seconds(5)));
 
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor1.get());
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor2.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor1.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor2.get());
   std::move(cleanup).Cancel();
 }
 
@@ -1173,7 +1131,7 @@ TEST_F(EndpointManagerTest, ConcurrentOnIncomingFrameSameTypeRunsInParallel) {
   auto channel1 = std::make_unique<MockEndpointChannel>();
   auto channel2 = std::make_unique<MockEndpointChannel>();
   auto processor = std::make_unique<MockFrameProcessor>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
 
   absl::Notification ep1_entered;
   absl::Notification ep2_entered;
@@ -1238,7 +1196,7 @@ TEST_F(EndpointManagerTest, ConcurrentOnIncomingFrameSameTypeRunsInParallel) {
       });
   EXPECT_CALL(mock_listener_.initiated_cb, Call).Times(2);
 
-  em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor.get());
+  em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor.get());
   em_.RegisterEndpoint(client_.get(), "endpoint_1", info_, connection_options_,
                        std::move(channel1), listener_, connection_token_);
   em_.RegisterEndpoint(client_.get(), "endpoint_2", info_, connection_options_,
@@ -1249,7 +1207,7 @@ TEST_F(EndpointManagerTest, ConcurrentOnIncomingFrameSameTypeRunsInParallel) {
 
   em_.UnregisterEndpoint(client_.get(), "endpoint_1");
   em_.UnregisterEndpoint(client_.get(), "endpoint_2");
-  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor.get());
+  em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor.get());
 }
 
 TEST_F(EndpointManagerTest,
@@ -1287,7 +1245,7 @@ TEST_F(EndpointManagerTest,
   };
 
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
-  std::string read_data = MakeConnectionRequestFrameBytes();
+  std::string read_data = MakeConnectionResponseFrameBytes();
   std::atomic<bool> stop_reading{false};
 
   EXPECT_CALL(*endpoint_channel, Read())
@@ -1311,13 +1269,13 @@ TEST_F(EndpointManagerTest,
     absl::Notification first_frame;
     auto processor = std::make_unique<CountingFrameProcessor>(
         i == 0 ? &first_frame : nullptr);
-    em_.RegisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor.get());
+    em_.RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor.get());
     if (i == 0) {
       EXPECT_TRUE(first_frame.WaitForNotificationWithTimeout(absl::Seconds(5)));
     } else {
       absl::SleepFor(absl::Milliseconds(1));
     }
-    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_REQUEST, processor.get());
+    em_.UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, processor.get());
     total_handled += processor->incoming_count();
     // Destroy immediately after UnregisterFrameProcessor returns to verify no
     // in-flight callback accesses freed memory.

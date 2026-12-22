@@ -33,13 +33,11 @@
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/endpoint_channel_manager.h"
-#include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/proto/offline_wire_formats.pb.h"
 #include "connections/implementation/service_id_constants.h"
 #include "connections/listeners.h"
 #include "connections/medium_selector.h"
-#include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/feature_flags.h"
@@ -285,10 +283,7 @@ ExceptionOr<bool> EndpointManager::HandleData(
 
     // Route the incoming offlineFrame to its registered processor.
     V1Frame::FrameType frame_type = parser::GetFrameType(frame);
-    if (NearbyFlags::GetInstance().GetBoolFlag(
-            config_package_nearby::nearby_connections_feature::
-                kFilterUnconfirmedEndpointFrames) &&
-        client->HasPendingConnectionToEndpoint(endpoint_id) &&
+    if (client->HasPendingConnectionToEndpoint(endpoint_id) &&
         !IsAllowedPreConfirmationFrameType(frame_type)) {
       LOG(WARNING) << "EndpointManager discarded unauthorized frame ("
                    << V1Frame::FrameType_Name(frame_type)
