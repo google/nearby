@@ -62,9 +62,9 @@
 #include "internal/platform/implementation/windows/get_custom_save_path.h"
 #include "internal/platform/implementation/windows/http_loader.h"
 #include "internal/platform/implementation/windows/input_file.h"
+#include "internal/platform/implementation/windows/multi_thread_executor.h"
 #include "internal/platform/implementation/windows/output_file.h"
 #include "internal/platform/implementation/windows/preferences_manager.h"
-#include "internal/platform/implementation/windows/scheduled_executor.h"
 #include "internal/platform/implementation/windows/single_thread_executor.h"
 #include "internal/platform/implementation/windows/string_utils.h"
 #include "internal/platform/implementation/windows/wifi.h"
@@ -129,7 +129,7 @@ ImplementationPlatform::CreateSingleThreadExecutor() {
 std::unique_ptr<Executor>
 ImplementationPlatform::CreateMultiThreadExecutor(
     std::int32_t max_concurrency) {
-  return std::make_unique<windows::ScheduledExecutor>(max_concurrency);
+  return std::make_unique<windows::MultiThreadExecutor>(max_concurrency);
 }
 
 std::unique_ptr<BluetoothAdapter>
