@@ -20,14 +20,13 @@
 #include <vector>
 
 #include "absl/time/time.h"
+#include "internal/platform/implementation/apple/scheduled_executor.h"
 #include "internal/platform/implementation/cancelable.h"
 #include "internal/platform/implementation/executor.h"
-#include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/runnable.h"
 
 using ::nearby::Runnable;
-using ::nearby::api::ImplementationPlatform;
 using ::nearby::api::ScheduledExecutor;
 
 @interface GNCScheduledExecutorTest : XCTestCase
@@ -38,7 +37,8 @@ using ::nearby::api::ScheduledExecutor;
 
 // Creates a ScheduledExecutor.
 - (std::unique_ptr<ScheduledExecutor>)executor {
-  std::unique_ptr<ScheduledExecutor> executor = ImplementationPlatform::CreateScheduledExecutor();
+  std::unique_ptr<ScheduledExecutor> executor =
+      std::make_unique<::nearby::apple::ScheduledExecutor>();
   XCTAssert(executor != nullptr);
   return executor;
 }

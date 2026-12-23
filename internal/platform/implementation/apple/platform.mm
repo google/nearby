@@ -31,7 +31,6 @@
 #include "internal/platform/implementation/apple/device_info.h"
 #import "internal/platform/implementation/apple/multi_thread_executor.h"
 #include "internal/platform/implementation/apple/preferences_manager.h"
-#import "internal/platform/implementation/apple/scheduled_executor.h"
 #import "internal/platform/implementation/apple/single_thread_executor.h"
 #import "internal/platform/implementation/apple/utils.h"
 #include "internal/platform/implementation/apple/wifi.h"
@@ -141,10 +140,6 @@ std::unique_ptr<SingleThreadExecutor> ImplementationPlatform::CreateSingleThread
 std::unique_ptr<Executor> ImplementationPlatform::CreateMultiThreadExecutor(
     int max_concurrency) {
   return std::make_unique<apple::MultiThreadExecutor>(max_concurrency);
-}
-
-std::unique_ptr<ScheduledExecutor> ImplementationPlatform::CreateScheduledExecutor() {
-  return std::make_unique<apple::ScheduledExecutor>();
 }
 
 // Mediums

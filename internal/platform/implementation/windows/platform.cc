@@ -48,7 +48,6 @@
 #include "internal/platform/implementation/http_loader.h"
 #include "internal/platform/implementation/input_file.h"
 #include "internal/platform/implementation/output_file.h"
-#include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/implementation/wifi.h"
 #include "internal/platform/implementation/wifi_aware.h"
@@ -131,11 +130,6 @@ std::unique_ptr<Executor>
 ImplementationPlatform::CreateMultiThreadExecutor(
     std::int32_t max_concurrency) {
   return std::make_unique<windows::ScheduledExecutor>(max_concurrency);
-}
-
-std::unique_ptr<ScheduledExecutor>
-ImplementationPlatform::CreateScheduledExecutor() {
-  return std::make_unique<windows::ScheduledExecutor>();
 }
 
 std::unique_ptr<BluetoothAdapter>

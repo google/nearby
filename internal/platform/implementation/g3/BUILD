@@ -32,7 +32,6 @@ cc_library(
     testonly = True,
     srcs = [
         "preferences_manager.cc",
-        "scheduled_executor.cc",
         "single_thread_executor.cc",
         "system_clock.cc",
     ],
@@ -40,7 +39,6 @@ cc_library(
         "atomic_boolean.h",
         "device_info.h",
         "preferences_manager.h",
-        "scheduled_executor.h",
         "single_thread_executor.h",
     ],
     visibility = ["//visibility:private"],
@@ -226,21 +224,6 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@nlohmann_json//:json",
-    ],
-)
-
-cc_test(
-    name = "scheduled_executor_test",
-    srcs = ["scheduled_executor_test.cc"],
-    deps = [
-        ":g3",
-        ":types",
-        "//internal/platform:test_util",
-        "//internal/platform:types",
-        "@abseil-cpp//absl/synchronization",
-        "@abseil-cpp//absl/time",
-        "@com_github_protobuf_matchers//protobuf-matchers",
-        "@googletest//:gtest_main",
     ],
 )
 

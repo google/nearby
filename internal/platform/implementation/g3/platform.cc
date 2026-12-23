@@ -41,7 +41,6 @@
 #include "internal/platform/implementation/g3/credential_storage_impl.h"
 #include "internal/platform/implementation/g3/device_info.h"
 #include "internal/platform/implementation/g3/preferences_manager.h"
-#include "internal/platform/implementation/g3/scheduled_executor.h"
 #include "internal/platform/implementation/g3/single_thread_executor.h"
 #include "internal/platform/implementation/g3/wifi.h"
 #include "internal/platform/implementation/g3/wifi_aware.h"
@@ -53,7 +52,6 @@
 #include "internal/platform/implementation/log_message.h"
 #include "internal/platform/implementation/output_file.h"
 #include "internal/platform/implementation/preferences_manager.h"
-#include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/implementation/shared/file.h"
 #include "internal/platform/implementation/shared/multi_thread_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
@@ -84,11 +82,6 @@ ImplementationPlatform::CreateSingleThreadExecutor() {
 std::unique_ptr<Executor>
 ImplementationPlatform::CreateMultiThreadExecutor(int max_concurrency) {
   return std::make_unique<shared::MultiThreadExecutor>(max_concurrency);
-}
-
-std::unique_ptr<ScheduledExecutor>
-ImplementationPlatform::CreateScheduledExecutor() {
-  return std::make_unique<g3::ScheduledExecutor>();
 }
 
 std::unique_ptr<BluetoothAdapter>

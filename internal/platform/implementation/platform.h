@@ -36,7 +36,6 @@
 #include "internal/platform/implementation/log_message.h"
 #include "internal/platform/implementation/output_file.h"
 #include "internal/platform/implementation/preferences_manager.h"
-#include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/implementation/single_thread_executor.h"
 #include "internal/platform/implementation/wifi.h"
 #include "internal/platform/implementation/wifi_aware.h"
@@ -97,7 +96,6 @@ class ImplementationPlatform {
   static std::unique_ptr<SingleThreadExecutor> CreateSingleThreadExecutor();
   static std::unique_ptr<Executor> CreateMultiThreadExecutor(
       std::int32_t max_concurrency);
-  static std::unique_ptr<ScheduledExecutor> CreateScheduledExecutor();
 
   // Protocol implementations, domain-specific support
   static std::unique_ptr<AwdlMedium> CreateAwdlMedium();
