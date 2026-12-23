@@ -20,8 +20,11 @@
 
 #include "absl/strings/string_view.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -29,8 +32,7 @@
 #include "internal/platform/wifi_aware_service_info.h"
 #include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Stub implementation of WifiAware for platforms that do not support
 // WifiAware (e.g. Windows).
@@ -96,6 +98,16 @@ class WifiAwareStub : public WifiAwareInterface {
     return false;
   }
 
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+        .status = {Status::kWifiAwareError},
+        .operation_result_code = location::nearby::proto::connections::
+            OperationResultCode::MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE,
+    };
+  }
+
   ErrorOr<std::unique_ptr<EndpointChannel>> Connect(
       const std::string& service_id, absl::string_view channel_name,
       const WifiAwareServiceInfo& service_info,
@@ -124,7 +136,6 @@ class WifiAwareStub : public WifiAwareInterface {
   }
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_WIFI_AWARE_WIFI_AWARE_STUB_H_

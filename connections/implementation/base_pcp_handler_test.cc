@@ -52,6 +52,7 @@
 #include "connections/implementation/mock_device.h"
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/proto/offline_wire_formats.pb.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/listeners.h"
@@ -220,8 +221,6 @@ class MockEndpointChannel : public BaseEndpointChannel {
 
 class MockPcpHandler : public BasePcpHandler {
  public:
-  using DiscoveredEndpoint = BasePcpHandler::DiscoveredEndpoint;
-
   MockPcpHandler(Mediums* m, EndpointManager* em, EndpointChannelManager* ecm,
                  BwuManager* bwu)
       : BasePcpHandler(m, em, ecm, bwu, Pcp::kP2pCluster) {}
@@ -233,8 +232,6 @@ class MockPcpHandler : public BasePcpHandler {
   void ShutdownSerialExecutor() { ShutdownSerialExecutorForTesting(); }
 
   // Expose protected inner types of a base type for mocking.
-  using BasePcpHandler::ConnectImplResult;
-  using BasePcpHandler::DiscoveredEndpoint;
   using BasePcpHandler::StartOperationResult;
 
   MOCK_METHOD(Strategy, GetStrategy, (), (const, override));
@@ -266,7 +263,7 @@ class MockPcpHandler : public BasePcpHandler {
               (ClientProxy * client, const std::string& service_id,
                const OutOfBandConnectionMetadata& metadata),
               (override));
-  MOCK_METHOD(ConnectImplResult, ConnectImpl,
+  MOCK_METHOD(ConnectResult, ConnectImpl,
               (ClientProxy * client, DiscoveredEndpoint* endpoint), (override));
   MOCK_METHOD(location::nearby::proto::connections::Medium,
               GetDefaultUpgradeMedium, (), (override));
@@ -350,12 +347,12 @@ class MockPcpHandler : public BasePcpHandler {
   bool HasDiscoveredEndpoint(absl::string_view endpoint_id) {
     return BasePcpHandler::HasDiscoveredEndpoint(endpoint_id);
   }
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> GetDiscoveredEndpoints(
+  std::vector<DiscoveredEndpoint*> GetDiscoveredEndpoints(
       const std::string& endpoint_id) {
     return BasePcpHandler::GetDiscoveredEndpoints(endpoint_id);
   }
 
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> GetDiscoveredEndpoints(
+  std::vector<DiscoveredEndpoint*> GetDiscoveredEndpoints(
       location::nearby::proto::connections::Medium medium) {
     return BasePcpHandler::GetDiscoveredEndpoints(medium);
   }
@@ -505,7 +502,7 @@ class MockContext {
   std::atomic_int* destroyed_;
 };
 
-struct MockDiscoveredEndpoint : public MockPcpHandler::DiscoveredEndpoint {
+struct MockDiscoveredEndpoint : public DiscoveredEndpoint {
   MockDiscoveredEndpoint(DiscoveredEndpoint endpoint, MockContext context)
       : DiscoveredEndpoint(std::move(endpoint)), context(std::move(context)) {}
 
@@ -828,8 +825,8 @@ class BasePcpHandlerTest
     EXPECT_CALL(*pcp_handler, ConnectImpl)
         .WillOnce([&channel_a, connect_medium](
                       ClientProxy* client,
-                      MockPcpHandler::DiscoveredEndpoint* endpoint) {
-          return MockPcpHandler::ConnectImplResult{
+                      DiscoveredEndpoint* endpoint) {
+          return ConnectResult{
               .medium = connect_medium,
               .status = {Status::kSuccess},
               .endpoint_channel = std::move(channel_a),
@@ -906,8 +903,8 @@ class BasePcpHandlerTest
     EXPECT_CALL(*pcp_handler, ConnectImpl)
         .WillRepeatedly([&channel_a, connect_medium](
                             ClientProxy* client,
-                            MockPcpHandler::DiscoveredEndpoint* endpoint) {
-          return MockPcpHandler::ConnectImplResult{
+                            DiscoveredEndpoint* endpoint) {
+          return ConnectResult{
               .medium = connect_medium,
               .status = {Status::kSuccess},
               .endpoint_channel = std::move(channel_a),
@@ -971,11 +968,11 @@ class BasePcpHandlerTest
     EXPECT_CALL(*pcp_handler, ConnectImpl)
         .WillRepeatedly(
             [&channel_a](ClientProxy* client,
-                         MockPcpHandler::DiscoveredEndpoint* endpoint) {
+                         DiscoveredEndpoint* endpoint) {
               if (endpoint->medium ==
                   location::nearby::proto::connections::WIFI_LAN) {
                 LOG(INFO) << "Connect with Medium WIFI_LAN failed.";
-                return MockPcpHandler::ConnectImplResult{
+                return ConnectResult{
                     .medium = endpoint->medium,
                     .status = {Status::kError},
                     .endpoint_channel = nullptr,
@@ -984,7 +981,7 @@ class BasePcpHandlerTest
                 LOG(INFO) << "Connect with Medium: "
                           << location::nearby::proto::connections::Medium_Name(
                                  endpoint->medium);
-                return MockPcpHandler::ConnectImplResult{
+                return ConnectResult{
                     .medium = endpoint->medium,
                     .status = {Status::kSuccess},
                     .endpoint_channel = std::move(channel_a),
@@ -1056,7 +1053,7 @@ class BasePcpHandlerTest
         }));
 
     EXPECT_CALL(pcp_handler, ConnectImpl)
-        .WillOnce(Return(MockPcpHandler::ConnectImplResult{
+        .WillOnce(Return(ConnectResult{
             .medium = Medium::BLUETOOTH,
             .status = {Status::kError},
             .operation_result_code = operation_result_code,
@@ -1651,8 +1648,8 @@ TEST_P(BasePcpHandlerTest, RequestConnectionV3_ConnectImplFailure) {
   EXPECT_CALL(pcp_handler, ConnectImpl)
       .WillRepeatedly(
           [connect_medium](ClientProxy* client,
-                           MockPcpHandler::DiscoveredEndpoint* endpoint) {
-            return MockPcpHandler::ConnectImplResult{
+                           DiscoveredEndpoint* endpoint) {
+            return ConnectResult{
                 .medium = connect_medium,
                 .status = {Status::kError},
                 .endpoint_channel = nullptr,
@@ -1727,8 +1724,8 @@ TEST_P(BasePcpHandlerTest, RequestConnection_ConnectImplFailure) {
   EXPECT_CALL(pcp_handler, ConnectImpl)
       .WillRepeatedly(
           [connect_medium](ClientProxy* client,
-                           MockPcpHandler::DiscoveredEndpoint* endpoint) {
-            return MockPcpHandler::ConnectImplResult{
+                           DiscoveredEndpoint* endpoint) {
+            return ConnectResult{
                 .medium = connect_medium,
                 .status = {Status::kError},
                 .endpoint_channel = nullptr,

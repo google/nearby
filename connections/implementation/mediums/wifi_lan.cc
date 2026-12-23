@@ -18,12 +18,17 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/mediums/wifi_lan_bwu_handler.h"
+#include "connections/implementation/mediums/wifi_lan_endpoint_channel.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
@@ -33,9 +38,9 @@
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/service_address.h"
 #include "internal/platform/wifi_lan.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 namespace {
 using location::nearby::proto::connections::OperationResultCode;
@@ -362,6 +367,55 @@ bool WifiLan::IsAcceptingConnectionsLocked(const std::string& service_id) {
   return server_sockets_.find(service_id) != server_sockets_.end();
 }
 
+ConnectResult WifiLan::ConnectToEndpoint(ClientProxy& client,
+                                         DiscoveredEndpoint& endpoint) {
+  const auto* wifi_lan_info =
+      std::get_if<WifiLanEndpointInfo>(&endpoint.medium_info);
+  if (wifi_lan_info == nullptr) {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::WIFI_LAN,
+        .status = {Status::kError},
+    };
+  }
+  LOG(INFO) << "Client " << client.GetClientId()
+            << " is attempting to connect to endpoint(id="
+            << endpoint.endpoint_id << ") over WifiLan.";
+  std::shared_ptr<CancellationFlag> cancellation_flag =
+      client.GetCancellationFlag(endpoint.endpoint_id);
+  ErrorOr<WifiLanSocket> socket_result =
+      Connect(endpoint.service_id, wifi_lan_info->service_info,
+              cancellation_flag.get());
+  if (socket_result.has_error()) {
+    LOG(ERROR) << "In WifiLan::ConnectToEndpoint(), failed to connect to "
+                  "service "
+               << wifi_lan_info->service_info.GetServiceName()
+               << " for endpoint(id=" << endpoint.endpoint_id << ").";
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::WIFI_LAN,
+        .status = {Status::kWifiLanError},
+        .operation_result_code =
+            socket_result.error().operation_result_code().value_or(
+                OperationResultCode::DETAIL_UNKNOWN),
+    };
+  }
+  LOG(INFO) << "In WifiLan::ConnectToEndpoint(), connect to service "
+            << " socket=" << &socket_result.value().GetImpl()
+            << " for endpoint(id=" << endpoint.endpoint_id << ").";
+
+  auto channel = std::make_unique<WifiLanEndpointChannel>(
+      endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+      socket_result.value());
+  LOG(INFO) << "Client " << client.GetClientId()
+            << " created WifiLan endpoint channel to endpoint(id="
+            << endpoint.endpoint_id << ").";
+  return ConnectResult{
+      .medium = location::nearby::proto::connections::Medium::WIFI_LAN,
+      .status = {Status::kSuccess},
+      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
+      .endpoint_channel = std::move(channel),
+  };
+}
+
 ErrorOr<WifiLanSocket> WifiLan::Connect(const std::string& service_id,
                                         const NsdServiceInfo& service_info,
                                         CancellationFlag* cancellation_flag) {
@@ -512,5 +566,4 @@ std::unique_ptr<BwuHandler> WifiLan::CreateBwuHandler(
       this, std::move(incoming_connection_callback));
 }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

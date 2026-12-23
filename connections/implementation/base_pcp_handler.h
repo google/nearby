@@ -44,6 +44,7 @@
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_handler.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/listeners.h"
 #include "connections/medium_selector.h"
@@ -71,8 +72,7 @@
 #include "internal/platform/thread_timer.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Annotations for methods that need to run on PCP handler thread.
 // Use only in BasePcpHandler and derived classes.
@@ -195,111 +195,6 @@ class BasePcpHandler : public PcpHandler,
         operation_result_with_mediums;
   };
 
-  // Represents an endpoint that we've discovered. Typically, the implementation
-  // will know how to connect to this endpoint if asked. (eg. It holds on to a
-  // BluetoothDevice)
-  //
-  // NOTE(DiscoveredEndpoint):
-  // Specific protocol is expected to derive from it, as follows:
-  // struct ProtocolEndpoint : public DiscoveredEndpoint {
-  //   ProtocolContext context;
-  // };
-  // Protocol then allocates instance with std::make_shared<ProtocolEndpoint>(),
-  // and passes this instance to OnEndpointFound() method.
-  // When calling OnEndpointLost(), protocol does not need to pass the same
-  // instance (but it can if implementation desires to do so).
-  // BasePcpHandler will hold on to the shared_ptr<DiscoveredEndpoint>.
-  struct DiscoveredEndpoint {
-    DiscoveredEndpoint(std::string endpoint_id, ByteArray endpoint_info,
-                       std::string service_id,
-                       location::nearby::proto::connections::Medium medium,
-                       WebRtcState web_rtc_state)
-        : endpoint_id(std::move(endpoint_id)),
-          endpoint_info(std::move(endpoint_info)),
-          service_id(std::move(service_id)),
-          medium(medium),
-          web_rtc_state(web_rtc_state) {}
-    virtual ~DiscoveredEndpoint() = default;
-
-    std::string endpoint_id;
-    ByteArray endpoint_info;
-    std::string service_id;
-    location::nearby::proto::connections::Medium medium;
-    WebRtcState web_rtc_state;
-  };
-
-  struct BluetoothEndpoint : public DiscoveredEndpoint {
-    BluetoothEndpoint(DiscoveredEndpoint endpoint, BluetoothDevice device,
-                      MacAddress mac_address, std::uintptr_t device_identity)
-        : DiscoveredEndpoint(std::move(endpoint)),
-          bluetooth_device(std::move(device)),
-          mac_address(mac_address),
-          device_identity(device_identity) {}
-
-    // Returns a non-dereferenced identity for `device`'s underlying
-    // api::BluetoothDevice, or 0 if `device` is invalid. Must be called while
-    // `device` is still valid.
-    static std::uintptr_t GetDeviceIdentity(BluetoothDevice device) {
-      return device.IsValid()
-                 ? reinterpret_cast<std::uintptr_t>(&device.GetImpl())
-                 : 0;
-    }
-
-    BluetoothDevice bluetooth_device;
-    MacAddress mac_address;
-    // Non-dereferenced identity of the underlying api::BluetoothDevice,
-    // snapshotted while valid so endpoint retirement can match entries without
-    // touching a potentially destroyed BluetoothDevice.
-    std::uintptr_t device_identity;
-  };
-
-  struct BleEndpoint : public BasePcpHandler::DiscoveredEndpoint {
-    BleEndpoint(DiscoveredEndpoint endpoint, BlePeripheral peripheral)
-        : DiscoveredEndpoint(std::move(endpoint)),
-          ble_peripheral(std::move(peripheral)) {}
-
-    BlePeripheral ble_peripheral;
-  };
-
-  struct AwdlEndpoint : public DiscoveredEndpoint {
-    AwdlEndpoint(DiscoveredEndpoint endpoint,
-                 const NsdServiceInfo& service_info)
-        : DiscoveredEndpoint(std::move(endpoint)), service_info(service_info) {}
-
-    NsdServiceInfo service_info;
-  };
-
-  struct WifiLanEndpoint : public DiscoveredEndpoint {
-    WifiLanEndpoint(DiscoveredEndpoint endpoint,
-                    const NsdServiceInfo& service_info)
-        : DiscoveredEndpoint(std::move(endpoint)), service_info(service_info) {}
-
-    NsdServiceInfo service_info;
-  };
-
-  struct WifiAwareEndpoint : public DiscoveredEndpoint {
-    WifiAwareEndpoint(DiscoveredEndpoint endpoint,
-                      const WifiAwareServiceInfo& service_info)
-        : DiscoveredEndpoint(std::move(endpoint)), service_info(service_info) {}
-
-    WifiAwareServiceInfo service_info;
-  };
-
-  struct WebRtcEndpoint : public DiscoveredEndpoint {
-    explicit WebRtcEndpoint(DiscoveredEndpoint endpoint)
-        : DiscoveredEndpoint(std::move(endpoint)) {}
-  };
-
-  struct ConnectImplResult {
-    location::nearby::proto::connections::Medium medium =
-        location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM;
-    Status status = {Status::kError};
-    location::nearby::proto::connections::OperationResultCode
-        operation_result_code = location::nearby::proto::connections::
-            OperationResultCode::DETAIL_UNKNOWN;
-    std::unique_ptr<EndpointChannel> endpoint_channel;
-  };
-
   void Shutdown();
   bool RunOnPcpHandlerThread(const std::string& name, Runnable runnable);
 
@@ -367,7 +262,7 @@ class BasePcpHandler : public PcpHandler,
                                     const OutOfBandConnectionMetadata& metadata)
       RUN_ON_PCP_HANDLER_THREAD() = 0;
 
-  virtual ConnectImplResult ConnectImpl(ClientProxy* client,
+  virtual ConnectResult ConnectImpl(ClientProxy* client,
                                         DiscoveredEndpoint* endpoint)
       RUN_ON_PCP_HANDLER_THREAD() = 0;
 
@@ -405,12 +300,12 @@ class BasePcpHandler : public PcpHandler,
 
   // Returns a vector of discovered endpoints, sorted in order of decreasing
   // preference.
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> GetDiscoveredEndpoints(
+  std::vector<DiscoveredEndpoint*> GetDiscoveredEndpoints(
       const std::string& endpoint_id)
       ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_);
 
   // Returns a vector of discovered endpoints that share a given Medium.
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> GetDiscoveredEndpoints(
+  std::vector<DiscoveredEndpoint*> GetDiscoveredEndpoints(
       location::nearby::proto::connections::Medium medium)
       ABSL_LOCKS_EXCLUDED(discovered_endpoint_mutex_);
 
@@ -596,8 +491,8 @@ class BasePcpHandler : public PcpHandler,
       absl::Seconds(2);
 
   // Returns true if the new endpoint is preferred over the old endpoint.
-  bool IsPreferred(const BasePcpHandler::DiscoveredEndpoint& new_endpoint,
-                   const BasePcpHandler::DiscoveredEndpoint& old_endpoint);
+  bool IsPreferred(const DiscoveredEndpoint& new_endpoint,
+                   const DiscoveredEndpoint& old_endpoint);
 
   // Returns true if the incoming connection should be killed. This only
   // happens when an incoming connection arrives while we have an outgoing
@@ -762,7 +657,6 @@ class BasePcpHandler : public PcpHandler,
   BwuManager* bwu_manager_;
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_BASE_PCP_HANDLER_H_

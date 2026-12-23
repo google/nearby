@@ -17,14 +17,18 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_bwu_handler.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
 #include "internal/platform/cancellation_flag.h"
@@ -32,9 +36,9 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/uuid.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 namespace {
 using location::nearby::proto::connections::OperationResultCode;
@@ -443,6 +447,50 @@ bool BluetoothClassic::StopAcceptingConnections(const std::string& service_id) {
   return true;
 }
 
+ConnectResult BluetoothClassic::ConnectToEndpoint(
+    ClientProxy& client, DiscoveredEndpoint& endpoint) {
+  auto* bluetooth_info =
+      std::get_if<BluetoothEndpointInfo>(&endpoint.medium_info);
+  if (bluetooth_info == nullptr) {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::BLUETOOTH,
+        .status = {Status::kError},
+    };
+  }
+  VLOG(1) << "Client " << client.GetClientId()
+          << " is attempting to connect to endpoint(id="
+          << endpoint.endpoint_id << ") over Bluetooth Classic.";
+  BluetoothDevice& device = bluetooth_info->bluetooth_device;
+
+  std::shared_ptr<CancellationFlag> cancellation_flag =
+      client.GetCancellationFlag(endpoint.endpoint_id);
+  ErrorOr<std::unique_ptr<EndpointChannel>> bluetooth_channel_result =
+      Connect(device, endpoint.service_id, endpoint.service_id,
+              endpoint.endpoint_id, cancellation_flag.get());
+  if (bluetooth_channel_result.has_error()) {
+    LOG(ERROR) << "In BluetoothClassic::ConnectToEndpoint(), failed to connect "
+                  "to Bluetooth device for endpoint(id="
+               << endpoint.endpoint_id << ").";
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::BLUETOOTH,
+        .status = {Status::kBluetoothError},
+        .operation_result_code =
+            bluetooth_channel_result.error().operation_result_code().value_or(
+                OperationResultCode::DETAIL_UNKNOWN),
+    };
+  }
+
+  VLOG(1) << "Client " << client.GetClientId()
+          << " created Bluetooth endpoint channel to endpoint(id="
+          << endpoint.endpoint_id << ").";
+  return ConnectResult{
+      .medium = location::nearby::proto::connections::Medium::BLUETOOTH,
+      .status = {Status::kSuccess},
+      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
+      .endpoint_channel = std::move(bluetooth_channel_result.value()),
+  };
+}
+
 ErrorOr<std::unique_ptr<EndpointChannel>> BluetoothClassic::Connect(
     BluetoothDevice& bluetooth_device, const std::string& service_id,
     const std::string& local_service_id, const std::string& channel_name,
@@ -592,5 +640,4 @@ std::unique_ptr<BluetoothClassicInterface> CreateBluetoothClassic(
   return std::make_unique<BluetoothClassic>(radio);
 }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
