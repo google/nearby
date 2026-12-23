@@ -278,8 +278,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   ErrorOr<location::nearby::proto::connections::Medium> StartBleScanning(
       ClientProxy* client, const std::string& service_id,
       const DiscoveryOptions& discovery_options);
-  ConnectResult BleConnectImpl(
-      ClientProxy* client, DiscoveredEndpoint* endpoint);
   // Awdl
   void AwdlServiceDiscoveredHandler(ClientProxy* client,
                                     NsdServiceInfo service_info,

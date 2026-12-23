@@ -29,13 +29,17 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/mediums/ble/ble_l2cap_packet.h"
 #include "connections/implementation/mediums/ble/ble_socket.h"
 #include "connections/implementation/mediums/ble/discovered_peripheral_callback.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/webrtc_state.h"
 #include "connections/power_level.h"
+#include "connections/status.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/byte_array.h"
@@ -48,9 +52,9 @@
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/single_thread_executor.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 namespace {
 
 using FeatureFlags = FeatureFlags::Flags;
@@ -92,6 +96,7 @@ class BleTest : public testing::TestWithParam<FeatureFlags> {
   void TearDown() override {
     env_.Stop();
     env_.SetFeatureFlags(FeatureFlags{});
+    NearbyFlags::GetInstance().ResetOverridedValues();
   }
 
  protected:
@@ -2239,6 +2244,308 @@ TEST_F(
   env_.Stop();
 }
 
+TEST_F(BleTest, ConnectToEndpointGattSucceeds) {
+  for (bool refactor_ble_l2cap : {false, true}) {
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
+        false);
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+        refactor_ble_l2cap);
+    env_.Start();
+    absl::Notification accept_notification;
+    BleSocket server_socket_v1;
+    std::unique_ptr<mediums::BleSocket> server_socket_v2;
+    BluetoothRadio radio_client;
+    BluetoothRadio radio_server;
+    Ble ble_client{radio_client};
+    Ble ble_server{radio_server};
+    radio_client.Enable();
+    radio_server.Enable();
+    ClientProxy client;
+    std::string service_id(kServiceIDA);
+    ByteArray advertisement_bytes =
+        ByteArray::FromStringView(kAdvertisementString);
+
+    if (refactor_ble_l2cap) {
+      ASSERT_TRUE(
+          ble_server
+              .StartAcceptingConnections(
+                  service_id,
+                  Ble::AcceptedConnectionCallback2{
+                      [&](std::unique_ptr<mediums::BleSocket> socket,
+                          const std::string&) {
+                        server_socket_v2 = std::move(socket);
+                        accept_notification.Notify();
+                      }})
+              .has_value());
+    } else {
+      ASSERT_TRUE(
+          ble_server
+              .StartAcceptingConnections(
+                  service_id,
+                  Ble::AcceptedConnectionCallback{
+                      [&](BleSocket socket, const std::string&) {
+                        server_socket_v1 = std::move(socket);
+                        accept_notification.Notify();
+                      }})
+              .has_value());
+    }
+
+    std::optional<BlePeripheral> discovered_peripheral =
+        StartAdvertisingAndDiscoverPeripheral(ble_server, ble_client,
+                                              service_id, advertisement_bytes);
+    ASSERT_TRUE(discovered_peripheral.has_value());
+
+    client.AddCancellationFlag("ABCD");
+    DiscoveredEndpoint endpoint(
+        "ABCD", ByteArray("endpoint_info"), service_id,
+        location::nearby::proto::connections::Medium::BLE,
+        WebRtcState::kConnectable,
+        BleEndpointInfo{.ble_peripheral = *discovered_peripheral});
+    EXPECT_EQ(ble_client.GetMedium(),
+              location::nearby::proto::connections::Medium::BLE);
+    ConnectResult result = ble_client.ConnectToEndpoint(client, endpoint);
+
+    EXPECT_TRUE(
+        accept_notification.WaitForNotificationWithTimeout(kWaitDuration));
+    EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::BLE);
+    EXPECT_EQ(result.status, Status{Status::kSuccess});
+    EXPECT_EQ(result.operation_result_code,
+              OperationResultCode::DETAIL_SUCCESS);
+    ASSERT_NE(result.endpoint_channel, nullptr);
+    EXPECT_EQ(result.endpoint_channel->GetMedium(),
+              location::nearby::proto::connections::Medium::BLE);
+    EXPECT_EQ(result.endpoint_channel->GetName(), "ABCD");
+
+    result.endpoint_channel->Close();
+    if (server_socket_v2 != nullptr) {
+      server_socket_v2->Close();
+    }
+    if (server_socket_v1.IsValid()) {
+      server_socket_v1.Close();
+    }
+    EXPECT_TRUE(ble_client.StopScanning(service_id));
+    EXPECT_TRUE(ble_server.StopAcceptingConnections(service_id));
+    EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+    env_.Stop();
+  }
+}
+
+TEST_F(BleTest, ConnectToEndpointL2capSucceeds) {
+  for (bool refactor_ble_l2cap : {false, true}) {
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
+        true);
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+        refactor_ble_l2cap);
+    env_.Start();
+    env_.SetBleL2capAvailable(true);
+    absl::Notification accept_notification;
+    BleL2capSocket server_socket_v1;
+    std::unique_ptr<mediums::BleSocket> server_socket_v2;
+    BluetoothRadio radio_client;
+    BluetoothRadio radio_server;
+    Ble ble_client{radio_client};
+    Ble ble_server{radio_server};
+    radio_client.Enable();
+    radio_server.Enable();
+    ClientProxy client;
+    std::string service_id(kServiceIDA);
+    ByteArray advertisement_bytes =
+        ByteArray::FromStringView(kAdvertisementString);
+
+    ErrorOr<int> psm_result =
+        refactor_ble_l2cap
+            ? ble_server.StartAcceptingL2capConnections(
+                  service_id,
+                  Ble::AcceptedConnectionCallback2{
+                      [&](std::unique_ptr<mediums::BleSocket> socket,
+                          const std::string&) {
+                        server_socket_v2 = std::move(socket);
+                        accept_notification.Notify();
+                      }})
+            : ble_server.StartAcceptingL2capConnections(
+                  service_id,
+                  Ble::AcceptedL2capConnectionCallback{
+                      [&](BleL2capSocket socket, const std::string&) {
+                        server_socket_v1 = std::move(socket);
+                        accept_notification.Notify();
+                      }});
+    ASSERT_TRUE(psm_result.has_value());
+
+    std::optional<BlePeripheral> discovered_peripheral =
+        StartAdvertisingAndDiscoverPeripheral(ble_server, ble_client,
+                                              service_id, advertisement_bytes);
+    ASSERT_TRUE(discovered_peripheral.has_value());
+    discovered_peripheral->SetPsm(psm_result.value());
+
+    client.AddCancellationFlag("ABCD");
+    DiscoveredEndpoint endpoint(
+        "ABCD", ByteArray("endpoint_info"), service_id,
+        location::nearby::proto::connections::Medium::BLE,
+        WebRtcState::kConnectable,
+        BleEndpointInfo{.ble_peripheral = *discovered_peripheral});
+    ConnectResult result = ble_client.ConnectToEndpoint(client, endpoint);
+
+    EXPECT_TRUE(
+        accept_notification.WaitForNotificationWithTimeout(kWaitDuration));
+    EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::BLE);
+    EXPECT_EQ(result.status, Status{Status::kSuccess});
+    EXPECT_EQ(result.operation_result_code,
+              OperationResultCode::DETAIL_SUCCESS);
+    ASSERT_NE(result.endpoint_channel, nullptr);
+    EXPECT_EQ(result.endpoint_channel->GetMedium(),
+              location::nearby::proto::connections::Medium::BLE_L2CAP);
+    EXPECT_EQ(result.endpoint_channel->GetName(), "ABCD");
+
+    result.endpoint_channel->Close();
+    if (server_socket_v2 != nullptr) {
+      server_socket_v2->Close();
+    }
+    if (server_socket_v1.IsValid()) {
+      server_socket_v1.Close();
+    }
+    EXPECT_TRUE(ble_client.StopScanning(service_id));
+    EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+    EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+    env_.Stop();
+  }
+}
+
+TEST_F(BleTest, ConnectToEndpointL2capFallsBackToGatt) {
+  for (bool refactor_ble_l2cap : {false, true}) {
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
+        true);
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+        refactor_ble_l2cap);
+    env_.Start();
+    env_.SetBleL2capAvailable(true);
+    absl::Notification accept_notification;
+    BleSocket server_socket_v1;
+    std::unique_ptr<mediums::BleSocket> server_socket_v2;
+    BluetoothRadio radio_client;
+    BluetoothRadio radio_server;
+    Ble ble_client{radio_client};
+    Ble ble_server{radio_server};
+    radio_client.Enable();
+    radio_server.Enable();
+    ClientProxy client;
+    std::string service_id(kServiceIDA);
+    ByteArray advertisement_bytes =
+        ByteArray::FromStringView(kAdvertisementString);
+
+    // Only accept GATT connections (no L2CAP listener), so L2CAP fails and
+    // ConnectToEndpoint falls back to GATT.
+    if (refactor_ble_l2cap) {
+      ASSERT_TRUE(
+          ble_server
+              .StartAcceptingConnections(
+                  service_id,
+                  Ble::AcceptedConnectionCallback2{
+                      [&](std::unique_ptr<mediums::BleSocket> socket,
+                          const std::string&) {
+                        server_socket_v2 = std::move(socket);
+                        accept_notification.Notify();
+                      }})
+              .has_value());
+    } else {
+      ASSERT_TRUE(
+          ble_server
+              .StartAcceptingConnections(
+                  service_id,
+                  Ble::AcceptedConnectionCallback{
+                      [&](BleSocket socket, const std::string&) {
+                        server_socket_v1 = std::move(socket);
+                        accept_notification.Notify();
+                      }})
+              .has_value());
+    }
+
+    std::optional<BlePeripheral> discovered_peripheral =
+        StartAdvertisingAndDiscoverPeripheral(ble_server, ble_client,
+                                              service_id, advertisement_bytes);
+    ASSERT_TRUE(discovered_peripheral.has_value());
+    discovered_peripheral->SetPsm(128);
+
+    client.AddCancellationFlag("ABCD");
+    DiscoveredEndpoint endpoint(
+        "ABCD", ByteArray("endpoint_info"), service_id,
+        location::nearby::proto::connections::Medium::BLE,
+        WebRtcState::kConnectable,
+        BleEndpointInfo{.ble_peripheral = *discovered_peripheral});
+    ConnectResult result = ble_client.ConnectToEndpoint(client, endpoint);
+
+    EXPECT_TRUE(
+        accept_notification.WaitForNotificationWithTimeout(kWaitDuration));
+    EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::BLE);
+    EXPECT_EQ(result.status, Status{Status::kSuccess});
+    EXPECT_EQ(result.operation_result_code,
+              OperationResultCode::DETAIL_SUCCESS);
+    ASSERT_NE(result.endpoint_channel, nullptr);
+    EXPECT_EQ(result.endpoint_channel->GetMedium(),
+              location::nearby::proto::connections::Medium::BLE);
+
+    result.endpoint_channel->Close();
+    if (server_socket_v2 != nullptr) {
+      server_socket_v2->Close();
+    }
+    if (server_socket_v1.IsValid()) {
+      server_socket_v1.Close();
+    }
+    EXPECT_TRUE(ble_client.StopScanning(service_id));
+    EXPECT_TRUE(ble_server.StopAcceptingConnections(service_id));
+    EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+    env_.Stop();
+  }
+}
+
+TEST_F(BleTest, ConnectToEndpointReturnsErrorOnWrongEndpoint) {
+  env_.Start();
+  BluetoothRadio radio;
+  Ble ble(radio);
+  ClientProxy client;
+  DiscoveredEndpoint wrong_endpoint(
+      "ABCD", ByteArray("endpoint_info"), "service_id",
+      location::nearby::proto::connections::Medium::BLE,
+      WebRtcState::kUnconnectable);
+
+  EXPECT_EQ(ble.GetMedium(), location::nearby::proto::connections::Medium::BLE);
+  ConnectResult result = ble.ConnectToEndpoint(client, wrong_endpoint);
+  EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::BLE);
+  EXPECT_EQ(result.status, Status{Status::kError});
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+  env_.Stop();
+}
+
+TEST_F(BleTest, ConnectToEndpointReturnsBleErrorOnFailure) {
+  for (bool refactor_ble_l2cap : {false, true}) {
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+        refactor_ble_l2cap);
+    env_.Start();
+    BluetoothRadio radio;
+    Ble ble(radio);
+    ClientProxy client;
+    BlePeripheral invalid_peripheral;
+    DiscoveredEndpoint endpoint(
+        "ABCD", ByteArray("endpoint_info"), /*service_id=*/"",
+        location::nearby::proto::connections::Medium::BLE,
+        WebRtcState::kUnconnectable,
+        BleEndpointInfo{.ble_peripheral = invalid_peripheral});
+
+    ConnectResult result = ble.ConnectToEndpoint(client, endpoint);
+    EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::BLE);
+    EXPECT_EQ(result.status, Status{Status::kBleError});
+    EXPECT_EQ(result.operation_result_code,
+              OperationResultCode::NEARBY_LOCAL_CLIENT_STATE_WRONG);
+    EXPECT_EQ(result.endpoint_channel, nullptr);
+    env_.Stop();
+  }
+}
+
 }  // namespace
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -32,6 +33,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/mediums/ble/advertisement_read_result.h"
 #include "connections/implementation/mediums/ble/ble_advertisement.h"
@@ -40,10 +42,14 @@
 #include "connections/implementation/mediums/ble/ble_utils.h"
 #include "connections/implementation/mediums/ble/bloom_filter.h"
 #include "connections/implementation/mediums/ble/discovered_peripheral_tracker.h"
+#include "connections/implementation/mediums/ble_endpoint_channel.h"
+#include "connections/implementation/mediums/ble_l2cap_endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/power_level.h"
+#include "connections/status.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/borrowable.h"
@@ -60,9 +66,9 @@
 #include "internal/platform/thread_checker.h"
 #include "internal/platform/thread_timer.h"
 #include "internal/platform/uuid.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 namespace {
 using ::location::nearby::proto::connections::OperationResultCode;
@@ -1824,6 +1830,131 @@ TxPowerLevel Ble::PowerLevelToTxPowerLevel(PowerLevel power_level) {
   }
 }
 
+ConnectResult Ble::ConnectToEndpoint(ClientProxy& client,
+                                     DiscoveredEndpoint& endpoint) {
+  auto* ble_info = std::get_if<BleEndpointInfo>(&endpoint.medium_info);
+  if (ble_info == nullptr) {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::BLE,
+        .status = {Status::kError},
+    };
+  }
+  bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
+  BlePeripheral& peripheral = ble_info->ble_peripheral;
+
+  VLOG(1) << "Client " << client.GetClientId()
+          << " is attempting to connect to (" << peripheral.ToReadableString()
+          << ") over BLE.";
+
+  std::shared_ptr<CancellationFlag> cancellation_flag =
+      client.GetCancellationFlag(endpoint.endpoint_id);
+
+  if (NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
+      peripheral.GetPsm() !=
+          mediums::BleAdvertisementHeader::kDefaultPsmValue) {
+    if (refactor_ble_l2cap) {
+      ErrorOr<std::unique_ptr<mediums::BleSocket>> ble_l2cap_socket_result =
+          ConnectOverL2cap2(endpoint.service_id, peripheral,
+                            cancellation_flag.get());
+      if (!ble_l2cap_socket_result.has_error()) {
+        LOG(INFO) << "In Ble::ConnectToEndpoint(), connected to Ble L2CAP "
+                     "device "
+                  << absl::BytesToHexString(peripheral.GetId().AsStringView())
+                  << " for endpoint(id=" << endpoint.endpoint_id << ").";
+        auto channel = std::make_unique<BleL2capEndpointChannel>(
+            endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+            std::move(ble_l2cap_socket_result.value()));
+        return ConnectResult{
+            .medium = location::nearby::proto::connections::Medium::BLE,
+            .status = {Status::kSuccess},
+            .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
+            .endpoint_channel = std::move(channel),
+        };
+      } else {
+        LOG(WARNING) << "In Ble::ConnectToEndpoint(), failed to connect to Ble "
+                        "L2CAP device "
+                     << absl::BytesToHexString(
+                            peripheral.GetId().AsStringView())
+                     << " for endpoint(id=" << endpoint.endpoint_id << ").";
+      }
+    } else {
+      ErrorOr<BleL2capSocket> ble_l2cap_socket_result = ConnectOverL2cap(
+          endpoint.service_id, peripheral, cancellation_flag.get());
+      if (!ble_l2cap_socket_result.has_error()) {
+        LOG(INFO) << "In Ble::ConnectToEndpoint(), connected to Ble L2CAP "
+                     "device "
+                  << absl::BytesToHexString(peripheral.GetId().AsStringView())
+                  << " for endpoint(id=" << endpoint.endpoint_id << ").";
+        auto channel = std::make_unique<BleL2capEndpointChannel>(
+            endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+            ble_l2cap_socket_result.value());
+        return ConnectResult{
+            .medium = location::nearby::proto::connections::Medium::BLE,
+            .status = {Status::kSuccess},
+            .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
+            .endpoint_channel = std::move(channel),
+        };
+      } else {
+        LOG(WARNING) << "In Ble::ConnectToEndpoint(), failed to connect to Ble "
+                        "L2CAP device "
+                     << absl::BytesToHexString(
+                            peripheral.GetId().AsStringView())
+                     << " for endpoint(id=" << endpoint.endpoint_id << ").";
+      }
+    }
+  }
+
+  std::unique_ptr<BleEndpointChannel> channel = nullptr;
+  if (refactor_ble_l2cap) {
+    ErrorOr<std::unique_ptr<mediums::BleSocket>> ble_socket_result =
+        Connect2(endpoint.service_id, peripheral, cancellation_flag.get());
+    if (ble_socket_result.has_error()) {
+      LOG(ERROR) << "In Ble::ConnectToEndpoint(), failed to connect to BLE "
+                    "device "
+                 << absl::BytesToHexString(peripheral.GetId().AsStringView())
+                 << " for endpoint(id=" << endpoint.endpoint_id << ").";
+      return ConnectResult{
+          .medium = location::nearby::proto::connections::Medium::BLE,
+          .status = {Status::kBleError},
+          .operation_result_code =
+              ble_socket_result.error().operation_result_code().value_or(
+                  OperationResultCode::DETAIL_UNKNOWN),
+      };
+    }
+    channel = std::make_unique<BleEndpointChannel>(
+        endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+        std::move(ble_socket_result.value()));
+  } else {
+    ErrorOr<BleSocket> ble_socket_result =
+        Connect(endpoint.service_id, peripheral, cancellation_flag.get());
+    if (ble_socket_result.has_error()) {
+      LOG(ERROR) << "In Ble::ConnectToEndpoint(), failed to connect to BLE "
+                    "device "
+                 << absl::BytesToHexString(peripheral.GetId().AsStringView())
+                 << " for endpoint(id=" << endpoint.endpoint_id << ").";
+      return ConnectResult{
+          .medium = location::nearby::proto::connections::Medium::BLE,
+          .status = {Status::kBleError},
+          .operation_result_code =
+              ble_socket_result.error().operation_result_code().value_or(
+                  OperationResultCode::DETAIL_UNKNOWN),
+      };
+    }
+    channel = std::make_unique<BleEndpointChannel>(
+        endpoint.service_id, /*channel_name=*/endpoint.endpoint_id,
+        ble_socket_result.value());
+  }
+
+  return ConnectResult{
+      .medium = location::nearby::proto::connections::Medium::BLE,
+      .status = {Status::kSuccess},
+      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
+      .endpoint_channel = std::move(channel),
+  };
+}
+
 void Ble::RunOnBleThread(Runnable runnable) {
   serial_executor_.Execute(std::move(runnable));
 }
@@ -1860,5 +1991,4 @@ void Ble::ScheduleLostTimerOnBleThread() {
       });
 }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

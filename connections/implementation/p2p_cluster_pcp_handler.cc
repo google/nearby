@@ -46,7 +46,6 @@
 #include "connections/implementation/mediums/advertisements/dct_advertisement.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/ble.h"
-#include "connections/implementation/mediums/ble/ble_advertisement_header.h"
 #include "connections/implementation/mediums/ble/ble_socket.h"
 #include "connections/implementation/mediums/ble_endpoint_channel.h"
 #include "connections/implementation/mediums/ble_l2cap_endpoint_channel.h"
@@ -70,7 +69,6 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
-#include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/implementation/platform.h"
 #include "internal/platform/logging.h"
@@ -1330,7 +1328,7 @@ ConnectResult P2pClusterPcpHandler::ConnectImpl(
     case BLUETOOTH:
       return bluetooth_medium_.ConnectToEndpoint(*client, *endpoint);
     case BLE:
-      return BleConnectImpl(client, endpoint);
+      return ble_medium_.ConnectToEndpoint(*client, *endpoint);
     case WIFI_LAN:
       return wifi_lan_medium_.ConnectToEndpoint(*client, *endpoint);
     case WIFI_AWARE_R4:
@@ -2485,122 +2483,6 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(
             << " couldn't start scanning on BLE for service_id=" << service_id;
 
   return {Error(ble_result.error().operation_result_code().value())};
-}
-
-ConnectResult P2pClusterPcpHandler::BleConnectImpl(
-    ClientProxy* client, DiscoveredEndpoint* endpoint) {
-  auto* ble_info = std::get_if<BleEndpointInfo>(&endpoint->medium_info);
-  if (ble_info == nullptr) {
-    return ConnectResult{
-        .status = {Status::kError},
-    };
-  }
-  bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
-      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
-  BlePeripheral& peripheral = ble_info->ble_peripheral;
-
-  VLOG(1) << "Client " << client->GetClientId()
-          << " is attempting to connect to (" << peripheral.ToReadableString()
-          << ") over BLE.";
-
-  std::shared_ptr<CancellationFlag> cancellation_flag =
-      client->GetCancellationFlag(endpoint->endpoint_id);
-
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
-      peripheral.GetPsm() !=
-          mediums::BleAdvertisementHeader::kDefaultPsmValue) {
-    if (refactor_ble_l2cap) {
-      ErrorOr<std::unique_ptr<mediums::BleSocket>> ble_l2cap_socket_result =
-          ble_medium_.ConnectOverL2cap2(endpoint->service_id, peripheral,
-                                        cancellation_flag.get());
-      if (!ble_l2cap_socket_result.has_error()) {
-        LOG(INFO) << "In BleV2ConnectImpl(), connected to Ble L2CAP device "
-                  << absl::BytesToHexString(peripheral.GetId().data())
-                  << " for endpoint(id=" << endpoint->endpoint_id << ").";
-        auto channel = std::make_unique<BleL2capEndpointChannel>(
-            endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-            std::move(ble_l2cap_socket_result.value()));
-        return ConnectResult{
-            .medium = BLE,
-            .status = {Status::kSuccess},
-            .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-            .endpoint_channel = std::move(channel),
-        };
-      } else {
-        LOG(WARNING) << "In BleConnectImpl(), failed to connect to Ble L2CAP "
-                        "device "
-                     << absl::BytesToHexString(peripheral.GetId().data())
-                     << " for endpoint(id=" << endpoint->endpoint_id << ").";
-      }
-    } else {
-      ErrorOr<BleL2capSocket> ble_l2cap_socket_result =
-          ble_medium_.ConnectOverL2cap(endpoint->service_id, peripheral,
-                                       cancellation_flag.get());
-      if (!ble_l2cap_socket_result.has_error()) {
-        LOG(INFO) << "In BleConnectImpl(), connected to Ble L2CAP device "
-                  << absl::BytesToHexString(peripheral.GetId().data())
-                  << " for endpoint(id=" << endpoint->endpoint_id << ").";
-        auto channel = std::make_unique<BleL2capEndpointChannel>(
-            endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-            ble_l2cap_socket_result.value());
-        return ConnectResult{
-            .medium = BLE,
-            .status = {Status::kSuccess},
-            .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-            .endpoint_channel = std::move(channel),
-        };
-      } else {
-        LOG(WARNING) << "In BleConnectImpl(), failed to connect to Ble L2CAP "
-                        "device "
-                     << absl::BytesToHexString(peripheral.GetId().data())
-                     << " for endpoint(id=" << endpoint->endpoint_id << ").";
-      }
-    }
-  }
-
-  std::unique_ptr<BleEndpointChannel> channel = nullptr;
-  if (refactor_ble_l2cap) {
-    ErrorOr<std::unique_ptr<mediums::BleSocket>> ble_socket_result =
-        ble_medium_.Connect2(endpoint->service_id, peripheral,
-                             cancellation_flag.get());
-    if (ble_socket_result.has_error()) {
-      LOG(ERROR) << "In BleConnectImpl(), failed to connect to BLE device "
-                 << absl::BytesToHexString(peripheral.GetId().data())
-                 << " for endpoint(id=" << endpoint->endpoint_id << ").";
-      return ConnectResult{
-          .status = {Status::kBleError},
-          .operation_result_code =
-              ble_socket_result.error().operation_result_code().value(),
-      };
-    }
-    channel = std::make_unique<BleEndpointChannel>(
-        endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-        std::move(ble_socket_result.value()));
-  } else {
-    ErrorOr<BleSocket> ble_socket_result = ble_medium_.Connect(
-        endpoint->service_id, peripheral, cancellation_flag.get());
-    if (ble_socket_result.has_error()) {
-      LOG(ERROR) << "In BleConnectImpl(), failed to connect to BLE device "
-                 << absl::BytesToHexString(peripheral.GetId().data())
-                 << " for endpoint(id=" << endpoint->endpoint_id << ").";
-      return ConnectResult{
-          .status = {Status::kBleError},
-          .operation_result_code =
-              ble_socket_result.error().operation_result_code().value(),
-      };
-    }
-    channel = std::make_unique<BleEndpointChannel>(
-        endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-        ble_socket_result.value());
-  }
-
-  return ConnectResult{
-      .medium = BLE,
-      .status = {Status::kSuccess},
-      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-      .endpoint_channel = std::move(channel),
-  };
 }
 
 void P2pClusterPcpHandler::AwdlConnectionAcceptedHandler(
