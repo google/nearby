@@ -18,6 +18,7 @@
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/status.h"
+#include "internal/platform/expected.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -29,6 +30,25 @@ class PcpMedium {
   virtual ~PcpMedium() = default;
 
   virtual location::nearby::proto::connections::Medium GetMedium() const = 0;
+
+  // Returns whether this medium is enabled for PCP operations (advertising,
+  // discovery, and listening) according to feature flags.
+  virtual bool IsPcpEnabled() const { return true; }
+
+  // Starts listening for incoming connections and advertising on this medium
+  // for `client`. `client` must remain alive until StopPcpAdvertising()
+  // completes (or advertising fails). Returns GetMedium() on success,
+  // UNKNOWN_MEDIUM if advertising was reverted without a fatal medium error,
+  // or Error(OperationResultCode) on failure.
+  virtual ErrorOr<location::nearby::proto::connections::Medium>
+  StartPcpAdvertising(ClientProxy& client, const PcpAdvertisingParams& params,
+                      IncomingConnectionCallback on_incoming) {
+    return {Error(location::nearby::proto::connections::OperationResultCode::
+                      DETAIL_UNKNOWN)};
+  }
+
+  // Stops advertising and accepting incoming connections for `client`.
+  virtual void StopPcpAdvertising(ClientProxy& client) {}
 
   // Establishes an outgoing connection to `endpoint` on behalf of `client`.
   //

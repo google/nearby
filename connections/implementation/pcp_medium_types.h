@@ -24,9 +24,13 @@
 #include <utility>
 #include <variant>
 
+#include "absl/functional/any_invocable.h"
+#include "connections/advertising_options.h"
 #include "connections/implementation/endpoint_channel.h"
+#include "connections/implementation/pcp.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/status.h"
+#include "internal/interop/device.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
@@ -36,6 +40,8 @@
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
+
+class ClientProxy;
 
 // Bluetooth Classic discovery metadata for a remote endpoint.
 struct BluetoothEndpointInfo {
@@ -120,6 +126,25 @@ struct ConnectResult {
       operation_result_code = location::nearby::proto::connections::
           OperationResultCode::DETAIL_UNKNOWN;
   std::unique_ptr<EndpointChannel> endpoint_channel;
+};
+
+// Invoked by a medium when an incoming connection is accepted during
+// advertising or listening.
+using IncomingConnectionCallback = absl::AnyInvocable<void(
+    ClientProxy* client, ByteArray remote_endpoint_info,
+    std::unique_ptr<EndpointChannel> channel,
+    location::nearby::proto::connections::Medium medium,
+    NearbyDevice::Type device_type)>;
+
+// Parameters for starting PCP-level advertising on a medium.
+struct PcpAdvertisingParams {
+  std::string service_id;
+  std::string local_endpoint_id;
+  ByteArray local_endpoint_info;
+  Pcp pcp = Pcp::kUnknown;
+  AdvertisingOptions advertising_options;
+  WebRtcState web_rtc_state = WebRtcState::kUnconnectable;
+  NearbyDevice::Type device_type = NearbyDevice::Type::kConnectionsDevice;
 };
 
 }  // namespace nearby::connections
