@@ -17,9 +17,9 @@
 
 #import <Foundation/Foundation.h>
 
-#include <memory>
+#include <cstdint>
 
-#include "internal/platform/implementation/scheduled_executor.h"
+#include "absl/time/time.h"
 #include "internal/platform/runnable.h"
 
 @class GNCOperationQueueImpl;
@@ -28,20 +28,19 @@ namespace nearby {
 namespace apple {
 
 // Concrete ScheduledExecutor implementation.
-class ScheduledExecutor : public api::ScheduledExecutor {
+class ScheduledExecutor {
  public:
   // The max_concurrency = 1 for default constructor.
   ScheduledExecutor();
   explicit ScheduledExecutor(int max_concurrency);
-  ~ScheduledExecutor() override;
+  ~ScheduledExecutor();
 
   ScheduledExecutor(const ScheduledExecutor&) = delete;
   ScheduledExecutor& operator=(const ScheduledExecutor&) = delete;
 
-  // api::ScheduledExecutor:
-  void Shutdown() override;
-  std::shared_ptr<api::Cancelable> Schedule(Runnable&& runnable, absl::Duration duration) override;
-  bool Execute(Runnable&& runnable) override;
+  void Shutdown();
+  bool Schedule(Runnable&& runnable, absl::Duration duration);
+  bool Execute(Runnable&& runnable);
 
   // Returns `true` if the calling thread is currently executing a task on this
   // executor, and `false` otherwise.

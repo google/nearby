@@ -21,13 +21,10 @@
 
 #include "absl/time/time.h"
 #include "internal/platform/implementation/apple/scheduled_executor.h"
-#include "internal/platform/implementation/cancelable.h"
-#include "internal/platform/implementation/executor.h"
-#include "internal/platform/implementation/scheduled_executor.h"
 #include "internal/platform/runnable.h"
 
 using ::nearby::Runnable;
-using ::nearby::api::ScheduledExecutor;
+using ::nearby::apple::ScheduledExecutor;
 
 @interface GNCScheduledExecutorTest : XCTestCase
 @property(atomic) int counter;
@@ -76,8 +73,8 @@ using ::nearby::api::ScheduledExecutor;
   [self waitForExpectationsWithTimeout:1.2 handler:nil];
 }
 
-// Verifies that scheduling or executing a task after Shutdown synchronously returns a null
-// cancelable and does not run the task.
+// Verifies that scheduling or executing a task after Shutdown returns false and does not run the
+// task.
 - (void)testFailtoScheduleAfterShutdown {
   std::unique_ptr<ScheduledExecutor> executor([self executor]);
 
@@ -85,29 +82,9 @@ using ::nearby::api::ScheduledExecutor;
 
   executor->Shutdown();
 
-  auto cancelable = executor->Schedule([self]() { self.counter++; }, absl::Milliseconds(100));
-  XCTAssertTrue(cancelable == nullptr);
+  XCTAssertFalse(executor->Schedule([self]() { self.counter++; }, absl::Milliseconds(100)));
   XCTAssertFalse(executor->Execute([self]() { self.counter++; }));
   XCTAssertEqual(self.counter, 0);
-}
-
-// Verifies that Cancel returns false after a scheduled task has already executed.
-- (void)testCancelFailsIfTaskAlreadyExecuted {
-  std::unique_ptr<ScheduledExecutor> executor([self executor]);
-  XCTestExpectation *executed = [self expectationWithDescription:@"task executed"];
-
-  auto cancelable = executor->Schedule(
-      [self, executed]() {
-        self.counter++;
-        [executed fulfill];
-      },
-      absl::ZeroDuration());
-  XCTAssertTrue(cancelable != nullptr);
-
-  [self waitForExpectationsWithTimeout:2.0 handler:nil];
-
-  XCTAssertFalse(cancelable->Cancel());
-  XCTAssertEqual(self.counter, 1);
 }
 
 // Verifies that calling Shutdown before a scheduled task's delay expires prevents the task from
@@ -131,33 +108,6 @@ using ::nearby::api::ScheduledExecutor;
   executor->Shutdown();
 
   XCTAssertTrue(weakToken.expired());
-  [self waitForExpectationsWithTimeout:delay * 1.5 handler:nil];
-  XCTAssertEqual(self.counter, 0);
-}
-
-// Verifies that canceling a scheduled runnable before its delay expires prevents it from
-// executing and releases its captured state immediately.
-- (void)testCancelable {
-  std::unique_ptr<ScheduledExecutor> executor([self executor]);
-  XCTestExpectation *notExecuted =
-      [self expectationWithDescription:@"canceled task should not run"];
-  notExecuted.inverted = YES;
-
-  auto token = std::make_shared<int>(1);
-  std::weak_ptr<int> weakToken = token;
-  const NSTimeInterval delay = 0.1;
-  auto cancelable = executor->Schedule(
-      [self, notExecuted, token = std::move(token)]() {
-        self.counter += *token;
-        [notExecuted fulfill];
-      },
-      absl::Seconds(delay));
-  XCTAssert(cancelable.get() != nullptr);
-  XCTAssertFalse(weakToken.expired());
-
-  XCTAssertTrue(cancelable->Cancel());
-  XCTAssertTrue(weakToken.expired());
-
   [self waitForExpectationsWithTimeout:delay * 1.5 handler:nil];
   XCTAssertEqual(self.counter, 0);
 }

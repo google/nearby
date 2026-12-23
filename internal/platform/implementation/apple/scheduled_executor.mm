@@ -18,7 +18,6 @@
 #import <dispatch/dispatch.h>
 
 #include <cstdint>
-#include <memory>
 #include <utility>
 
 #include "absl/base/thread_annotations.h"
@@ -102,8 +101,6 @@ enum class GNCScheduledTaskState {
 - (BOOL)scheduleTask:(GNCScheduledTask *)task
                delay:(absl::Duration)duration
                block:(dispatch_block_t)block;
-/** Stops tracking `task` once it has fired or been canceled. */
-- (void)unregisterPendingTask:(GNCScheduledTask *)task;
 /** Returns `YES` if shutdown has started. */
 - (BOOL)isShuttingDown;
 /** Returns `YES` if the calling thread is currently executing an operation on this queue. */
@@ -181,11 +178,6 @@ enum class GNCScheduledTaskState {
   return YES;
 }
 
-- (void)unregisterPendingTask:(GNCScheduledTask *)task {
-  absl::MutexLock lock(_mutex);
-  [_pendingTasks removeObject:task];
-}
-
 - (BOOL)isShuttingDown {
   absl::MutexLock lock(_mutex);
   return _shuttingDown;
@@ -211,31 +203,6 @@ enum class GNCScheduledTaskState {
 }
 
 @end
-
-// An implementation of api::Cancelable that controls a GNCScheduledTask.
-// This is an Objective-C++ class to allow for ARC-managed ivars.
-class ExecutorCancelable : public nearby::api::Cancelable {
- public:
-  ExecutorCancelable(GNCOperationQueueImpl *impl, GNCScheduledTask *task)
-      : impl_(impl), task_(task) {}
-  ~ExecutorCancelable() override = default;
-  ExecutorCancelable(const ExecutorCancelable &) = delete;
-  ExecutorCancelable &operator=(const ExecutorCancelable &) = delete;
-
-  bool Cancel() override {
-    BOOL canceled = [task_ cancel];
-    if (canceled) {
-      __strong __typeof__(impl_) strongImpl = impl_;
-      [strongImpl unregisterPendingTask:task_];
-    }
-    return canceled;
-  }
-
- private:
-  __weak GNCOperationQueueImpl *impl_;
-  // ARC-managed strong reference to the shared task state.
-  __strong GNCScheduledTask *task_;
-};
 
 namespace nearby {
 namespace apple {
@@ -277,10 +244,9 @@ ScheduledExecutor::~ScheduledExecutor() {
   impl_ = nil;
 }
 
-std::shared_ptr<api::Cancelable> ScheduledExecutor::Schedule(Runnable &&runnable,
-                                                             absl::Duration duration) {
+bool ScheduledExecutor::Schedule(Runnable &&runnable, absl::Duration duration) {
   if (!runnable || [impl_ isShuttingDown]) {
-    return std::shared_ptr<api::Cancelable>(nullptr);
+    return false;
   }
 
   // Create the shared task object. ARC will manage its lifetime.
@@ -335,11 +301,7 @@ std::shared_ptr<api::Cancelable> ScheduledExecutor::Schedule(Runnable &&runnable
     }];
   };
 
-  if (![impl_ scheduleTask:task delay:duration block:timerHandler]) {
-    return std::shared_ptr<api::Cancelable>(nullptr);
-  }
-
-  return std::make_shared<ExecutorCancelable>(impl_, task);
+  return [impl_ scheduleTask:task delay:duration block:timerHandler];
 }
 
 bool ScheduledExecutor::Execute(Runnable &&runnable) {

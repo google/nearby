@@ -41,7 +41,7 @@ bool SingleThreadExecutor::DelayedExecute(absl::Duration delay, Runnable&& runna
     return Execute(std::move(runnable));
   }
   constexpr absl::Duration kMaxDelay = absl::Milliseconds(std::numeric_limits<int>::max());
-  return scheduled_executor_->Schedule(std::move(runnable), std::min(delay, kMaxDelay)) != nullptr;
+  return scheduled_executor_->Schedule(std::move(runnable), std::min(delay, kMaxDelay));
 }
 
 void SingleThreadExecutor::Shutdown() { scheduled_executor_->Shutdown(); }
