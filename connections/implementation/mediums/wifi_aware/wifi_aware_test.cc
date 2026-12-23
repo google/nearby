@@ -19,11 +19,17 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/utils.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/service_id_constants.h"
+#include "connections/implementation/webrtc_state.h"
+#include "connections/status.h"
+#include "internal/platform/byte_array.h"
+#include "internal/platform/wifi_aware_service_info.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 namespace {
 
 using ::testing::EndsWith;
@@ -69,6 +75,43 @@ TEST(WifiAwareTest, GenerateServiceNameAgreesBetweenInitiatorAndResponder) {
             WifiAware::GenerateServiceName(kServiceId));
 }
 
+TEST(WifiAwareTest, ConnectToEndpointReturnsErrorOnWrongEndpoint) {
+  WifiAware wifi_aware;
+  ClientProxy client;
+  DiscoveredEndpoint wrong_endpoint(
+      "ABCD", ByteArray("endpoint_info"), kServiceId,
+      location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+      WebRtcState::kUnconnectable);
+
+  EXPECT_EQ(wifi_aware.GetMedium(),
+            location::nearby::proto::connections::Medium::WIFI_AWARE_R4);
+  ConnectResult result = wifi_aware.ConnectToEndpoint(client, wrong_endpoint);
+  EXPECT_EQ(result.medium,
+            location::nearby::proto::connections::Medium::WIFI_AWARE_R4);
+  EXPECT_EQ(result.status, Status{Status::kError});
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+}
+
+TEST(WifiAwareTest, ConnectToEndpointReturnsWifiAwareErrorWhenUnavailable) {
+  WifiAware wifi_aware;
+  ClientProxy client;
+  WifiAwareServiceInfo service_info;
+  service_info.SetServiceName("service_name");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray("endpoint_info"), kServiceId,
+      location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+      WebRtcState::kUnconnectable,
+      WifiAwareEndpointInfo{.service_info = service_info});
+
+  ConnectResult result = wifi_aware.ConnectToEndpoint(client, endpoint);
+  EXPECT_EQ(result.medium,
+            location::nearby::proto::connections::Medium::WIFI_AWARE_R4);
+  EXPECT_EQ(result.status, Status{Status::kWifiAwareError});
+  EXPECT_EQ(result.operation_result_code,
+            location::nearby::proto::connections::OperationResultCode::
+                MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE);
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+}
+
 }  // namespace
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

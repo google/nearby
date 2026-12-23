@@ -316,8 +316,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                             WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiAwareDiscovery(
       ClientProxy* client, absl::string_view service_id);
-  ConnectResult WifiAwareConnectImpl(
-      ClientProxy* client, DiscoveredEndpoint* endpoint);
 
   // WifiLan
   bool IsRecognizedWifiServiceEndpoint(

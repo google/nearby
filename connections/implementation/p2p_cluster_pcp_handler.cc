@@ -1334,7 +1334,7 @@ ConnectResult P2pClusterPcpHandler::ConnectImpl(
     case WIFI_LAN:
       return wifi_lan_medium_.ConnectToEndpoint(*client, *endpoint);
     case WIFI_AWARE_R4:
-      return WifiAwareConnectImpl(client, endpoint);
+      return wifi_aware_medium_.ConnectToEndpoint(*client, *endpoint);
     case AWDL:
       return awdl_medium_.ConnectToEndpoint(*client, *endpoint);
     case WEB_RTC:
@@ -3056,45 +3056,6 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareDiscovery(
     return {Error(result.error().operation_result_code().value_or(
         OperationResultCode::DETAIL_UNKNOWN))};
   }
-}
-
-ConnectResult P2pClusterPcpHandler::WifiAwareConnectImpl(
-    ClientProxy* client, DiscoveredEndpoint* endpoint) {
-  const auto* wifi_aware_info =
-      std::get_if<WifiAwareEndpointInfo>(&endpoint->medium_info);
-  if (wifi_aware_info == nullptr) {
-    return ConnectResult{
-        .status = {Status::kError},
-    };
-  }
-  LOG(INFO) << "Client " << client->GetClientId()
-            << " is attempting to connect to endpoint(id="
-            << endpoint->endpoint_id << ") over WifiAware.";
-  ErrorOr<std::unique_ptr<EndpointChannel>> channel_result =
-      wifi_aware_medium_.Connect(
-          endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-          wifi_aware_info->service_info,
-          client->GetCancellationFlag(endpoint->endpoint_id).get());
-  if (channel_result.has_error()) {
-    LOG(ERROR) << "In WifiAwareConnectImpl(), failed to connect to service "
-               << wifi_aware_info->service_info.GetServiceName()
-               << " for endpoint(id=" << endpoint->endpoint_id << ").";
-    return ConnectResult{
-        .status = {Status::kWifiAwareError},
-        .operation_result_code =
-            channel_result.error().operation_result_code().value_or(
-                OperationResultCode::DETAIL_UNKNOWN),
-    };
-  }
-  LOG(INFO) << "Client " << client->GetClientId()
-            << " created WifiAware endpoint channel to endpoint(id="
-            << endpoint->endpoint_id << ").";
-  return ConnectResult{
-      .medium = WIFI_AWARE_R4,
-      .status = {Status::kSuccess},
-      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-      .endpoint_channel = std::move(channel_result.value()),
-  };
 }
 
 Status P2pClusterPcpHandler::InjectBluetoothEndpoint(

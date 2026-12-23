@@ -22,18 +22,19 @@
 #include "absl/strings/string_view.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/endpoint_channel.h"
+#include "connections/implementation/pcp_medium.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/implementation/upgrade_address_info.h"
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Polymorphic interface for the WifiAware medium.
-class WifiAwareInterface {
+class WifiAwareInterface : public PcpMedium {
  public:
   using DiscoveredServiceCallback = WifiAwareMedium::DiscoveredServiceCallback;
 
@@ -41,7 +42,11 @@ class WifiAwareInterface {
   using AcceptedConnectionCallback = absl::AnyInvocable<void(
       const std::string& service_id, std::unique_ptr<EndpointChannel> channel)>;
 
-  virtual ~WifiAwareInterface() = default;
+  ~WifiAwareInterface() override = default;
+
+  location::nearby::proto::connections::Medium GetMedium() const override {
+    return location::nearby::proto::connections::Medium::WIFI_AWARE_R4;
+  }
 
   virtual bool IsAvailable() const = 0;
 
@@ -100,7 +105,6 @@ class WifiAwareInterface {
 
 std::unique_ptr<WifiAwareInterface> CreateWifiAware();
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_WIFI_AWARE_WIFI_AWARE_INTERFACE_H_
