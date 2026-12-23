@@ -451,6 +451,8 @@ cc_test(
         "//internal/platform/implementation:platform",  # build_cleaner: keep
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
