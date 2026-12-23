@@ -19,16 +19,19 @@
 #include <string>
 
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/mac_address.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Stub implementation of BluetoothClassic for platforms that do not support
 // Bluetooth Classic (e.g. Apple).
@@ -91,6 +94,16 @@ class BluetoothClassicStub : public BluetoothClassicInterface {
                       MEDIUM_UNAVAILABLE_BLUETOOTH_NOT_AVAILABLE)};
   }
 
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::BLUETOOTH,
+        .status = {Status::kBluetoothError},
+        .operation_result_code = location::nearby::proto::connections::
+            OperationResultCode::MEDIUM_UNAVAILABLE_BLUETOOTH_NOT_AVAILABLE,
+    };
+  }
+
   ErrorOr<std::unique_ptr<EndpointChannel>> Connect(
       BluetoothDevice& bluetooth_device, const std::string& service_id,
       const std::string& local_service_id, const std::string& channel_name,
@@ -100,7 +113,6 @@ class BluetoothClassicStub : public BluetoothClassicInterface {
   }
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_BLUETOOTH_BLUETOOTH_CLASSIC_STUB_H_

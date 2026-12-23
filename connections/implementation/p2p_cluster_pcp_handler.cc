@@ -1328,7 +1328,7 @@ ConnectResult P2pClusterPcpHandler::ConnectImpl(
   }
   switch (endpoint->medium) {
     case BLUETOOTH:
-      return BluetoothConnectImpl(client, endpoint);
+      return bluetooth_medium_.ConnectToEndpoint(*client, *endpoint);
     case BLE:
       return BleConnectImpl(client, endpoint);
     case WIFI_LAN:
@@ -2171,47 +2171,6 @@ void P2pClusterPcpHandler::StartBluetoothDiscoveryWithPause(
                  << service_id
                  << " because bluetooth is disabled or low power mode.";
   }
-}
-
-ConnectResult P2pClusterPcpHandler::BluetoothConnectImpl(
-    ClientProxy* client, DiscoveredEndpoint* endpoint) {
-  auto* bluetooth_info =
-      std::get_if<BluetoothEndpointInfo>(&endpoint->medium_info);
-  if (bluetooth_info == nullptr) {
-    return ConnectResult{
-        .status = {Status::kError},
-    };
-  }
-  VLOG(1) << "Client " << client->GetClientId()
-          << " is attempting to connect to endpoint(id="
-          << endpoint->endpoint_id << ") over Bluetooth Classic.";
-  BluetoothDevice& device = bluetooth_info->bluetooth_device;
-
-  std::shared_ptr<CancellationFlag> cancellation_flag =
-      client->GetCancellationFlag(endpoint->endpoint_id);
-  ErrorOr<std::unique_ptr<EndpointChannel>> bluetooth_channel_result =
-      bluetooth_medium_.Connect(device, endpoint->service_id,
-                                endpoint->service_id, endpoint->endpoint_id,
-                                cancellation_flag.get());
-  if (bluetooth_channel_result.has_error()) {
-    LOG(ERROR)
-        << "In BluetoothConnectImpl(), failed to connect to Bluetooth device "
-        << device.GetName() << " for endpoint(id=" << endpoint->endpoint_id
-        << ").";
-    return ConnectResult{
-        .status = {Status::kBluetoothError},
-        .operation_result_code =
-            bluetooth_channel_result.error().operation_result_code().value()};
-  }
-
-  VLOG(1) << "Client" << client->GetClientId()
-          << " created Bluetooth endpoint channel to endpoint(id="
-          << endpoint->endpoint_id << ").";
-  return ConnectResult{
-      .medium = BLUETOOTH,
-      .status = {Status::kSuccess},
-      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-      .endpoint_channel = std::move(bluetooth_channel_result.value())};
 }
 
 void P2pClusterPcpHandler::BleConnectionAcceptedHandler(

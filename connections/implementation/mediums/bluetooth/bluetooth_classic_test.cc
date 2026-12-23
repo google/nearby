@@ -24,11 +24,16 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"  // IWYU pragma: keep
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/webrtc_state.h"
+#include "connections/status.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
+#include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
@@ -36,9 +41,9 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 namespace {
 
 #if !defined(__APPLE__)
@@ -736,6 +741,102 @@ TEST_F(BluetoothClassicTest, GetRemoteDevice) {
           .IsValid());
 }
 
+TEST_F(BluetoothClassicTest, ConnectToEndpointSucceeds) {
+  BluetoothClassic& bt_client = *bt_a_;
+  BluetoothClassic& bt_server = *bt_b_;
+  ClientProxy client;
+  std::string service_id(kServiceId1);
+
+  absl::Notification accept_latch;
+  std::unique_ptr<EndpointChannel> channel_for_server;
+  ASSERT_TRUE(
+      bt_server
+          .StartAcceptingConnections(
+              service_id,
+              [&](const std::string& service_id,
+                  std::unique_ptr<EndpointChannel> channel) {
+                channel_for_server = std::move(channel);
+                accept_latch.Notify();
+              },
+              /*for_upgrade=*/false)
+          .has_value());
+
+  MacAddress server_mac = radio_b_->GetBluetoothAdapter().GetAddress();
+  BluetoothDevice remote_device = bt_client.GetRemoteDevice(server_mac);
+  ASSERT_TRUE(remote_device.IsValid());
+
+  client.AddCancellationFlag("ABCD");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray("endpoint_info"), service_id,
+      location::nearby::proto::connections::Medium::BLUETOOTH,
+      WebRtcState::kConnectable,
+      BluetoothEndpointInfo{
+          .bluetooth_device = remote_device,
+          .mac_address = server_mac,
+          .device_identity =
+              BluetoothEndpointInfo::GetDeviceIdentity(remote_device),
+      });
+  EXPECT_EQ(bt_client.GetMedium(),
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  ConnectResult result = bt_client.ConnectToEndpoint(client, endpoint);
+
+  EXPECT_TRUE(accept_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(result.medium,
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  EXPECT_EQ(result.status, Status{Status::kSuccess});
+  EXPECT_EQ(result.operation_result_code,
+            location::nearby::proto::connections::OperationResultCode::
+                DETAIL_SUCCESS);
+  ASSERT_NE(result.endpoint_channel, nullptr);
+  EXPECT_EQ(result.endpoint_channel->GetMedium(),
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  EXPECT_EQ(result.endpoint_channel->GetName(), "ABCD");
+
+  EXPECT_TRUE(bt_server.StopAcceptingConnections(service_id));
+}
+
+TEST_F(BluetoothClassicTest, ConnectToEndpointReturnsErrorOnWrongEndpoint) {
+  ClientProxy client;
+  DiscoveredEndpoint wrong_endpoint(
+      "ABCD", ByteArray("endpoint_info"), std::string(kServiceId1),
+      location::nearby::proto::connections::Medium::BLUETOOTH,
+      WebRtcState::kUnconnectable);
+
+  ConnectResult result = bt_a_->ConnectToEndpoint(client, wrong_endpoint);
+  EXPECT_EQ(result.medium,
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  EXPECT_EQ(result.status, Status{Status::kError});
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+}
+
+TEST_F(BluetoothClassicTest, ConnectToEndpointReturnsBluetoothErrorOnFailure) {
+  ClientProxy client;
+  MacAddress server_mac = radio_b_->GetBluetoothAdapter().GetAddress();
+  BluetoothDevice remote_device = bt_a_->GetRemoteDevice(server_mac);
+  ASSERT_TRUE(remote_device.IsValid());
+
+  client.AddCancellationFlag("ABCD");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray("endpoint_info"), std::string(kServiceId1),
+      location::nearby::proto::connections::Medium::BLUETOOTH,
+      WebRtcState::kUnconnectable,
+      BluetoothEndpointInfo{
+          .bluetooth_device = remote_device,
+          .mac_address = server_mac,
+          .device_identity =
+              BluetoothEndpointInfo::GetDeviceIdentity(remote_device),
+      });
+  // Server is not accepting connections, so ConnectToEndpoint fails.
+  ConnectResult result = bt_a_->ConnectToEndpoint(client, endpoint);
+  EXPECT_EQ(result.medium,
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  EXPECT_EQ(result.status, Status{Status::kBluetoothError});
+  EXPECT_EQ(result.operation_result_code,
+            location::nearby::proto::connections::OperationResultCode::
+                DEVICE_STATE_ERROR_UNFINISHED_UPGRADE_ATTEMPTS);
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+}
+
 #endif  // !defined(__APPLE__)
 
 // Verifies that BluetoothClassicStub reports all operations as unavailable via
@@ -795,5 +896,4 @@ TEST(BluetoothClassicAppleTest, IsStubbedOnApple) {
 #endif  // defined(__APPLE__)
 
 }  // namespace
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

@@ -238,8 +238,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       std::vector<nearby::analytics::OperationResultWithMedium>&
           operation_result_with_mediums,
       int update_index);
-  ConnectResult BluetoothConnectImpl(
-      ClientProxy* client, DiscoveredEndpoint* endpoint);
 
   // Ble
   bool IsRecognizedBleEndpoint(absl::string_view service_id,
