@@ -42,6 +42,18 @@ cc_library(
 )
 
 cc_library(
+    name = "pcp_medium",
+    hdrs = ["pcp_medium.h"],
+    visibility = ["//connections:__subpackages__"],
+    deps = [
+        ":client_proxy",
+        ":pcp_medium_types",
+        "//connections:core_types",
+        "//proto:connections_enums_cc_proto",
+    ],
+)
+
+cc_library(
     name = "ble_advertisement",
     srcs = [
         "ble_advertisement.cc",

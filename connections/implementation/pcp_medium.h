@@ -1,0 +1,54 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_NEARBY_CONNECTIONS_IMPLEMENTATION_PCP_MEDIUM_H_
+#define THIRD_PARTY_NEARBY_CONNECTIONS_IMPLEMENTATION_PCP_MEDIUM_H_
+
+#include "connections/implementation/client_proxy.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
+#include "proto/connections_enums.pb.h"
+
+namespace nearby::connections {
+
+// Common interface for per-medium PCP operations so PCP handlers do not need
+// medium-specific knowledge.
+class PcpMedium {
+ public:
+  virtual ~PcpMedium() = default;
+
+  virtual location::nearby::proto::connections::Medium GetMedium() const = 0;
+
+  // Establishes an outgoing connection to `endpoint` on behalf of `client`.
+  //
+  // On success, returns a ConnectResult with `status` set to Status::kSuccess,
+  // `medium` set to this medium, `operation_result_code` set to DETAIL_SUCCESS,
+  // and a non-null `endpoint_channel`. On failure, returns a ConnectResult with
+  // `medium` set to this medium, a non-success `status`, the failure
+  // `operation_result_code`, and a null `endpoint_channel`.
+  //
+  // The default implementation returns Status::kError for mediums that do not
+  // initiate outgoing connections.
+  virtual ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                          DiscoveredEndpoint& endpoint) {
+    return ConnectResult{
+        .medium = GetMedium(),
+        .status = {Status::kError},
+    };
+  }
+};
+
+}  // namespace nearby::connections
+
+#endif  // THIRD_PARTY_NEARBY_CONNECTIONS_IMPLEMENTATION_PCP_MEDIUM_H_

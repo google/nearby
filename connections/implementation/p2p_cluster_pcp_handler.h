@@ -342,8 +342,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       const ByteArray& local_endpoint_info, WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanDiscovery(
       ClientProxy* client, const std::string& service_id);
-  ConnectResult WifiLanConnectImpl(
-      ClientProxy* client, DiscoveredEndpoint* endpoint);
 
   // Endpoints injection.
   Status InjectBluetoothEndpoint(ClientProxy* client,

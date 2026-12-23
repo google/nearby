@@ -1321,7 +1321,7 @@ Status P2pClusterPcpHandler::InjectEndpointImpl(
 ConnectResult P2pClusterPcpHandler::ConnectImpl(
     ClientProxy* client, DiscoveredEndpoint* endpoint) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
-  if (!endpoint) {
+  if (!client || !endpoint) {
     return ConnectResult{
         .status = {Status::kError},
     };
@@ -1332,7 +1332,7 @@ ConnectResult P2pClusterPcpHandler::ConnectImpl(
     case BLE:
       return BleConnectImpl(client, endpoint);
     case WIFI_LAN:
-      return WifiLanConnectImpl(client, endpoint);
+      return wifi_lan_medium_.ConnectToEndpoint(*client, *endpoint);
     case WIFI_AWARE_R4:
       return WifiAwareConnectImpl(client, endpoint);
     case AWDL:
@@ -3132,51 +3132,6 @@ ConnectResult P2pClusterPcpHandler::WifiAwareConnectImpl(
       .status = {Status::kSuccess},
       .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
       .endpoint_channel = std::move(channel_result.value()),
-  };
-}
-
-ConnectResult P2pClusterPcpHandler::WifiLanConnectImpl(
-    ClientProxy* client, DiscoveredEndpoint* endpoint) {
-  const auto* wifi_lan_info =
-      std::get_if<WifiLanEndpointInfo>(&endpoint->medium_info);
-  if (wifi_lan_info == nullptr) {
-    return ConnectResult{
-        .status = {Status::kError},
-    };
-  }
-  LOG(INFO) << "Client " << client->GetClientId()
-            << " is attempting to connect to endpoint(id="
-            << endpoint->endpoint_id << ") over WifiLan.";
-  std::shared_ptr<CancellationFlag> cancellation_flag =
-      client->GetCancellationFlag(endpoint->endpoint_id);
-  ErrorOr<WifiLanSocket> socket_result = wifi_lan_medium_.Connect(
-      endpoint->service_id, wifi_lan_info->service_info,
-      cancellation_flag.get());
-  if (socket_result.has_error()) {
-    LOG(ERROR) << "In WifiLanConnectImpl(), failed to connect to service "
-               << wifi_lan_info->service_info.GetServiceName()
-               << " for endpoint(id=" << endpoint->endpoint_id << ").";
-    return ConnectResult{
-        .status = {Status::kWifiLanError},
-        .operation_result_code =
-            socket_result.error().operation_result_code().value(),
-    };
-  }
-  LOG(INFO) << "In WifiLanConnectImpl(), connect to service "
-            << " socket=" << &socket_result.value().GetImpl()
-            << " for endpoint(id=" << endpoint->endpoint_id << ").";
-
-  auto channel = std::make_unique<WifiLanEndpointChannel>(
-      endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-      socket_result.value());
-  LOG(INFO) << "Client " << client->GetClientId()
-            << " created WifiLan endpoint channel to endpoint(id="
-            << endpoint->endpoint_id << ").";
-  return ConnectResult{
-      .medium = WIFI_LAN,
-      .status = {Status::kSuccess},
-      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-      .endpoint_channel = std::move(channel),
   };
 }
 
