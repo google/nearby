@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -56,6 +57,7 @@
 #include "connections/implementation/mediums/wifi_lan_endpoint_channel.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_handler.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/medium_selector.h"
@@ -76,14 +78,12 @@
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/os_name.h"
 #include "internal/platform/thread_checker.h"
-#include "internal/platform/types.h"
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
 #include "internal/platform/wifi_lan.h"
 #include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 namespace {
 using ::location::nearby::proto::connections::OperationResultCode;
@@ -424,7 +424,7 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
   const std::string device_name_string = device.GetName();
   const MacAddress mac_address = device.GetAddress();
   const std::uintptr_t device_identity =
-      BluetoothEndpoint::GetDeviceIdentity(device);
+      BluetoothEndpointInfo::GetDeviceIdentity(device);
   RunOnPcpHandlerThread(
       "p2p-bt-device-discovered",
       [this, client, service_id, device, device_name_string, mac_address,
@@ -457,13 +457,14 @@ void P2pClusterPcpHandler::BluetoothDeviceDiscoveredHandler(
                 << ").";
         OnEndpointFound(
             client,
-            std::make_shared<BluetoothEndpoint>(BluetoothEndpoint{
-                {device_name.GetEndpointId(), device_name.GetEndpointInfo(),
-                 service_id, BLUETOOTH, device_name.GetWebRtcState()},
-                device,
-                mac_address,
-                device_identity,
-            }));
+            std::make_shared<DiscoveredEndpoint>(
+                device_name.GetEndpointId(), device_name.GetEndpointInfo(),
+                service_id, BLUETOOTH, device_name.GetWebRtcState(),
+                BluetoothEndpointInfo{
+                    .bluetooth_device = device,
+                    .mac_address = mac_address,
+                    .device_identity = device_identity,
+                }));
       });
 }
 
@@ -479,7 +480,7 @@ void P2pClusterPcpHandler::BluetoothNameChangedHandler(
   const std::string device_name_string = device.GetName();
   const MacAddress mac_address = device.GetAddress();
   const std::uintptr_t device_identity =
-      BluetoothEndpoint::GetDeviceIdentity(device);
+      BluetoothEndpointInfo::GetDeviceIdentity(device);
   RunOnPcpHandlerThread(
       "p2p-bt-name-changed",
       [this, client, service_id, device, device_name_string, mac_address,
@@ -525,13 +526,14 @@ void P2pClusterPcpHandler::BluetoothNameChangedHandler(
                 << ").";
         OnEndpointFound(
             client,
-            std::make_shared<BluetoothEndpoint>(BluetoothEndpoint{
-                {device_name.GetEndpointId(), device_name.GetEndpointInfo(),
-                 service_id, Medium::BLUETOOTH, device_name.GetWebRtcState()},
-                device,
-                mac_address,
-                device_identity,
-            }));
+            std::make_shared<DiscoveredEndpoint>(
+                device_name.GetEndpointId(), device_name.GetEndpointInfo(),
+                service_id, Medium::BLUETOOTH, device_name.GetWebRtcState(),
+                BluetoothEndpointInfo{
+                    .bluetooth_device = device,
+                    .mac_address = mac_address,
+                    .device_identity = device_identity,
+                }));
       });
 }
 
@@ -546,16 +548,20 @@ bool P2pClusterPcpHandler::RetireBluetoothEndpoints(
   std::vector<DiscoveredEndpoint> stale_endpoints;
   for (DiscoveredEndpoint* endpoint :
        GetDiscoveredEndpoints(Medium::BLUETOOTH)) {
-    auto* bluetooth_endpoint = static_cast<BluetoothEndpoint*>(endpoint);
-    const bool same_service = bluetooth_endpoint->service_id == service_id;
+    const auto* bluetooth_info =
+        std::get_if<BluetoothEndpointInfo>(&endpoint->medium_info);
+    if (bluetooth_info == nullptr) {
+      continue;
+    }
+    const bool same_service = endpoint->service_id == service_id;
     const bool matches_mac =
-        mac_address.IsSet() && bluetooth_endpoint->mac_address == mac_address;
+        mac_address.IsSet() && bluetooth_info->mac_address == mac_address;
     const bool has_compatible_mac =
-        !mac_address.IsSet() || !bluetooth_endpoint->mac_address.IsSet() ||
-        bluetooth_endpoint->mac_address == mac_address;
+        !mac_address.IsSet() || !bluetooth_info->mac_address.IsSet() ||
+        bluetooth_info->mac_address == mac_address;
     const bool matches_device =
         device_identity != 0 &&
-        bluetooth_endpoint->device_identity == device_identity &&
+        bluetooth_info->device_identity == device_identity &&
         has_compatible_mac;
     const bool should_retire =
         (same_service && (matches_mac || matches_device)) ||
@@ -593,7 +599,7 @@ void P2pClusterPcpHandler::BluetoothDeviceLostHandler(
 
   const MacAddress mac_address = device.GetAddress();
   const std::uintptr_t device_identity =
-      BluetoothEndpoint::GetDeviceIdentity(device);
+      BluetoothEndpointInfo::GetDeviceIdentity(device);
   std::string device_name_string =
       mac_address.IsSet() ? std::string() : device.GetName();
   RunOnPcpHandlerThread(
@@ -730,11 +736,10 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
                                       advertisement.GetEndpointId(), BLE);
         OnEndpointFound(
             client,
-            std::make_shared<BleEndpoint>(BleEndpoint{
-                {advertisement.GetEndpointId(), advertisement.GetEndpointInfo(),
-                 service_id, BLE, advertisement.GetWebRtcState()},
-                std::move(peripheral),
-            }));
+            std::make_shared<DiscoveredEndpoint>(
+                advertisement.GetEndpointId(), advertisement.GetEndpointInfo(),
+                service_id, BLE, advertisement.GetWebRtcState(),
+                BleEndpointInfo{.ble_peripheral = std::move(peripheral)}));
 
         // Make sure we can connect to this device via Classic Bluetooth.
         MacAddress remote_bluetooth_mac_address =
@@ -762,18 +767,15 @@ void P2pClusterPcpHandler::BlePeripheralDiscoveredHandler(
 
         OnEndpointFound(
             client,
-            std::make_shared<BluetoothEndpoint>(BluetoothEndpoint{
-                {
-                    advertisement.GetEndpointId(),
-                    advertisement.GetEndpointInfo(),
-                    service_id,
-                    BLUETOOTH,
-                    advertisement.GetWebRtcState(),
-                },
-                remote_bluetooth_device,
-                remote_bluetooth_mac_address,
-                BluetoothEndpoint::GetDeviceIdentity(remote_bluetooth_device),
-            }));
+            std::make_shared<DiscoveredEndpoint>(
+                advertisement.GetEndpointId(), advertisement.GetEndpointInfo(),
+                service_id, BLUETOOTH, advertisement.GetWebRtcState(),
+                BluetoothEndpointInfo{
+                    .bluetooth_device = remote_bluetooth_device,
+                    .mac_address = remote_bluetooth_mac_address,
+                    .device_identity = BluetoothEndpointInfo::GetDeviceIdentity(
+                        remote_bluetooth_device),
+                }));
       });
 }
 
@@ -967,16 +969,14 @@ void P2pClusterPcpHandler::AwdlServiceDiscoveredHandler(
         StopEndpointLostByMediumAlarm(client->GetClientId(),
                                       wifi_lan_service_info.GetEndpointId(),
                                       AWDL);
-        OnEndpointFound(client, std::make_shared<AwdlEndpoint>(AwdlEndpoint{
-                                    {
-                                        wifi_lan_service_info.GetEndpointId(),
-                                        wifi_lan_service_info.GetEndpointInfo(),
-                                        service_id,
-                                        AWDL,
-                                        wifi_lan_service_info.GetWebRtcState(),
-                                    },
-                                    service_info,
-                                }));
+        OnEndpointFound(client, std::make_shared<DiscoveredEndpoint>(
+                                    wifi_lan_service_info.GetEndpointId(),
+                                    wifi_lan_service_info.GetEndpointInfo(),
+                                    service_id, AWDL,
+                                    wifi_lan_service_info.GetWebRtcState(),
+                                    AwdlEndpointInfo{
+                                        .service_info = service_info,
+                                    }));
       });
 }
 
@@ -1088,17 +1088,14 @@ void P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler(
         StopEndpointLostByMediumAlarm(client->GetClientId(),
                                       wifi_lan_service_info.GetEndpointId(),
                                       WIFI_LAN);
-        OnEndpointFound(client,
-                        std::make_shared<WifiLanEndpoint>(WifiLanEndpoint{
-                            {
-                                wifi_lan_service_info.GetEndpointId(),
-                                wifi_lan_service_info.GetEndpointInfo(),
-                                service_id,
-                                WIFI_LAN,
-                                wifi_lan_service_info.GetWebRtcState(),
-                            },
-                            service_info,
-                        }));
+        OnEndpointFound(client, std::make_shared<DiscoveredEndpoint>(
+                                    wifi_lan_service_info.GetEndpointId(),
+                                    wifi_lan_service_info.GetEndpointInfo(),
+                                    service_id, WIFI_LAN,
+                                    wifi_lan_service_info.GetWebRtcState(),
+                                    WifiLanEndpointInfo{
+                                        .service_info = service_info,
+                                    }));
       });
 }
 
@@ -1321,59 +1318,32 @@ Status P2pClusterPcpHandler::InjectEndpointImpl(
   }
 }
 
-BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::ConnectImpl(
-    ClientProxy* client, BasePcpHandler::DiscoveredEndpoint* endpoint) {
+ConnectResult P2pClusterPcpHandler::ConnectImpl(
+    ClientProxy* client, DiscoveredEndpoint* endpoint) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
   if (!endpoint) {
-    return BasePcpHandler::ConnectImplResult{
+    return ConnectResult{
         .status = {Status::kError},
     };
   }
   switch (endpoint->medium) {
-    case BLUETOOTH: {
-      auto* bluetooth_endpoint = down_cast<BluetoothEndpoint*>(endpoint);
-      if (bluetooth_endpoint) {
-        return BluetoothConnectImpl(client, bluetooth_endpoint);
-      }
+    case BLUETOOTH:
+      return BluetoothConnectImpl(client, endpoint);
+    case BLE:
+      return BleConnectImpl(client, endpoint);
+    case WIFI_LAN:
+      return WifiLanConnectImpl(client, endpoint);
+    case WIFI_AWARE_R4:
+      return WifiAwareConnectImpl(client, endpoint);
+    case AWDL:
+      return AwdlConnectImpl(client, endpoint);
+    case WEB_RTC:
       break;
-    }
-    case BLE: {
-      auto* ble_endpoint = down_cast<BleEndpoint*>(endpoint);
-      if (ble_endpoint) {
-        return BleConnectImpl(client, ble_endpoint);
-      }
-
-      break;
-    }
-    case WIFI_LAN: {
-      auto* wifi_lan_endpoint = down_cast<WifiLanEndpoint*>(endpoint);
-      if (wifi_lan_endpoint) {
-        return WifiLanConnectImpl(client, wifi_lan_endpoint);
-      }
-      break;
-    }
-    case WIFI_AWARE_R4: {
-      auto* wifi_aware_endpoint = down_cast<WifiAwareEndpoint*>(endpoint);
-      if (wifi_aware_endpoint) {
-        return WifiAwareConnectImpl(client, wifi_aware_endpoint);
-      }
-      break;
-    }
-    case AWDL: {
-      auto* awdl_endpoint = down_cast<AwdlEndpoint*>(endpoint);
-      if (awdl_endpoint) {
-        return AwdlConnectImpl(client, awdl_endpoint);
-      }
-      break;
-    }
-    case WEB_RTC: {
-      break;
-    }
     default:
       break;
   }
 
-  return BasePcpHandler::ConnectImplResult{
+  return ConnectResult{
       .status = {Status::kError},
   };
 }
@@ -2203,12 +2173,19 @@ void P2pClusterPcpHandler::StartBluetoothDiscoveryWithPause(
   }
 }
 
-BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BluetoothConnectImpl(
-    ClientProxy* client, BluetoothEndpoint* endpoint) {
+ConnectResult P2pClusterPcpHandler::BluetoothConnectImpl(
+    ClientProxy* client, DiscoveredEndpoint* endpoint) {
+  auto* bluetooth_info =
+      std::get_if<BluetoothEndpointInfo>(&endpoint->medium_info);
+  if (bluetooth_info == nullptr) {
+    return ConnectResult{
+        .status = {Status::kError},
+    };
+  }
   VLOG(1) << "Client " << client->GetClientId()
           << " is attempting to connect to endpoint(id="
           << endpoint->endpoint_id << ") over Bluetooth Classic.";
-  BluetoothDevice& device = endpoint->bluetooth_device;
+  BluetoothDevice& device = bluetooth_info->bluetooth_device;
 
   std::shared_ptr<CancellationFlag> cancellation_flag =
       client->GetCancellationFlag(endpoint->endpoint_id);
@@ -2221,7 +2198,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BluetoothConnectImpl(
         << "In BluetoothConnectImpl(), failed to connect to Bluetooth device "
         << device.GetName() << " for endpoint(id=" << endpoint->endpoint_id
         << ").";
-    return BasePcpHandler::ConnectImplResult{
+    return ConnectResult{
         .status = {Status::kBluetoothError},
         .operation_result_code =
             bluetooth_channel_result.error().operation_result_code().value()};
@@ -2230,7 +2207,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BluetoothConnectImpl(
   VLOG(1) << "Client" << client->GetClientId()
           << " created Bluetooth endpoint channel to endpoint(id="
           << endpoint->endpoint_id << ").";
-  return BasePcpHandler::ConnectImplResult{
+  return ConnectResult{
       .medium = BLUETOOTH,
       .status = {Status::kSuccess},
       .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -2551,11 +2528,17 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(
   return {Error(ble_result.error().operation_result_code().value())};
 }
 
-BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
-    ClientProxy* client, BleEndpoint* endpoint) {
+ConnectResult P2pClusterPcpHandler::BleConnectImpl(
+    ClientProxy* client, DiscoveredEndpoint* endpoint) {
+  auto* ble_info = std::get_if<BleEndpointInfo>(&endpoint->medium_info);
+  if (ble_info == nullptr) {
+    return ConnectResult{
+        .status = {Status::kError},
+    };
+  }
   bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
-  BlePeripheral& peripheral = endpoint->ble_peripheral;
+  BlePeripheral& peripheral = ble_info->ble_peripheral;
 
   VLOG(1) << "Client " << client->GetClientId()
           << " is attempting to connect to (" << peripheral.ToReadableString()
@@ -2579,7 +2562,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
         auto channel = std::make_unique<BleL2capEndpointChannel>(
             endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
             std::move(ble_l2cap_socket_result.value()));
-        return BasePcpHandler::ConnectImplResult{
+        return ConnectResult{
             .medium = BLE,
             .status = {Status::kSuccess},
             .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -2602,7 +2585,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
         auto channel = std::make_unique<BleL2capEndpointChannel>(
             endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
             ble_l2cap_socket_result.value());
-        return BasePcpHandler::ConnectImplResult{
+        return ConnectResult{
             .medium = BLE,
             .status = {Status::kSuccess},
             .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -2626,7 +2609,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
       LOG(ERROR) << "In BleConnectImpl(), failed to connect to BLE device "
                  << absl::BytesToHexString(peripheral.GetId().data())
                  << " for endpoint(id=" << endpoint->endpoint_id << ").";
-      return BasePcpHandler::ConnectImplResult{
+      return ConnectResult{
           .status = {Status::kBleError},
           .operation_result_code =
               ble_socket_result.error().operation_result_code().value(),
@@ -2642,7 +2625,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
       LOG(ERROR) << "In BleConnectImpl(), failed to connect to BLE device "
                  << absl::BytesToHexString(peripheral.GetId().data())
                  << " for endpoint(id=" << endpoint->endpoint_id << ").";
-      return BasePcpHandler::ConnectImplResult{
+      return ConnectResult{
           .status = {Status::kBleError},
           .operation_result_code =
               ble_socket_result.error().operation_result_code().value(),
@@ -2653,7 +2636,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::BleConnectImpl(
         ble_socket_result.value());
   }
 
-  return BasePcpHandler::ConnectImplResult{
+  return ConnectResult{
       .medium = BLE,
       .status = {Status::kSuccess},
       .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -2885,8 +2868,14 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanDiscovery(
   }
 }
 
-BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::AwdlConnectImpl(
-    ClientProxy* client, AwdlEndpoint* endpoint) {
+ConnectResult P2pClusterPcpHandler::AwdlConnectImpl(
+    ClientProxy* client, DiscoveredEndpoint* endpoint) {
+  const auto* awdl_info = std::get_if<AwdlEndpointInfo>(&endpoint->medium_info);
+  if (awdl_info == nullptr) {
+    return ConnectResult{
+        .status = {Status::kError},
+    };
+  }
   LOG(INFO) << "Client " << client->GetClientId()
             << " is attempting to connect to endpoint(id="
             << endpoint->endpoint_id << ") over Awdl.";
@@ -2895,12 +2884,12 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::AwdlConnectImpl(
   ErrorOr<std::unique_ptr<EndpointChannel>> channel_result =
       awdl_medium_.Connect(endpoint->service_id,
                            /*channel_name=*/endpoint->endpoint_id,
-                           endpoint->service_info, cancellation_flag.get());
+                           awdl_info->service_info, cancellation_flag.get());
   if (channel_result.has_error()) {
     LOG(ERROR) << "In AwdlConnectImpl(), failed to connect to service "
-               << endpoint->service_info.GetServiceName()
+               << awdl_info->service_info.GetServiceName()
                << " for endpoint(id=" << endpoint->endpoint_id << ").";
-    return BasePcpHandler::ConnectImplResult{
+    return ConnectResult{
         .status = {Status::kWifiLanError},
         .operation_result_code =
             channel_result.error().operation_result_code().value(),
@@ -2909,7 +2898,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::AwdlConnectImpl(
   LOG(INFO) << "Client " << client->GetClientId()
             << " created Awdl endpoint channel to endpoint(id="
             << endpoint->endpoint_id << ").";
-  return BasePcpHandler::ConnectImplResult{
+  return ConnectResult{
       .medium = AWDL,
       .status = {Status::kSuccess},
       .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -2957,12 +2946,11 @@ void P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler(
                 WIFI_AWARE_R4);
             OnEndpointFound(
                 client,
-                std::make_shared<WifiAwareEndpoint>(WifiAwareEndpoint{
-                    {wifi_aware_service_info.GetEndpointId(),
-                     wifi_aware_service_info.GetEndpointInfo(), service_id,
-                     WIFI_AWARE_R4, wifi_aware_service_info.GetWebRtcState()},
-                    service_info,
-                }));
+                std::make_shared<DiscoveredEndpoint>(
+                    wifi_aware_service_info.GetEndpointId(),
+                    wifi_aware_service_info.GetEndpointInfo(), service_id,
+                    WIFI_AWARE_R4, wifi_aware_service_info.GetWebRtcState(),
+                    WifiAwareEndpointInfo{.service_info = service_info}));
           });
 }
 
@@ -3108,21 +3096,28 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareDiscovery(
   }
 }
 
-BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::WifiAwareConnectImpl(
-    ClientProxy* client, WifiAwareEndpoint* endpoint) {
+ConnectResult P2pClusterPcpHandler::WifiAwareConnectImpl(
+    ClientProxy* client, DiscoveredEndpoint* endpoint) {
+  const auto* wifi_aware_info =
+      std::get_if<WifiAwareEndpointInfo>(&endpoint->medium_info);
+  if (wifi_aware_info == nullptr) {
+    return ConnectResult{
+        .status = {Status::kError},
+    };
+  }
   LOG(INFO) << "Client " << client->GetClientId()
             << " is attempting to connect to endpoint(id="
             << endpoint->endpoint_id << ") over WifiAware.";
   ErrorOr<std::unique_ptr<EndpointChannel>> channel_result =
       wifi_aware_medium_.Connect(
           endpoint->service_id, /*channel_name=*/endpoint->endpoint_id,
-          endpoint->service_info,
+          wifi_aware_info->service_info,
           client->GetCancellationFlag(endpoint->endpoint_id).get());
   if (channel_result.has_error()) {
     LOG(ERROR) << "In WifiAwareConnectImpl(), failed to connect to service "
-               << endpoint->service_info.GetServiceName()
+               << wifi_aware_info->service_info.GetServiceName()
                << " for endpoint(id=" << endpoint->endpoint_id << ").";
-    return BasePcpHandler::ConnectImplResult{
+    return ConnectResult{
         .status = {Status::kWifiAwareError},
         .operation_result_code =
             channel_result.error().operation_result_code().value_or(
@@ -3132,7 +3127,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::WifiAwareConnectImpl(
   LOG(INFO) << "Client " << client->GetClientId()
             << " created WifiAware endpoint channel to endpoint(id="
             << endpoint->endpoint_id << ").";
-  return BasePcpHandler::ConnectImplResult{
+  return ConnectResult{
       .medium = WIFI_AWARE_R4,
       .status = {Status::kSuccess},
       .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -3140,20 +3135,28 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::WifiAwareConnectImpl(
   };
 }
 
-BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::WifiLanConnectImpl(
-    ClientProxy* client, WifiLanEndpoint* endpoint) {
+ConnectResult P2pClusterPcpHandler::WifiLanConnectImpl(
+    ClientProxy* client, DiscoveredEndpoint* endpoint) {
+  const auto* wifi_lan_info =
+      std::get_if<WifiLanEndpointInfo>(&endpoint->medium_info);
+  if (wifi_lan_info == nullptr) {
+    return ConnectResult{
+        .status = {Status::kError},
+    };
+  }
   LOG(INFO) << "Client " << client->GetClientId()
             << " is attempting to connect to endpoint(id="
             << endpoint->endpoint_id << ") over WifiLan.";
   std::shared_ptr<CancellationFlag> cancellation_flag =
       client->GetCancellationFlag(endpoint->endpoint_id);
   ErrorOr<WifiLanSocket> socket_result = wifi_lan_medium_.Connect(
-      endpoint->service_id, endpoint->service_info, cancellation_flag.get());
+      endpoint->service_id, wifi_lan_info->service_info,
+      cancellation_flag.get());
   if (socket_result.has_error()) {
     LOG(ERROR) << "In WifiLanConnectImpl(), failed to connect to service "
-               << endpoint->service_info.GetServiceName()
+               << wifi_lan_info->service_info.GetServiceName()
                << " for endpoint(id=" << endpoint->endpoint_id << ").";
-    return BasePcpHandler::ConnectImplResult{
+    return ConnectResult{
         .status = {Status::kWifiLanError},
         .operation_result_code =
             socket_result.error().operation_result_code().value(),
@@ -3169,7 +3172,7 @@ BasePcpHandler::ConnectImplResult P2pClusterPcpHandler::WifiLanConnectImpl(
   LOG(INFO) << "Client " << client->GetClientId()
             << " created WifiLan endpoint channel to endpoint(id="
             << endpoint->endpoint_id << ").";
-  return BasePcpHandler::ConnectImplResult{
+  return ConnectResult{
       .medium = WIFI_LAN,
       .status = {Status::kSuccess},
       .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
@@ -3253,15 +3256,15 @@ Status P2pClusterPcpHandler::InjectBleEndpoint(
       "p2p-bt-device-discovered",
       [this, client, service_id, metadata, ble_peripheral = *ble_peripheral]()
           RUN_ON_PCP_HANDLER_THREAD() {
-            OnEndpointFound(client,
-                            std::make_shared<BleEndpoint>(BleEndpoint{
-                                {metadata.endpoint_id, metadata.endpoint_info,
-                                 service_id, BLE, WebRtcState::kUndefined},
-                                ble_peripheral}));
+            OnEndpointFound(
+                client,
+                std::make_shared<DiscoveredEndpoint>(
+                    metadata.endpoint_id, metadata.endpoint_info, service_id,
+                    BLE, WebRtcState::kUndefined,
+                    BleEndpointInfo{.ble_peripheral = ble_peripheral}));
           });
 
   return {Status::kSuccess};
 }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections

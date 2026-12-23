@@ -27,6 +27,21 @@ cc_library(
 )
 
 cc_library(
+    name = "pcp_medium_types",
+    hdrs = ["pcp_medium_types.h"],
+    visibility = ["//connections:__subpackages__"],
+    deps = [
+        ":endpoint_channel",
+        ":types",
+        "//connections:core_types",
+        "//internal/platform:base",
+        "//internal/platform:comm",
+        "//internal/platform:mac_address",
+        "//proto:connections_enums_cc_proto",
+    ],
+)
+
+cc_library(
     name = "ble_advertisement",
     srcs = [
         "ble_advertisement.cc",
@@ -321,6 +336,7 @@ cc_library(
         ":endpoint_manager",
         ":offline_frames",
         ":payload_manager_internal",
+        ":pcp_medium_types",
         ":service_id_constants",
         ":types",
         "//connections:core_types",
@@ -502,6 +518,7 @@ cc_test(
         ":internal",
         ":internal_test",
         ":offline_frames",
+        ":pcp_medium_types",
         ":types",
         "//connections:core_types",
         "//connections/implementation/analytics",

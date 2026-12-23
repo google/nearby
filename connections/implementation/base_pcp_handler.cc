@@ -57,6 +57,7 @@
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/listeners.h"
 #include "connections/medium_selector.h"
@@ -1052,7 +1053,7 @@ Status BasePcpHandler::RequestConnection(
 
     auto discovered_endpoints = GetDiscoveredEndpoints(endpoint_id);
     std::unique_ptr<EndpointChannel> channel;
-    ConnectImplResult connect_impl_result;
+    ConnectResult connect_impl_result;
     DiscoveredEndpoint* connected_endpoint = nullptr;
 
     for (auto connect_endpoint : discovered_endpoints) {
@@ -1208,7 +1209,7 @@ Status BasePcpHandler::RequestConnectionV3(
 
     auto discovered_endpoints = GetDiscoveredEndpoints(endpoint_id);
     std::unique_ptr<EndpointChannel> channel;
-    ConnectImplResult connect_impl_result;
+    ConnectResult connect_impl_result;
     DiscoveredEndpoint* connected_endpoint = nullptr;
 
     for (auto connect_endpoint : discovered_endpoints) {
@@ -1454,9 +1455,9 @@ bool BasePcpHandler::HasDiscoveredEndpoint(absl::string_view endpoint_id) {
   return discovered_endpoints_.contains(endpoint_id);
 }
 
-std::vector<BasePcpHandler::DiscoveredEndpoint*>
+std::vector<DiscoveredEndpoint*>
 BasePcpHandler::GetDiscoveredEndpoints(const std::string& endpoint_id) {
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> result;
+  std::vector<DiscoveredEndpoint*> result;
   absl::MutexLock lock(discovered_endpoint_mutex_);
   auto it = discovered_endpoints_.equal_range(endpoint_id);
   for (auto item = it.first; item != it.second; item++) {
@@ -1470,10 +1471,10 @@ BasePcpHandler::GetDiscoveredEndpoints(const std::string& endpoint_id) {
   return result;
 }
 
-std::vector<BasePcpHandler::DiscoveredEndpoint*>
+std::vector<DiscoveredEndpoint*>
 BasePcpHandler::GetDiscoveredEndpoints(
     location::nearby::proto::connections::Medium medium) {
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> result;
+  std::vector<DiscoveredEndpoint*> result;
   absl::MutexLock lock(discovered_endpoint_mutex_);
   for (const auto& item : discovered_endpoints_) {
     if (item.second->medium == medium) {
@@ -1954,7 +1955,7 @@ void BasePcpHandler::OnEndpointFound(
 }
 
 void BasePcpHandler::OnEndpointLost(
-    ClientProxy* client, const BasePcpHandler::DiscoveredEndpoint& endpoint) {
+    ClientProxy* client, const DiscoveredEndpoint& endpoint) {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   // Look up the DiscoveredEndpoint we have in our cache.
   LOG(INFO) << "OnEndpointLost: id=" << endpoint.endpoint_id << " on medium="
@@ -2002,7 +2003,7 @@ void BasePcpHandler::OnInstantLost(ClientProxy* client,
                                    const ByteArray& endpoint_info) {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   LOG(INFO) << "OnInstantLost: id=" << endpoint_id;
-  std::vector<BasePcpHandler::DiscoveredEndpoint*> discovered_endpoints =
+  std::vector<DiscoveredEndpoint*> discovered_endpoints =
       GetDiscoveredEndpoints(endpoint_id);
   if (discovered_endpoints.empty()) {
     return;
@@ -2082,8 +2083,8 @@ bool BasePcpHandler::NeedsToTurnOffDiscoveryMedium(
 }
 
 bool BasePcpHandler::IsPreferred(
-    const BasePcpHandler::DiscoveredEndpoint& new_endpoint,
-    const BasePcpHandler::DiscoveredEndpoint& old_endpoint) {
+    const DiscoveredEndpoint& new_endpoint,
+    const DiscoveredEndpoint& old_endpoint) {
   std::vector<location::nearby::proto::connections::Medium> mediums =
       GetConnectionMediumsByPriority();
   // Make sure the comparator is irreflexive, so we have a strict weak ordering.
@@ -2477,14 +2478,15 @@ bool BasePcpHandler::AppendRemoteBluetoothMacAddressEndpoint(
     return false;
   }
 
-  auto bluetooth_endpoint =
-      std::make_shared<BluetoothEndpoint>(BluetoothEndpoint{
-          {endpoint_id, endpoint->endpoint_info, endpoint->service_id,
-           location::nearby::proto::connections::Medium::BLUETOOTH,
-           WebRtcState::kUnconnectable},
-          remote_bluetooth_device,
-          remote_bluetooth_mac_address,
-          BluetoothEndpoint::GetDeviceIdentity(remote_bluetooth_device),
+  auto bluetooth_endpoint = std::make_shared<DiscoveredEndpoint>(
+      endpoint_id, endpoint->endpoint_info, endpoint->service_id,
+      location::nearby::proto::connections::Medium::BLUETOOTH,
+      WebRtcState::kUnconnectable,
+      BluetoothEndpointInfo{
+          .bluetooth_device = remote_bluetooth_device,
+          .mac_address = remote_bluetooth_mac_address,
+          .device_identity = BluetoothEndpointInfo::GetDeviceIdentity(
+              remote_bluetooth_device),
       });
 
   discovered_endpoints_.emplace(endpoint_id, std::move(bluetooth_endpoint));
@@ -2512,11 +2514,10 @@ bool BasePcpHandler::AppendWebRTCEndpoint(
   }
   if (!should_connect_web_rtc) return false;
 
-  auto webrtc_endpoint = std::make_shared<WebRtcEndpoint>(WebRtcEndpoint{
-      {endpoint_id, endpoint->endpoint_info, endpoint->service_id,
-       location::nearby::proto::connections::Medium::WEB_RTC,
-       WebRtcState::kConnectable},
-  });
+  auto webrtc_endpoint = std::make_shared<DiscoveredEndpoint>(
+      endpoint_id, endpoint->endpoint_info, endpoint->service_id,
+      location::nearby::proto::connections::Medium::WEB_RTC,
+      WebRtcState::kConnectable, WebRtcEndpointInfo{});
 
   discovered_endpoints_.emplace(endpoint_id, std::move(webrtc_endpoint));
   return true;

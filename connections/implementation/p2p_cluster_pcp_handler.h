@@ -46,6 +46,7 @@
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
 #include "connections/implementation/mediums/wifi_lan.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/medium_selector.h"
@@ -63,8 +64,7 @@
 #include "internal/platform/wifi_aware_service_info.h"
 #include "internal/platform/wifi_lan.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Concrete implementation of the PCPHandler for the P2P_CLUSTER PCP. This PCP
 // is reserved for mediums that can connect to multiple devices simultaneously
@@ -116,8 +116,8 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
-  BasePcpHandler::ConnectImplResult ConnectImpl(
-      ClientProxy* client, BasePcpHandler::DiscoveredEndpoint* endpoint)
+  ConnectResult ConnectImpl(
+      ClientProxy* client, DiscoveredEndpoint* endpoint)
       RUN_ON_PCP_HANDLER_THREAD() override;
 
   // @PCPHandlerThread
@@ -238,8 +238,8 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       std::vector<nearby::analytics::OperationResultWithMedium>&
           operation_result_with_mediums,
       int update_index);
-  BasePcpHandler::ConnectImplResult BluetoothConnectImpl(
-      ClientProxy* client, BluetoothEndpoint* endpoint);
+  ConnectResult BluetoothConnectImpl(
+      ClientProxy* client, DiscoveredEndpoint* endpoint);
 
   // Ble
   bool IsRecognizedBleEndpoint(absl::string_view service_id,
@@ -280,8 +280,8 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   ErrorOr<location::nearby::proto::connections::Medium> StartBleScanning(
       ClientProxy* client, const std::string& service_id,
       const DiscoveryOptions& discovery_options);
-  BasePcpHandler::ConnectImplResult BleConnectImpl(ClientProxy* client,
-                                                   BleEndpoint* endpoint);
+  ConnectResult BleConnectImpl(
+      ClientProxy* client, DiscoveredEndpoint* endpoint);
   // Awdl
   void AwdlServiceDiscoveredHandler(ClientProxy* client,
                                     NsdServiceInfo service_info,
@@ -292,8 +292,8 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                      NearbyDevice::Type device_type,
                                      const std::string& service_id,
                                      std::unique_ptr<EndpointChannel> channel);
-  BasePcpHandler::ConnectImplResult AwdlConnectImpl(ClientProxy* client,
-                                                    AwdlEndpoint* endpoint);
+  ConnectResult AwdlConnectImpl(
+      ClientProxy* client, DiscoveredEndpoint* endpoint);
   ErrorOr<location::nearby::proto::connections::Medium> StartAwdlAdvertising(
       ClientProxy* client, const std::string& service_id,
       const std::string& local_endpoint_id,
@@ -318,8 +318,8 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                             WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiAwareDiscovery(
       ClientProxy* client, absl::string_view service_id);
-  BasePcpHandler::ConnectImplResult WifiAwareConnectImpl(
-      ClientProxy* client, WifiAwareEndpoint* endpoint);
+  ConnectResult WifiAwareConnectImpl(
+      ClientProxy* client, DiscoveredEndpoint* endpoint);
 
   // WifiLan
   bool IsRecognizedWifiServiceEndpoint(
@@ -342,8 +342,8 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       const ByteArray& local_endpoint_info, WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanDiscovery(
       ClientProxy* client, const std::string& service_id);
-  BasePcpHandler::ConnectImplResult WifiLanConnectImpl(
-      ClientProxy* client, WifiLanEndpoint* endpoint);
+  ConnectResult WifiLanConnectImpl(
+      ClientProxy* client, DiscoveredEndpoint* endpoint);
 
   // Endpoints injection.
   Status InjectBluetoothEndpoint(ClientProxy* client,
@@ -382,7 +382,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       discovering_clients_by_service_id_ ABSL_GUARDED_BY(GetPcpHandlerThread());
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_P2P_CLUSTER_PCP_HANDLER_H_
