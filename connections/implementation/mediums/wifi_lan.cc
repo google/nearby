@@ -21,6 +21,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/strings/escaping.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
@@ -28,6 +29,7 @@
 #include "connections/implementation/mediums/wifi_lan_bwu_handler.h"
 #include "connections/implementation/mediums/wifi_lan_endpoint_channel.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
@@ -365,6 +367,83 @@ bool WifiLan::IsAcceptingConnections(const std::string& service_id) {
 
 bool WifiLan::IsAcceptingConnectionsLocked(const std::string& service_id) {
   return server_sockets_.find(service_id) != server_sockets_.end();
+}
+
+ErrorOr<location::nearby::proto::connections::Medium>
+WifiLan::StartPcpAdvertising(ClientProxy& client,
+                             const PcpAdvertisingParams& params,
+                             IncomingConnectionCallback on_incoming) {
+  LOG(INFO) << "WifiLan::StartPcpAdvertising: service=" << params.service_id
+            << ": start";
+  const ByteArray service_id_hash = Utils::Sha256Hash(
+      params.service_id, WifiLanServiceInfo::kServiceIdHashLength);
+  WifiLanServiceInfo service_info{WifiLanServiceInfo::Version::kV1,
+                                  params.pcp,
+                                  params.local_endpoint_id,
+                                  service_id_hash,
+                                  params.local_endpoint_info,
+                                  ByteArray{},
+                                  params.web_rtc_state};
+  NsdServiceInfo nsd_service_info(service_info);
+  if (!nsd_service_info.IsValid()) {
+    LOG(WARNING) << "In WifiLan::StartPcpAdvertising("
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "), client=" << client.GetClientId()
+                 << " failed to generate WifiLanServiceInfo {version="
+                 << static_cast<int>(WifiLanServiceInfo::Version::kV1)
+                 << ", pcp=" << static_cast<int>(params.pcp)
+                 << ", endpoint_id=" << params.local_endpoint_id
+                 << ", service_id_hash="
+                 << absl::BytesToHexString(service_id_hash.AsStringView())
+                 << ", endpoint_info="
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "}.";
+    return {
+        Error(OperationResultCode::NEARBY_WIFI_LAN_ADVERTISE_TO_BYTES_FAILURE)};
+  }
+  LOG(INFO) << "In WifiLan::StartPcpAdvertising("
+            << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+            << "), client=" << client.GetClientId()
+            << " generated WifiLanServiceInfo "
+            << nsd_service_info.GetServiceName()
+            << " with service_id=" << params.service_id;
+
+  ErrorOr<bool> wifi_lan_result = StartAdvertising(
+      params.service_id, nsd_service_info,
+      [client_ptr = &client, local_endpoint_id = params.local_endpoint_id,
+       device_type = params.device_type,
+       on_incoming = std::move(on_incoming)](
+          const std::string& service_id, WifiLanSocket socket) mutable {
+        auto channel = std::make_unique<WifiLanEndpointChannel>(
+            service_id, /*channel_name=*/local_endpoint_id, socket);
+        ByteArray remote_service_name_byte{local_endpoint_id};
+        on_incoming(client_ptr, std::move(remote_service_name_byte),
+                    std::move(channel),
+                    location::nearby::proto::connections::Medium::WIFI_LAN,
+                    device_type);
+      });
+  if (wifi_lan_result.has_error()) {
+    LOG(WARNING) << "In WifiLan::StartPcpAdvertising("
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "), client=" << client.GetClientId()
+                 << " couldn't advertise with WifiLanServiceInfo "
+                 << nsd_service_info.GetServiceName();
+    return {Error(wifi_lan_result.error().operation_result_code().value())};
+  }
+  VLOG(1) << "In WifiLan::StartPcpAdvertising("
+          << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+          << "), client=" << client.GetClientId()
+          << " advertised with WifiLanServiceInfo "
+          << nsd_service_info.GetServiceName();
+  return {location::nearby::proto::connections::Medium::WIFI_LAN};
+}
+
+void WifiLan::StopPcpAdvertising(ClientProxy& client) {
+  StopAdvertising(client.GetAdvertisingServiceId());
+  StopAcceptingConnections(client.GetAdvertisingServiceId());
 }
 
 ConnectResult WifiLan::ConnectToEndpoint(ClientProxy& client,

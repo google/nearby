@@ -27,7 +27,17 @@ cc_library(
     deps = select({
         "@platforms//os:windows": [":awdl_stub"],
         "//conditions:default": [":awdl_internal"],
-    }),
+    }) + [
+        "//connections/implementation:bwu_handler",
+        "//connections/implementation:endpoint_channel",
+        "//connections/implementation:pcp_medium",
+        "//internal/platform:base",
+        "//internal/platform:cancellation_flag",
+        "//internal/platform:comm",
+        "//internal/platform/implementation:comm",
+        "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/functional:any_invocable",
+    ],
 )
 
 cc_library(
@@ -88,8 +98,11 @@ cc_library(
         "//connections/implementation:offline_frames",
         "//connections/implementation:pcp_medium_types",
         "//connections/implementation:service_id_constants",
+        "//connections/implementation:wifi_lan_service_info",
+        "//connections/implementation/flags:connections_flags",
         "//connections/implementation/mediums:utils",
         "//internal/base:masker",
+        "//internal/flags:nearby_flags",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform:comm",
@@ -124,7 +137,11 @@ cc_test(
         "//connections/implementation:client_proxy",
         "//connections/implementation:pcp_medium_types",
         "//connections/implementation:types",
+        "//connections/implementation/flags:connections_flags",
+        "//internal/flags:nearby_flags",
+        "//internal/interop:device",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/synchronization",
     ] + select({
         "@platforms//os:windows": [":awdl_stub"],

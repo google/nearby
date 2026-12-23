@@ -34,10 +34,12 @@ cc_library(
         ":endpoint_channel",
         ":types",
         "//connections:core_types",
+        "//internal/interop:device",
         "//internal/platform:base",
         "//internal/platform:comm",
         "//internal/platform:mac_address",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/functional:any_invocable",
     ],
 )
 
@@ -49,7 +51,38 @@ cc_library(
         ":client_proxy",
         ":pcp_medium_types",
         "//connections:core_types",
+        "//internal/platform:base",
         "//proto:connections_enums_cc_proto",
+    ],
+)
+
+cc_library(
+    name = "bluetooth_device_name",
+    srcs = ["bluetooth_device_name.cc"],
+    hdrs = ["bluetooth_device_name.h"],
+    visibility = ["//connections:__subpackages__"],
+    deps = [
+        ":types",
+        "//internal/platform:base",
+        "//internal/platform:logging",
+        "//internal/platform:util",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+cc_library(
+    name = "wifi_lan_service_info",
+    srcs = ["wifi_lan_service_info.cc"],
+    hdrs = ["wifi_lan_service_info.h"],
+    visibility = ["//connections:__subpackages__"],
+    deps = [
+        ":types",
+        "//internal/platform:base",
+        "//internal/platform:logging",
+        "//internal/platform:util",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
 
@@ -295,7 +328,6 @@ cc_library(
     name = "internal",
     srcs = [
         "base_pcp_handler.cc",
-        "bluetooth_device_name.cc",
         "bwu_manager.cc",
         "connections_authentication_transport.cc",
         "encryption_runner.cc",
@@ -307,11 +339,9 @@ cc_library(
         "payload_manager.cc",
         "pcp_manager.cc",
         "service_controller_router.cc",
-        "wifi_lan_service_info.cc",
     ],
     hdrs = [
         "base_pcp_handler.h",
-        "bluetooth_device_name.h",
         "bwu_manager.h",
         "connections_authentication_transport.h",
         "encryption_runner.h",
@@ -325,7 +355,6 @@ cc_library(
         "pcp_manager.h",
         "service_controller.h",
         "service_controller_router.h",
-        "wifi_lan_service_info.h",
     ],
     copts = [
         "-DCORE_ADAPTER_DLL",
@@ -342,6 +371,7 @@ cc_library(
     ],
     deps = [
         ":ble_advertisement",
+        ":bluetooth_device_name",
         ":bwu_handler",
         ":client_proxy",
         ":endpoint_channel",
@@ -351,6 +381,7 @@ cc_library(
         ":pcp_medium_types",
         ":service_id_constants",
         ":types",
+        ":wifi_lan_service_info",
         "//connections:core_types",
         "//connections/implementation/analytics",
         "//connections/implementation/flags:connections_flags",
@@ -377,7 +408,6 @@ cc_library(
         "//internal/platform:mac_address",
         "//internal/platform:thread_timer",
         "//internal/platform:types",
-        "//internal/platform:util",
         "//internal/platform/implementation:comm",
         "//internal/platform/implementation:platform",
         "//internal/platform/implementation:types",
@@ -522,6 +552,7 @@ cc_test(
     ],
     shard_count = 8,
     deps = [
+        ":bluetooth_device_name",
         ":client_proxy",
         ":endpoint_channel",
         ":endpoint_manager",
@@ -575,8 +606,9 @@ cc_test(
     ],
     deps = [
         ":ble_advertisement",
-        ":internal",
+        ":bluetooth_device_name",
         ":types",
+        ":wifi_lan_service_info",
         "//internal/platform:base",
         "//internal/platform:mac_address",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
@@ -870,6 +902,7 @@ cc_test(
         "injected_bluetooth_device_store_test.cc",
     ],
     deps = [
+        ":bluetooth_device_name",
         ":internal",
         ":types",
         "//internal/platform:base",

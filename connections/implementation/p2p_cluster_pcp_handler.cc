@@ -183,14 +183,22 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
   std::vector<OperationResultWithMedium> operation_result_with_mediums;
 
   WebRtcState web_rtc_state{WebRtcState::kUnconnectable};
+  PcpAdvertisingParams advertising_params{
+      .service_id = service_id,
+      .local_endpoint_id = local_endpoint_id,
+      .local_endpoint_info = local_endpoint_info,
+      .pcp = GetPcp(),
+      .advertising_options = advertising_options,
+      .web_rtc_state = web_rtc_state,
+      .device_type = NearbyDevice::Type::kConnectionsDevice,
+  };
 
   // AWDL
-  if (advertising_options.allowed.awdl &&
-      NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
-    ErrorOr<Medium> awdl_result =
-        StartAwdlAdvertising(client, service_id, local_endpoint_id,
-                             local_endpoint_info, web_rtc_state);
+  if (advertising_options.allowed.awdl && awdl_medium_.IsPcpEnabled()) {
+    ErrorOr<Medium> awdl_result = awdl_medium_.StartPcpAdvertising(
+        *client, advertising_params,
+        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                         this));
 
     Medium awdl_medium = UNKNOWN_MEDIUM;
     if (awdl_result.has_value()) {
@@ -210,9 +218,10 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
 
   // WifiLan
   if (advertising_options.allowed.wifi_lan) {
-    ErrorOr<Medium> wifi_lan_result =
-        StartWifiLanAdvertising(client, service_id, local_endpoint_id,
-                                local_endpoint_info, web_rtc_state);
+    ErrorOr<Medium> wifi_lan_result = wifi_lan_medium_.StartPcpAdvertising(
+        *client, advertising_params,
+        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                         this));
     Medium wifi_lan_medium = UNKNOWN_MEDIUM;
     if (wifi_lan_result.has_value()) {
       wifi_lan_medium = wifi_lan_result.value();
@@ -351,8 +360,7 @@ Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
               << bluetooth_classic_advertiser_client_id_;
   }
 
-  wifi_lan_medium_.StopAdvertising(client->GetAdvertisingServiceId());
-  wifi_lan_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
+  wifi_lan_medium_.StopPcpAdvertising(*client);
 
   bluetooth_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
   ble_medium_.StopAdvertising(client->GetAdvertisingServiceId());
@@ -371,11 +379,7 @@ Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
         client->GetAdvertisingServiceId());
   }
 
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
-    awdl_medium_.StopAdvertising(client->GetAdvertisingServiceId());
-    awdl_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
-  }
+  awdl_medium_.StopPcpAdvertising(*client);
 
   return {Status::kSuccess};
 }
@@ -1610,6 +1614,15 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
                      kFixWifiLanServiceInfoSerialization)
                  ? WebRtcState::kUnconnectable
                  : WebRtcState::kUndefined);
+  PcpAdvertisingParams advertising_params{
+      .service_id = std::string(service_id),
+      .local_endpoint_id = std::string(local_endpoint_id),
+      .local_endpoint_info = ByteArray(std::string(local_endpoint_info)),
+      .pcp = GetPcp(),
+      .advertising_options = advertising_options,
+      .web_rtc_state = web_rtc_state,
+      .device_type = NearbyDevice::Type::kConnectionsDevice,
+  };
   // ble
   auto new_mediums = advertising_options.allowed;
   auto old_mediums = old_options.allowed;
@@ -1640,18 +1653,18 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
     }
   }
   // awdl
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
-      new_mediums.awdl && !advertising_options.low_power) {
+  if (awdl_medium_.IsPcpEnabled() && new_mediums.awdl &&
+      !advertising_options.low_power) {
     if (old_mediums.awdl && !needs_restart) {
       restarted_mediums.push_back(AWDL);
       operation_result_with_mediums.push_back(
           GetOperationResultWithMediumByResultCode(
               client, AWDL, update_index, OperationResultCode::DETAIL_SUCCESS));
     } else {
-      ErrorOr<Medium> awdl_result = StartAwdlAdvertising(
-          client, std::string(service_id), std::string(local_endpoint_id),
-          ByteArray(std::string(local_endpoint_info)), web_rtc_state);
+      ErrorOr<Medium> awdl_result = awdl_medium_.StartPcpAdvertising(
+          *client, advertising_params,
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                           this));
       if (awdl_result.has_value() && awdl_result.value() != UNKNOWN_MEDIUM) {
         restarted_mediums.push_back(AWDL);
       } else {
@@ -1674,9 +1687,10 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
               client, WIFI_LAN, update_index,
               OperationResultCode::DETAIL_SUCCESS));
     } else {
-      ErrorOr<Medium> wifi_lan_result = StartWifiLanAdvertising(
-          client, std::string(service_id), std::string(local_endpoint_id),
-          ByteArray(std::string(local_endpoint_info)), web_rtc_state);
+      ErrorOr<Medium> wifi_lan_result = wifi_lan_medium_.StartPcpAdvertising(
+          *client, advertising_params,
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                           this));
       if (wifi_lan_result.has_value() &&
           wifi_lan_result.value() != UNKNOWN_MEDIUM) {
         restarted_mediums.push_back(WIFI_LAN);
@@ -2485,17 +2499,18 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(
   return {Error(ble_result.error().operation_result_code().value())};
 }
 
-void P2pClusterPcpHandler::AwdlConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type,
-    const std::string& service_id, std::unique_ptr<EndpointChannel> channel) {
+void P2pClusterPcpHandler::OnMediumIncomingConnection(
+    ClientProxy* client, ByteArray remote_endpoint_info,
+    std::unique_ptr<EndpointChannel> channel, Medium medium,
+    NearbyDevice::Type device_type) {
   RunOnPcpHandlerThread(
-      "p2p-awdl-on-incoming-connection",
-      [this, client, service_id, device_type, channel = std::move(channel)]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            ByteArray remote_service_name_byte{channel->GetName()};
-            OnIncomingConnection(client, remote_service_name_byte,
-                                 std::move(channel), AWDL, device_type);
-          });
+      "p2p-on-incoming-connection",
+      [this, client, remote_endpoint_info = std::move(remote_endpoint_info),
+       channel = std::move(channel), medium, device_type]() mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+        OnIncomingConnection(client, remote_endpoint_info, std::move(channel),
+                             medium, device_type);
+      });
 }
 
 void P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler(
@@ -2513,152 +2528,6 @@ void P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler(
         OnIncomingConnection(client, remote_service_name_byte,
                              std::move(channel), WIFI_LAN, device_type);
       });
-}
-
-ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlAdvertising(
-    ClientProxy* client, const std::string& service_id,
-    const std::string& local_endpoint_id, const ByteArray& local_endpoint_info,
-    WebRtcState web_rtc_state) {
-  //  Start listening for connections before advertising in case a connection
-  //  request comes in very quickly.
-  LOG(INFO) << "P2pClusterPcpHandler::StartAwdlAdvertising: service="
-            << service_id << ": start";
-  if (!awdl_medium_.IsAcceptingConnections(service_id)) {
-    ErrorOr<bool> awdl_result = awdl_medium_.StartAcceptingConnections(
-        service_id, /*channel_name=*/local_endpoint_id,
-        absl::bind_front(&P2pClusterPcpHandler::AwdlConnectionAcceptedHandler,
-                         this, client, NearbyDevice::Type::kConnectionsDevice));
-    if (awdl_result.has_error()) {
-      LOG(WARNING)
-          << "In StartAwdlAdvertising("
-          << absl::BytesToHexString(local_endpoint_info.data())
-          << "), client=" << client->GetClientId()
-          << " failed to start listening for incoming Awdl connections "
-             "to service_id="
-          << service_id;
-      return {Error(awdl_result.error().operation_result_code().value())};
-    }
-    LOG(INFO) << "In StartAwdlAdvertising("
-              << absl::BytesToHexString(local_endpoint_info.data())
-              << "), client=" << client->GetClientId()
-              << " started listening for incoming Awdl connections "
-                 "to service_id = "
-              << service_id;
-  }
-
-  // Generate a WifiLanServiceInfo with which to become AWDL discoverable.
-  const ByteArray service_id_hash =
-      GenerateHash(service_id, WifiLanServiceInfo::kServiceIdHashLength);
-  WifiLanServiceInfo service_info{kWifiLanServiceInfoVersion,
-                                  GetPcp(),
-                                  local_endpoint_id,
-                                  service_id_hash,
-                                  local_endpoint_info,
-                                  ByteArray{},
-                                  web_rtc_state};
-  NsdServiceInfo nsd_service_info(service_info);
-  if (!nsd_service_info.IsValid()) {
-    LOG(WARNING) << "In StartAwdlAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " failed to generate WifiLanServiceInfo {version="
-                 << static_cast<int>(kWifiLanServiceInfoVersion)
-                 << ", pcp=" << PcpToStrategy(GetPcp()).GetName()
-                 << ", endpoint_id=" << local_endpoint_id
-                 << ", service_id_hash="
-                 << absl::BytesToHexString(service_id_hash.data())
-                 << ", endpoint_info="
-                 << absl::BytesToHexString(local_endpoint_info.data()) << "}.";
-    awdl_medium_.StopAcceptingConnections(service_id);
-    return {Error(OperationResultCode::NEARBY_AWDL_ADVERTISE_TO_BYTES_FAILURE)};
-  }
-  LOG(INFO) << "In StartAwdlAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " generated WifiLanServiceInfo "
-            << nsd_service_info.GetServiceName()
-            << " with service_id=" << service_id;
-
-  ErrorOr<bool> awdl_result =
-      awdl_medium_.StartAdvertising(service_id, nsd_service_info);
-  if (awdl_result.has_error()) {
-    LOG(INFO) << "In StartAwdlAdvertising("
-              << absl::BytesToHexString(local_endpoint_info.data())
-              << "), client=" << client->GetClientId()
-              << " couldn't advertise with WifiLanServiceInfo "
-              << nsd_service_info.GetServiceName();
-    awdl_medium_.StopAcceptingConnections(service_id);
-    return {Error(awdl_result.error().operation_result_code().value())};
-  }
-  LOG(INFO) << "In StartAwdlAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " advertised with WifiLanServiceInfo "
-            << nsd_service_info.GetServiceName();
-  return {AWDL};
-}
-
-ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanAdvertising(
-    ClientProxy* client, const std::string& service_id,
-    const std::string& local_endpoint_id, const ByteArray& local_endpoint_info,
-    WebRtcState web_rtc_state) {
-  // Start listening for connections before advertising in case a connection
-  // request comes in very quickly.
-  LOG(INFO) << "P2pClusterPcpHandler::StartWifiLanAdvertising: service="
-            << service_id << ": start";
-  // Generate a WifiLanServiceInfo with which to become WifiLan discoverable.
-  // TODO(b/169550050): Implement UWBAddress.
-  const ByteArray service_id_hash =
-      GenerateHash(service_id, WifiLanServiceInfo::kServiceIdHashLength);
-  WifiLanServiceInfo service_info{kWifiLanServiceInfoVersion,
-                                  GetPcp(),
-                                  local_endpoint_id,
-                                  service_id_hash,
-                                  local_endpoint_info,
-                                  ByteArray{},
-                                  web_rtc_state};
-  NsdServiceInfo nsd_service_info(service_info);
-  if (!nsd_service_info.IsValid()) {
-    LOG(WARNING) << "In StartWifiLanAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " failed to generate WifiLanServiceInfo {version="
-                 << static_cast<int>(kWifiLanServiceInfoVersion)
-                 << ", pcp=" << PcpToStrategy(GetPcp()).GetName()
-                 << ", endpoint_id=" << local_endpoint_id
-                 << ", service_id_hash="
-                 << absl::BytesToHexString(service_id_hash.data())
-                 << ", endpoint_info="
-                 << absl::BytesToHexString(local_endpoint_info.data()) << "}.";
-    return {
-        Error(OperationResultCode::NEARBY_WIFI_LAN_ADVERTISE_TO_BYTES_FAILURE)};
-  }
-  LOG(INFO) << "In StartWifiLanAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " generated WifiLanServiceInfo "
-            << nsd_service_info.GetServiceName()
-            << " with service_id=" << service_id;
-
-  ErrorOr<bool> wifi_lan_result = wifi_lan_medium_.StartAdvertising(
-      service_id, nsd_service_info,
-      absl::bind_front(&P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler,
-                       this, client, local_endpoint_id,
-                       NearbyDevice::Type::kConnectionsDevice));
-  if (wifi_lan_result.has_error()) {
-    LOG(WARNING) << "In StartWifiLanAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " couldn't advertise with WifiLanServiceInfo "
-                 << nsd_service_info.GetServiceName();
-    return {Error(wifi_lan_result.error().operation_result_code().value())};
-  }
-  VLOG(1) << "In StartWifiLanAdvertising("
-          << absl::BytesToHexString(local_endpoint_info.data())
-          << "), client=" << client->GetClientId()
-          << " advertised with WifiLanServiceInfo "
-          << nsd_service_info.GetServiceName();
-  return {WIFI_LAN};
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlDiscovery(

@@ -88,6 +88,17 @@ class AwdlStub : public AwdlInterface {
     return false;
   }
 
+  bool IsPcpEnabled() const override { return false; }
+
+  ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
+      ClientProxy& client, const PcpAdvertisingParams& params,
+      IncomingConnectionCallback on_incoming) override {
+    return {Error(location::nearby::proto::connections::OperationResultCode::
+                      MEDIUM_UNAVAILABLE_AWDL_NOT_AVAILABLE)};
+  }
+
+  void StopPcpAdvertising(ClientProxy& client) override {}
+
   ConnectResult ConnectToEndpoint(ClientProxy& client,
                                   DiscoveredEndpoint& endpoint) override {
     return ConnectResult{
