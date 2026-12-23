@@ -19,16 +19,18 @@
 #include <string>
 
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/implementation/psk_info.h"
 #include "internal/platform/nsd_service_info.h"
 #include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Stub implementation of Awdl for platforms that do not support AWDL (e.g.
 // Windows).
@@ -86,6 +88,16 @@ class AwdlStub : public AwdlInterface {
     return false;
   }
 
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override {
+    return ConnectResult{
+        .medium = location::nearby::proto::connections::Medium::AWDL,
+        .status = {Status::kWifiLanError},
+        .operation_result_code = location::nearby::proto::connections::
+            OperationResultCode::MEDIUM_UNAVAILABLE_AWDL_NOT_AVAILABLE,
+    };
+  }
+
   ErrorOr<std::unique_ptr<EndpointChannel>> Connect(
       const std::string& service_id, const std::string& channel_name,
       const NsdServiceInfo& service_info,
@@ -113,7 +125,6 @@ class AwdlStub : public AwdlInterface {
   }
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_AWDL_AWDL_STUB_H_

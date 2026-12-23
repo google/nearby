@@ -292,8 +292,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                      NearbyDevice::Type device_type,
                                      const std::string& service_id,
                                      std::unique_ptr<EndpointChannel> channel);
-  ConnectResult AwdlConnectImpl(
-      ClientProxy* client, DiscoveredEndpoint* endpoint);
   ErrorOr<location::nearby::proto::connections::Medium> StartAwdlAdvertising(
       ClientProxy* client, const std::string& service_id,
       const std::string& local_endpoint_id,

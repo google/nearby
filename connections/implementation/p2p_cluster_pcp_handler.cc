@@ -1336,7 +1336,7 @@ ConnectResult P2pClusterPcpHandler::ConnectImpl(
     case WIFI_AWARE_R4:
       return WifiAwareConnectImpl(client, endpoint);
     case AWDL:
-      return AwdlConnectImpl(client, endpoint);
+      return awdl_medium_.ConnectToEndpoint(*client, *endpoint);
     case WEB_RTC:
       break;
     default:
@@ -2866,44 +2866,6 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanDiscovery(
               << service_id;
     return {Error(result.error().operation_result_code().value())};
   }
-}
-
-ConnectResult P2pClusterPcpHandler::AwdlConnectImpl(
-    ClientProxy* client, DiscoveredEndpoint* endpoint) {
-  const auto* awdl_info = std::get_if<AwdlEndpointInfo>(&endpoint->medium_info);
-  if (awdl_info == nullptr) {
-    return ConnectResult{
-        .status = {Status::kError},
-    };
-  }
-  LOG(INFO) << "Client " << client->GetClientId()
-            << " is attempting to connect to endpoint(id="
-            << endpoint->endpoint_id << ") over Awdl.";
-  std::shared_ptr<CancellationFlag> cancellation_flag =
-      client->GetCancellationFlag(endpoint->endpoint_id);
-  ErrorOr<std::unique_ptr<EndpointChannel>> channel_result =
-      awdl_medium_.Connect(endpoint->service_id,
-                           /*channel_name=*/endpoint->endpoint_id,
-                           awdl_info->service_info, cancellation_flag.get());
-  if (channel_result.has_error()) {
-    LOG(ERROR) << "In AwdlConnectImpl(), failed to connect to service "
-               << awdl_info->service_info.GetServiceName()
-               << " for endpoint(id=" << endpoint->endpoint_id << ").";
-    return ConnectResult{
-        .status = {Status::kWifiLanError},
-        .operation_result_code =
-            channel_result.error().operation_result_code().value(),
-    };
-  }
-  LOG(INFO) << "Client " << client->GetClientId()
-            << " created Awdl endpoint channel to endpoint(id="
-            << endpoint->endpoint_id << ").";
-  return ConnectResult{
-      .medium = AWDL,
-      .status = {Status::kSuccess},
-      .operation_result_code = OperationResultCode::DETAIL_SUCCESS,
-      .endpoint_channel = std::move(channel_result.value()),
-  };
 }
 
 void P2pClusterPcpHandler::WifiAwareServiceDiscoveredHandler(

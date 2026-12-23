@@ -27,8 +27,10 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
+#include "connections/implementation/pcp_medium_types.h"
 #include "internal/platform/awdl.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -36,8 +38,7 @@
 #include "internal/platform/multi_thread_executor.h"
 #include "internal/platform/nsd_service_info.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 class Awdl : public AwdlInterface {
  public:
@@ -101,6 +102,10 @@ class Awdl : public AwdlInterface {
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool IsAcceptingConnections(const std::string& service_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  ConnectResult ConnectToEndpoint(ClientProxy& client,
+                                  DiscoveredEndpoint& endpoint) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Establishes connection to Awdl service that was might be started on
@@ -249,7 +254,6 @@ class Awdl : public AwdlInterface {
       ABSL_GUARDED_BY(mutex_);
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_AWDL_AWDL_H_

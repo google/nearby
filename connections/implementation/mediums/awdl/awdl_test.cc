@@ -24,9 +24,14 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"  // IWYU pragma: keep
+#include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/webrtc_state.h"
+#include "connections/status.h"
 #include "internal/platform/awdl.h"
+#include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
@@ -34,9 +39,9 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/nsd_service_info.h"
+#include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 namespace {
 
 #if !defined(_WIN32)
@@ -547,6 +552,123 @@ TEST_F(AwdlTest, CanDiscoverThatOtherMediumAdvertise) {
   env_.Stop();
 }
 
+TEST_F(AwdlTest, ConnectToEndpointSucceeds) {
+  env_.Start();
+  absl::Notification discovered_latch;
+  absl::Notification accept_latch;
+  std::unique_ptr<EndpointChannel> channel_for_server;
+  NsdServiceInfo discovered_service_info;
+  Awdl awdl_client;
+  Awdl awdl_server;
+  ClientProxy client;
+  std::string service_id(kServiceID);
+  std::string service_info_name(kServiceInfoName);
+  std::string endpoint_info_name(kEndpointName);
+
+  ASSERT_TRUE(
+      awdl_server
+          .StartAcceptingConnections(
+              service_id, "server_channel",
+              [&](const std::string& service_id,
+                  std::unique_ptr<EndpointChannel> channel) {
+                channel_for_server = std::move(channel);
+                accept_latch.Notify();
+              })
+          .has_value());
+
+  NsdServiceInfo nsd_service_info;
+  nsd_service_info.SetServiceName(service_info_name);
+  nsd_service_info.SetTxtRecord(std::string(kEndpointInfoKey),
+                                endpoint_info_name);
+  ASSERT_TRUE(
+      awdl_server.StartAdvertising(service_id, nsd_service_info).has_value());
+
+  ASSERT_TRUE(awdl_client
+                  .StartDiscovery(
+                      service_id,
+                      {
+                          .service_discovered_cb =
+                              [&](NsdServiceInfo service_info,
+                                  const std::string& service_id) {
+                                discovered_service_info = service_info;
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(discovered_service_info.IsValid());
+
+  client.AddCancellationFlag("ABCD");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray(endpoint_info_name), service_id,
+      location::nearby::proto::connections::Medium::AWDL,
+      WebRtcState::kConnectable,
+      AwdlEndpointInfo{.service_info = discovered_service_info});
+  EXPECT_EQ(awdl_client.GetMedium(),
+            location::nearby::proto::connections::Medium::AWDL);
+  ConnectResult result = awdl_client.ConnectToEndpoint(client, endpoint);
+
+  EXPECT_TRUE(accept_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::AWDL);
+  EXPECT_EQ(result.status, Status{Status::kSuccess});
+  EXPECT_EQ(result.operation_result_code,
+            location::nearby::proto::connections::OperationResultCode::
+                DETAIL_SUCCESS);
+  ASSERT_NE(result.endpoint_channel, nullptr);
+  EXPECT_EQ(result.endpoint_channel->GetMedium(),
+            location::nearby::proto::connections::Medium::AWDL);
+  EXPECT_EQ(result.endpoint_channel->GetName(), "ABCD");
+
+  EXPECT_TRUE(awdl_client.StopDiscovery(service_id));
+  EXPECT_TRUE(awdl_server.StopAcceptingConnections(service_id));
+  EXPECT_TRUE(awdl_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(AwdlTest, ConnectToEndpointReturnsErrorOnWrongEndpoint) {
+  env_.Start();
+  Awdl awdl_client;
+  ClientProxy client;
+
+  DiscoveredEndpoint wrong_endpoint(
+      "ABCD", ByteArray(std::string(kEndpointName)), std::string(kServiceID),
+      location::nearby::proto::connections::Medium::AWDL,
+      WebRtcState::kUnconnectable);
+  ConnectResult result =
+      awdl_client.ConnectToEndpoint(client, wrong_endpoint);
+  EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::AWDL);
+  EXPECT_EQ(result.status, Status{Status::kError});
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+  env_.Stop();
+}
+
+TEST_F(AwdlTest, ConnectToEndpointReturnsErrorOnFailure) {
+  env_.Start();
+  Awdl awdl_client;
+  ClientProxy client;
+
+  NsdServiceInfo invalid_service_info;
+  invalid_service_info.SetServiceName(std::string(kServiceInfoName));
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray(std::string(kEndpointName)), /*service_id=*/"",
+      location::nearby::proto::connections::Medium::AWDL,
+      WebRtcState::kUnconnectable,
+      AwdlEndpointInfo{.service_info = invalid_service_info});
+  EXPECT_EQ(awdl_client.GetMedium(),
+            location::nearby::proto::connections::Medium::AWDL);
+  ConnectResult result = awdl_client.ConnectToEndpoint(client, endpoint);
+
+  EXPECT_EQ(result.medium, location::nearby::proto::connections::Medium::AWDL);
+  EXPECT_EQ(result.status, Status{Status::kWifiLanError});
+  EXPECT_EQ(result.operation_result_code,
+            location::nearby::proto::connections::OperationResultCode::
+                NEARBY_LOCAL_CLIENT_STATE_WRONG);
+  EXPECT_EQ(result.endpoint_channel, nullptr);
+  env_.Stop();
+}
+
 #endif  // !defined(_WIN32)
 
 // Verifies that AwdlStub reports AWDL operations as unavailable via
@@ -619,5 +741,4 @@ TEST(AwdlWindowsTest, IsStubbedOnWindows) {
 #endif  // defined(_WIN32)
 
 }  // namespace
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
