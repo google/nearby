@@ -2678,6 +2678,30 @@ TEST_F(ClientProxyTest, ReusedEndpointGetsFreshCancellationFlag) {
   EXPECT_NE(fresh_flag.get(), readded_flag.get());
   EXPECT_FALSE(fresh_flag->Cancelled());
 }
+
+TEST_F(ClientProxyTest,
+       SetUpgradeMediumsUpdatesExistingAndIgnoresUnknownEndpoint) {
+  // Unknown endpoint is a safe no-op.
+  client1()->SetUpgradeMediums("UNKNOWN_EP",
+                               BooleanMediumSelector{.wifi_lan = true});
+  EXPECT_FALSE(client1()->GetUpgradeMediums("UNKNOWN_EP").wifi_lan);
+
+  // Existing connection updates its upgrade mediums.
+  ConnectionOptions options = connection_options_;
+  options.allowed = BooleanMediumSelector{.bluetooth = true};
+  client1()->OnConnectionInitiated("EP01", discovery_connection_info_, options,
+                                   {}, "tok");
+  ASSERT_FALSE(client1()->GetUpgradeMediums("EP01").wifi_lan);
+  client1()->SetUpgradeMediums(
+      "EP01", BooleanMediumSelector{.bluetooth = true, .wifi_lan = true});
+  EXPECT_TRUE(client1()->GetUpgradeMediums("EP01").bluetooth);
+  EXPECT_TRUE(client1()->GetUpgradeMediums("EP01").wifi_lan);
+
+  // Disconnected endpoint is a safe no-op.
+  client1()->OnDisconnected("EP01", /*notify=*/false);
+  client1()->SetUpgradeMediums("EP01", BooleanMediumSelector{.wifi_lan = true});
+  EXPECT_FALSE(client1()->GetUpgradeMediums("EP01").wifi_lan);
+}
 }  // namespace
 }  // namespace connections
 }  // namespace nearby

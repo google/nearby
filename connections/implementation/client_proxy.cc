@@ -1135,6 +1135,17 @@ BooleanMediumSelector ClientProxy::GetUpgradeMediums(
   return {};
 }
 
+void ClientProxy::SetUpgradeMediums(
+    absl::string_view endpoint_id,
+    const BooleanMediumSelector& upgrade_mediums) {
+  absl::MutexLock lock(mutex_);
+
+  Connection* item = LookupConnection(endpoint_id);
+  if (item != nullptr) {
+    item->connection_options.allowed = upgrade_mediums;
+  }
+}
+
 bool ClientProxy::Is5GHzSupported(const std::string& endpoint_id) const {
   absl::MutexLock lock(mutex_);
 
