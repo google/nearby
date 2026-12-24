@@ -19,6 +19,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/casts.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
@@ -32,7 +33,6 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
-#include "internal/platform/types.h"
 
 namespace nearby {
 namespace g3 {
@@ -187,9 +187,9 @@ std::unique_ptr<api::BluetoothSocket> BluetoothClassicMedium::ConnectToService(
     return {};
   }
 
-  auto& adapter = down_cast<BluetoothDevice*>(device)->GetAdapter();
-  auto* medium =
-      down_cast<BluetoothClassicMedium*>(adapter.GetBluetoothClassicMedium());
+  auto& adapter = absl::down_cast<BluetoothDevice*>(device)->GetAdapter();
+  auto* medium = absl::down_cast<BluetoothClassicMedium*>(
+      adapter.GetBluetoothClassicMedium());
 
   if (!medium) return {};  // Adapter is not bound to medium. Bail out.
 

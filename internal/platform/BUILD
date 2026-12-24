@@ -59,7 +59,6 @@ cc_library(
         "runnable.h",
         "service_address.h",
         "socket.h",
-        "types.h",
         "wifi_aware_service_info.h",
         "wifi_credential.h",
     ],
