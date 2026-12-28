@@ -298,6 +298,35 @@ TEST_F(EndpointManagerTest, RegisterFrameProcessorWorks) {
   RegisterEndpoint(std::move(endpoint_channel));
 }
 
+TEST_F(EndpointManagerTest,
+       OnEndpointDisconnectDeduplicatesProcessorAcrossFrameTypes) {
+  auto endpoint_channel = std::make_unique<MockEndpointChannel>();
+  auto processor = std::make_unique<MockFrameProcessor>();
+  auto disconnect_notified = std::make_shared<absl::Notification>();
+  EXPECT_CALL(*processor,
+              OnEndpointDisconnect(client_.get(), _, endpoint_id_, _, _))
+      .Times(1)
+      .WillOnce([disconnect_notified](
+                    ClientProxy*, const std::string&, const std::string&,
+                    std::shared_ptr<absl::Notification> barrier,
+                    DisconnectionReason) {
+        barrier->Notify();
+        disconnect_notified->Notify();
+      });
+  EXPECT_CALL(*endpoint_channel, Read())
+      .WillRepeatedly(Return(ExceptionOr<ByteArray>(Exception::kIo)));
+  EXPECT_CALL(*endpoint_channel, Write(_))
+      .WillRepeatedly(Return(Exception{Exception::kSuccess}));
+
+  em_.RegisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION,
+                             processor.get());
+  em_.RegisterFrameProcessor(V1Frame::BANDWIDTH_UPGRADE_RETRY, processor.get());
+  processors_.emplace_back(std::move(processor));
+  RegisterEndpoint(std::move(endpoint_channel));
+  EXPECT_TRUE(
+      disconnect_notified->WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
 TEST_F(EndpointManagerTest, UnregisterFrameProcessorWorks) {
   auto endpoint_channel = std::make_unique<MockEndpointChannel>();
   EXPECT_CALL(*endpoint_channel, Read())
