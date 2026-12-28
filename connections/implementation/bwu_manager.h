@@ -154,6 +154,13 @@ class BwuManager : public EndpointManager::FrameProcessor {
     kSwitched,
   };
 
+  // Controls whether RunUpgradeFailedProtocol() reverts the endpoint's stored
+  // BWU medium after reporting UPGRADE_FAILURE.
+  enum class BwuMediumCleanup {
+    kRevert,
+    kPreserve,
+  };
+
   struct InProgressUpgrade {
     ClientProxy* client = nullptr;
     // True from replacing the channel with the paused upgraded channel in
@@ -287,14 +294,24 @@ class BwuManager : public EndpointManager::FrameProcessor {
   BwuHandler* GetHandlerForMedium(Medium medium) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
 
+  // Returns true if replacing `existing_bwu_medium` for an endpoint is safe
+  // (either no BWU medium is set, multiple BWU mediums are enabled, or only one
+  // endpoint is connected).
+  bool CanReplaceExistingBwuMedium(Medium existing_bwu_medium) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+
   void RunUpgradeProtocol(ClientProxy* client, const std::string& endpoint_id,
                           std::unique_ptr<EndpointChannel> new_channel,
                           bool enable_encryption)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+  // Reports UPGRADE_FAILURE for `upgrade_path_info` to `endpoint_id`. Pass
+  // `kPreserve` when rejecting an incompatible path so an already active BWU
+  // medium is not torn down.
   void RunUpgradeFailedProtocol(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
-          UpgradePathInfo& upgrade_path_info)
+          UpgradePathInfo& upgrade_path_info,
+      BwuMediumCleanup cleanup)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
   void ProcessBwuPathAvailableEvent(
       ClientProxy* client, const std::string& endpoint_id,

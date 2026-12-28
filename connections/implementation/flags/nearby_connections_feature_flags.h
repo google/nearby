@@ -54,6 +54,10 @@ constexpr auto kEnableAwarePcp =
 // Enable/Disable AWDL in Nearby connections SDK.
 constexpr auto kEnableAwdl =
     flags::Flag<bool>(kConfigPackage, "45690762", false);
+// Enable handling incoming BANDWIDTH_UPGRADE_RETRY frames and replacing an
+// active BLUETOOTH BWU medium with a higher-bandwidth medium.
+constexpr auto kEnableBandwidthUpgradeRetry =
+    flags::Flag<bool>(kConfigPackage, "45942451", false);
 // Disable/Enable BLE L2CAP in Nearby Connections SDK.
 constexpr auto kEnableBleL2cap =
     flags::Flag<bool>(kConfigPackage, "45685706", false);
