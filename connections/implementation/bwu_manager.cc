@@ -71,6 +71,13 @@ using ::location::nearby::proto::connections::DisconnectionReason;
 using ::location::nearby::proto::connections::OperationResultCode;
 using ::nearby::analytics::AnalyticsRecorder;
 
+// Returns true if `medium` is a low-bandwidth Bluetooth/BLE transport
+// (higher-bandwidth mediums such as Wi-Fi, WebRTC, or AWDL return false).
+bool IsLowBandwidthMedium(Medium medium) {
+  return medium == Medium::BLUETOOTH || medium == Medium::BLE ||
+         medium == Medium::BLE_L2CAP;
+}
+
 // Returns true if `role` looks like an Android peer that was busy hosting a
 // Wi-Fi Direct group or a Wi-Fi hotspot when it wrote its
 // ConnectionRequestFrame. In that state Android (PcpManager#getMediumRole)
@@ -515,6 +522,13 @@ void BwuManager::InitiateBwuForEndpoint(ClientProxy* client,
   });
 }
 
+bool BwuManager::CanReplaceExistingBwuMedium(Medium existing_bwu_medium) const {
+  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
+  return existing_bwu_medium == Medium::UNKNOWN_MEDIUM ||
+         FeatureFlags::GetInstance().GetFlags().support_multiple_bwu_mediums ||
+         channel_manager_->GetConnectedEndpointsCount() <= 1;
+}
+
 void BwuManager::RequestRoleSwitchForEndpoint(ClientProxy* client,
                                               const std::string& endpoint_id,
                                               EndpointChannel* channel,
@@ -915,7 +929,8 @@ void BwuManager::OnBwuNegotiationFrame(
     // another upgrade flow again.
     if (frame.event_type() ==
         BandwidthUpgradeNegotiationFrame::UPGRADE_PATH_AVAILABLE) {
-      RunUpgradeFailedProtocol(client, endpoint_id, frame.upgrade_path_info());
+      RunUpgradeFailedProtocol(client, endpoint_id, frame.upgrade_path_info(),
+                               BwuMediumCleanup::kPreserve);
     }
     return;
   }
@@ -1224,7 +1239,8 @@ void BwuManager::ProcessBwuPathAvailableEvent(
               << ". Don't do the BWU because this will destroy WIFI_LAN or "
                  "WIFI_AWARE which will lead BWU fail and other endpoint "
                  "connection fail";
-    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info);
+    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info,
+                             BwuMediumCleanup::kPreserve);
     return;
   }
 
@@ -1262,18 +1278,42 @@ void BwuManager::ProcessBwuPathAvailableEvent(
 
     return;
   }
+  auto current_channel = channel_manager_->GetChannelForEndpoint(endpoint_id);
   Medium current_bwu_medium = GetBwuMediumForEndpoint(endpoint_id);
-  if (current_bwu_medium == Medium::UNKNOWN_MEDIUM) {
+  const bool can_replace_bluetooth_medium =
+      NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::
+              kEnableBandwidthUpgradeRetry) &&
+      current_bwu_medium == Medium::BLUETOOTH &&
+      upgrade_medium != Medium::UNKNOWN_MEDIUM &&
+      !IsLowBandwidthMedium(upgrade_medium) &&
+      GetHandlerForMedium(upgrade_medium) != nullptr &&
+      CanReplaceExistingBwuMedium(current_bwu_medium);
+  if (can_replace_bluetooth_medium) {
+    std::string previous_service_id;
+    if (auto it = endpoint_states_.find(endpoint_id);
+        it != endpoint_states_.end() && !it->second.service_id.empty()) {
+      previous_service_id = it->second.service_id;
+    } else if (current_channel != nullptr &&
+               !current_channel->GetServiceId().empty()) {
+      previous_service_id = current_channel->GetServiceId();
+    } else {
+      previous_service_id = std::string(kUnknownServiceId);
+    }
+    RevertBwuMedium(previous_service_id, endpoint_id, current_bwu_medium);
+  }
+  if (current_bwu_medium == Medium::UNKNOWN_MEDIUM ||
+      can_replace_bluetooth_medium) {
     SetBwuMediumForEndpoint(client->GetClientId(), endpoint_id, upgrade_medium);
   }
   // Check for the correct medium so we don't process an incorrect OfflineFrame.
   if (upgrade_medium != GetBwuMediumForEndpoint(endpoint_id)) {
     LOG(INFO) << "Medium not matching";
-    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info);
+    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info,
+                             BwuMediumCleanup::kPreserve);
     return;
   }
 
-  auto current_channel = channel_manager_->GetChannelForEndpoint(endpoint_id);
   Medium current_medium =
       current_channel ? current_channel->GetMedium() : Medium::UNKNOWN_MEDIUM;
   LOG(INFO) << "BwuManager starting outgoing bandwidth upgrade for endpoint "
@@ -1348,7 +1388,12 @@ void BwuManager::ProcessBwuPathAvailableEvent(
 
   if (channel == nullptr) {
     LOG(INFO) << "Failed to get new channel.";
-    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info);
+    RunUpgradeFailedProtocol(client, endpoint_id, upgrade_path_info,
+                             BwuMediumCleanup::kRevert);
+    if (can_replace_bluetooth_medium) {
+      SetBwuMediumForEndpoint(client->GetClientId(), endpoint_id,
+                              current_bwu_medium);
+    }
     return;
   }
 
@@ -1532,8 +1577,8 @@ BwuManager::ProcessBwuPathAvailableEventInternal(
 
 void BwuManager::RunUpgradeFailedProtocol(
     ClientProxy* client, const std::string& endpoint_id,
-    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo&
-        upgrade_path_info) {
+    const BandwidthUpgradeNegotiationFrame::UpgradePathInfo& upgrade_path_info,
+    BwuMediumCleanup cleanup) {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   LOG(INFO) << "RunUpgradeFailedProtocol for endpoint " << endpoint_id
             << " medium "
@@ -1575,7 +1620,8 @@ void BwuManager::RunUpgradeFailedProtocol(
 
   // And lastly, clean up our medium since we failed to utilize it anyways.
   Medium medium = GetBwuMediumForEndpoint(endpoint_id);
-  if (medium != Medium::UNKNOWN_MEDIUM) {
+  if (cleanup == BwuMediumCleanup::kRevert &&
+      medium != Medium::UNKNOWN_MEDIUM) {
     RevertBwuMedium(channel->GetServiceId(), endpoint_id, medium);
   }
   LOG(INFO) << "BwuManager has informed endpoint " << endpoint_id
