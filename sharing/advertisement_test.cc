@@ -72,6 +72,109 @@ TEST(BadAdvertisementTest, TestTlvParsingOnAdvertisement) {
   EXPECT_EQ(*advertisement_from_bytes, *advertisement);
 }
 
+TEST(AdvertisementParsingTest, PreservesVersionOne) {
+  Advertisement v2_ad(
+      /*version=*/1, std::vector<uint8_t>(Advertisement::kSaltSize, 0x11),
+      std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                           0x22),
+      ShareTargetType::kPhone, "Pixel", /*vendor_id=*/0,
+      AdvertisementCapabilities{});
+  auto bytes = v2_ad.ToEndpointInfo();
+  auto parsed = Advertisement::FromEndpointInfo(bytes);
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_EQ(parsed->version(), 1);
+  EXPECT_EQ(*parsed, v2_ad);
+}
+
+TEST(AdvertisementParsingTest, SalvagesTruncatedTrailingUtf8DeviceName) {
+  // "Caf" + first byte of 2-byte UTF-8 'é' (0xC3 0xA9).
+  std::string truncated_name = "Caf\xC3";
+  auto ad = Advertisement::NewInstance(
+      std::vector<uint8_t>(Advertisement::kSaltSize, 0x01),
+      std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                           0x02),
+      ShareTargetType::kPhone, truncated_name, /*vendor_id=*/0,
+      AdvertisementCapabilities{});
+  ASSERT_NE(ad, nullptr);
+  auto parsed = Advertisement::FromEndpointInfo(ad->ToEndpointInfo());
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_EQ(parsed->device_name(), "Caf");
+}
+
+TEST(AdvertisementParsingTest, RejectsInteriorInvalidUtf8DeviceName) {
+  // Invalid byte 0xFF in the interior of the name must be rejected.
+  std::string invalid_name = "Ca\xFF" "fe";
+  auto ad = Advertisement::NewInstance(
+      std::vector<uint8_t>(Advertisement::kSaltSize, 0x01),
+      std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                           0x02),
+      ShareTargetType::kPhone, invalid_name, /*vendor_id=*/0,
+      AdvertisementCapabilities{});
+  ASSERT_NE(ad, nullptr);
+  EXPECT_EQ(Advertisement::FromEndpointInfo(ad->ToEndpointInfo()), nullptr);
+}
+
+TEST(AdvertisementParsingTest, RejectsAllTruncatedUtf8DeviceName) {
+  // Entire name is an incomplete 3-byte sequence: nothing left after salvage.
+  std::string only_partial = "\xE2\x82";
+  auto ad = Advertisement::NewInstance(
+      std::vector<uint8_t>(Advertisement::kSaltSize, 0x01),
+      std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                           0x02),
+      ShareTargetType::kPhone, only_partial, /*vendor_id=*/0,
+      AdvertisementCapabilities{});
+  ASSERT_NE(ad, nullptr);
+  EXPECT_EQ(Advertisement::FromEndpointInfo(ad->ToEndpointInfo()), nullptr);
+}
+
+TEST(AdvertisementParsingTest, RejectsSurrogateAndOverlongUtf8DeviceName) {
+  // UTF-16 surrogate U+D800 (ED A0 80) and overlong '/' (C0 AF) must fail.
+  for (const std::string& bad :
+       {std::string("A\xED\xA0\x80"), std::string("A\xC0\xAF"),
+        std::string("A\xF4\x90\x80\x80")}) {
+    auto ad = Advertisement::NewInstance(
+        std::vector<uint8_t>(Advertisement::kSaltSize, 0x01),
+        std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                             0x02),
+        ShareTargetType::kPhone, bad, /*vendor_id=*/0,
+        AdvertisementCapabilities{});
+    ASSERT_NE(ad, nullptr);
+    EXPECT_EQ(Advertisement::FromEndpointInfo(ad->ToEndpointInfo()), nullptr);
+  }
+}
+
+TEST(AdvertisementParsingTest, PreservesValidMultiByteUtf8DeviceName) {
+  std::string utf8_name = "Café Pixel 😀";
+  auto ad = Advertisement::NewInstance(
+      std::vector<uint8_t>(Advertisement::kSaltSize, 0x01),
+      std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                           0x02),
+      ShareTargetType::kPhone, utf8_name, /*vendor_id=*/0,
+      AdvertisementCapabilities{});
+  ASSERT_NE(ad, nullptr);
+  auto parsed = Advertisement::FromEndpointInfo(ad->ToEndpointInfo());
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_EQ(parsed->device_name(), utf8_name);
+}
+
+TEST(AdvertisementParsingTest, IgnoresZeroPaddingTlv) {
+  auto ad = Advertisement::NewInstance(
+      std::vector<uint8_t>(Advertisement::kSaltSize, 0x01),
+      std::vector<uint8_t>(Advertisement::kMetadataEncryptionKeyHashByteSize,
+                           0x02),
+      ShareTargetType::kLaptop, std::nullopt, /*vendor_id=*/0,
+      AdvertisementCapabilities{});
+  ASSERT_NE(ad, nullptr);
+  auto bytes = ad->ToEndpointInfo();
+  // Append zero-padding TLV (type=0, len=0) and a single trailing zero byte.
+  bytes.push_back(0x00);
+  bytes.push_back(0x00);
+  bytes.push_back(0x00);
+  auto parsed = Advertisement::FromEndpointInfo(bytes);
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_EQ(*parsed, *ad);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ShareTargetTypes, AdvertisementTest,
     testing::Values(

@@ -62,6 +62,13 @@ TEST(FakeBluetoothAdapter, IsPeripheralRoleSupported) {
   EXPECT_TRUE(fake_bluetooth_adapter.IsPeripheralRoleSupported());
 }
 
+TEST(FakeBluetoothAdapter, IsCentralRoleSupported) {
+  FakeBluetoothAdapter fake_bluetooth_adapter;
+  EXPECT_TRUE(fake_bluetooth_adapter.IsCentralRoleSupported());
+  fake_bluetooth_adapter.SetCentralRoleSupported(false);
+  EXPECT_FALSE(fake_bluetooth_adapter.IsCentralRoleSupported());
+}
+
 TEST(FakeBluetoothAdapter, GetOSPermissionStatus) {
   FakeBluetoothAdapter fake_bluetooth_adapter;
   EXPECT_EQ(fake_bluetooth_adapter.GetOsPermissionStatus(),

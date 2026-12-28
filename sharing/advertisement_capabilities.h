@@ -34,10 +34,13 @@ class AdvertisementCapabilities {
   // Parses serialized capabilities from an advertisement.
   static AdvertisementCapabilities Parse(absl::Span<const uint8_t> data);
 
-  AdvertisementCapabilities(std::initializer_list<Capability> capabilities)
-      : capabilities_(capabilities) {}
+  AdvertisementCapabilities(std::initializer_list<Capability> capabilities) {
+    for (Capability capability : capabilities) {
+      Add(capability);
+    }
+  }
 
-  void Add(Capability capability) { capabilities_.push_back(capability); }
+  void Add(Capability capability);
 
   // Returns true if there are no capabilities in this object.
   bool IsEmpty() const { return capabilities_.empty(); }

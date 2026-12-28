@@ -27,6 +27,71 @@ namespace {
 constexpr uint8_t kFakeEncryptionSize = 16;
 constexpr absl::string_view kFakeEncryptionKey =
     "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f";
+
+std::optional<std::string> SanitizeDeviceNameUtf8(const ByteArray& bytes) {
+  const auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
+  const size_t n = bytes.size();
+  size_t i = 0;
+  while (i < n) {
+    const uint8_t b0 = data[i];
+    if (b0 <= 0x7F) {
+      ++i;
+      continue;
+    }
+    size_t seq_len = 0;
+    uint8_t min_b1 = 0x80;
+    uint8_t max_b1 = 0xBF;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      seq_len = 2;
+    } else if (b0 == 0xE0) {
+      seq_len = 3;
+      min_b1 = 0xA0;
+    } else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+      seq_len = 3;
+    } else if (b0 == 0xED) {
+      seq_len = 3;
+      max_b1 = 0x9F;
+    } else if (b0 == 0xF0) {
+      seq_len = 4;
+      min_b1 = 0x90;
+    } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+      seq_len = 4;
+    } else if (b0 == 0xF4) {
+      seq_len = 4;
+      max_b1 = 0x8F;
+    } else {
+      return std::nullopt;
+    }
+
+    const size_t available = n - i;
+    if (available < seq_len) {
+      if (available >= 2 && (data[i + 1] < min_b1 || data[i + 1] > max_b1)) {
+        return std::nullopt;
+      }
+      for (size_t k = 2; k < available; ++k) {
+        if ((data[i + k] & 0xC0) != 0x80) {
+          return std::nullopt;
+        }
+      }
+      break;
+    }
+
+    if (data[i + 1] < min_b1 || data[i + 1] > max_b1) {
+      return std::nullopt;
+    }
+    for (size_t k = 2; k < seq_len; ++k) {
+      if ((data[i + k] & 0xC0) != 0x80) {
+        return std::nullopt;
+      }
+    }
+    i += seq_len;
+  }
+
+  if (i == 0) {
+    return std::nullopt;
+  }
+  return std::string(bytes.data(), i);
+}
 }  // namespace
 
 // Should always match the protocol implementation to read device name.
@@ -62,7 +127,7 @@ std::optional<std::string> ReadDeviceName(const ByteArray& endpoint_info) {
     return std::nullopt;
   }
 
-  return std::string(*device_name);
+  return SanitizeDeviceNameUtf8(*device_name);
 }
 
 std::string BuildEndpointInfo(const std::string& device_name) {

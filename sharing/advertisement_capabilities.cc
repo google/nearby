@@ -14,6 +14,7 @@
 
 #include "sharing/advertisement_capabilities.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -24,17 +25,21 @@ namespace nearby::sharing {
 
 constexpr uint8_t kFileSyncMask = 0b00000001;
 
+void AdvertisementCapabilities::Add(Capability capability) {
+  if (capability == Capability::kInvalid) {
+    return;
+  }
+  if (std::find(capabilities_.begin(), capabilities_.end(), capability) ==
+      capabilities_.end()) {
+    capabilities_.push_back(capability);
+  }
+}
+
 AdvertisementCapabilities AdvertisementCapabilities::Parse(
     absl::Span<const uint8_t> data) {
   AdvertisementCapabilities capabilities{};
-  for (const uint8_t byte : data) {
-    switch (byte) {
-      case static_cast<uint8_t>(Capability::kFileSync):
-        capabilities.Add(Capability::kFileSync);
-        break;
-      default:
-        continue;
-    }
+  if (!data.empty() && (data[0] & kFileSyncMask) != 0) {
+    capabilities.Add(Capability::kFileSync);
   }
   return capabilities;
 }

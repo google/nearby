@@ -55,5 +55,16 @@ TEST(AdvertisementUtilTest, BuildEndpointInfo) {
   EXPECT_EQ(ReadDeviceName(ByteArray(endpoint_info)), device_name);
 }
 
+TEST(AdvertisementUtilTest, ReadDeviceNameSalvagesTruncatedTrailingUtf8) {
+  // "Caf" + first byte of 2-byte UTF-8 'é'.
+  std::string endpoint_info = BuildEndpointInfo("Caf\xC3");
+  EXPECT_EQ(ReadDeviceName(ByteArray(endpoint_info)), "Caf");
+}
+
+TEST(AdvertisementUtilTest, ReadDeviceNameRejectsInteriorInvalidUtf8) {
+  std::string endpoint_info = BuildEndpointInfo("Ca\xFF" "fe");
+  EXPECT_FALSE(ReadDeviceName(ByteArray(endpoint_info)).has_value());
+}
+
 }  // namespace
 }  // namespace nearby::connections::advertisements

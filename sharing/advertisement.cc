@@ -121,6 +121,76 @@ ShareTargetType ParseDeviceType(uint8_t b) {
 bool ParseHasDeviceName(uint8_t b) {
   return ((b >> 4) & kVisibilityBitmask) == 0;
 }
+
+// Validates UTF-8 bytes per RFC 3629, salvaging a valid prefix if a sender
+// truncated a multi-byte UTF-8 sequence at the very end of the buffer.
+// Rejects any interior invalid UTF-8 byte sequence or an empty result.
+std::optional<std::string> SanitizeDeviceNameUtf8(
+    absl::Span<const uint8_t> bytes) {
+  size_t i = 0;
+  const size_t n = bytes.size();
+  while (i < n) {
+    const uint8_t b0 = bytes[i];
+    if (b0 <= 0x7F) {
+      ++i;
+      continue;
+    }
+    size_t seq_len = 0;
+    uint8_t min_b1 = 0x80;
+    uint8_t max_b1 = 0xBF;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      seq_len = 2;
+    } else if (b0 == 0xE0) {
+      seq_len = 3;
+      min_b1 = 0xA0;
+    } else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+      seq_len = 3;
+    } else if (b0 == 0xED) {
+      seq_len = 3;
+      max_b1 = 0x9F;  // Reject UTF-16 surrogates (U+D800..U+DFFF).
+    } else if (b0 == 0xF0) {
+      seq_len = 4;
+      min_b1 = 0x90;
+    } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+      seq_len = 4;
+    } else if (b0 == 0xF4) {
+      seq_len = 4;
+      max_b1 = 0x8F;  // Reject code points above U+10FFFF.
+    } else {
+      return std::nullopt;
+    }
+
+    const size_t available = n - i;
+    if (available < seq_len) {
+      // Check that all present trailing continuation bytes are valid for this
+      // lead byte before salvaging the prefix.
+      if (available >= 2 && (bytes[i + 1] < min_b1 || bytes[i + 1] > max_b1)) {
+        return std::nullopt;
+      }
+      for (size_t k = 2; k < available; ++k) {
+        if ((bytes[i + k] & 0xC0) != 0x80) {
+          return std::nullopt;
+        }
+      }
+      break;
+    }
+
+    if (bytes[i + 1] < min_b1 || bytes[i + 1] > max_b1) {
+      return std::nullopt;
+    }
+    for (size_t k = 2; k < seq_len; ++k) {
+      if ((bytes[i + k] & 0xC0) != 0x80) {
+        return std::nullopt;
+      }
+    }
+    i += seq_len;
+  }
+
+  if (i == 0) {
+    return std::nullopt;
+  }
+  return std::string(reinterpret_cast<const char*>(bytes.data()), i);
+}
 }  // namespace
 
 // static
@@ -250,7 +320,13 @@ std::unique_ptr<Advertisement> Advertisement::FromEndpointInfo(
       return nullptr;
     }
 
-    optional_device_name = std::string(iter, iter + device_name_length);
+    optional_device_name =
+        SanitizeDeviceNameUtf8(absl::MakeConstSpan(iter, device_name_length));
+    if (!optional_device_name.has_value()) {
+      LOG(ERROR) << "Failed to parse advertisement because the device name "
+                    "contained invalid UTF-8.";
+      return nullptr;
+    }
     iter += device_name_length;
   }
 
@@ -265,6 +341,14 @@ std::unique_ptr<Advertisement> Advertisement::FromEndpointInfo(
       return nullptr;
     }
     switch (type) {
+      case TlvTypes::kUnknown:
+        // Type 0 with length 0 is trailing zero padding.
+        if (value_len > 0) {
+          LOG(WARNING) << "Unknown TLV type: 0 with length "
+                       << static_cast<int>(value_len);
+          iter += value_len;
+        }
+        break;
       case TlvTypes::kVendorId:
         if (value_len != kVendorIdLength) {
           LOG(ERROR) << "Invalid vendor_id_len: " << value_len;
@@ -289,8 +373,8 @@ std::unique_ptr<Advertisement> Advertisement::FromEndpointInfo(
     }
   }
 
-  return Advertisement::NewInstance(
-      std::move(salt), std::move(encrypted_metadata_key), device_type,
+  return std::make_unique<Advertisement>(
+      version, std::move(salt), std::move(encrypted_metadata_key), device_type,
       std::move(optional_device_name), vendor_id, std::move(capabilities));
   // LINT.ThenChange(//depot/google3/third_party/nearby/connections/implementation/mediums/advertisements/advertisement_util.cc)
 }

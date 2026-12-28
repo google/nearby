@@ -63,5 +63,38 @@ TEST(AdvertisementCapabilitiesTest, MultipleAdds) {
   EXPECT_THAT(capabilities.ToBytes(), testing::ElementsAre(0x01));
 }
 
+TEST(AdvertisementCapabilitiesTest, ParseBitmaskWithUnknownHighBits) {
+  // Byte 0 is a bitmask: bit 0 is kFileSync; unknown higher bits must not
+  // mask out kFileSync.
+  uint8_t data[] = {0b00000011};
+  AdvertisementCapabilities capabilities =
+      AdvertisementCapabilities::Parse(data);
+  EXPECT_FALSE(capabilities.IsEmpty());
+  EXPECT_THAT(capabilities.ToBytes(), testing::ElementsAre(0x01));
+}
+
+TEST(AdvertisementCapabilitiesTest, ParseUnknownBitOnlyIsEmpty) {
+  uint8_t data[] = {0b00000010};
+  AdvertisementCapabilities capabilities =
+      AdvertisementCapabilities::Parse(data);
+  EXPECT_TRUE(capabilities.IsEmpty());
+  EXPECT_TRUE(capabilities.ToBytes().empty());
+}
+
+TEST(AdvertisementCapabilitiesTest, AddInvalidIsIgnored) {
+  AdvertisementCapabilities capabilities({});
+  capabilities.Add(AdvertisementCapabilities::Capability::kInvalid);
+  EXPECT_TRUE(capabilities.IsEmpty());
+  EXPECT_TRUE(capabilities.ToBytes().empty());
+}
+
+TEST(AdvertisementCapabilitiesTest, RepeatedAddsStayBounded) {
+  AdvertisementCapabilities capabilities({});
+  for (int i = 0; i < 10000; ++i) {
+    capabilities.Add(AdvertisementCapabilities::Capability::kFileSync);
+  }
+  EXPECT_THAT(capabilities.ToBytes(), testing::ElementsAre(0x01));
+}
+
 }  // namespace
 }  // namespace nearby::sharing
