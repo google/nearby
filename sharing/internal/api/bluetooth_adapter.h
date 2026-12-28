@@ -75,6 +75,9 @@ class BluetoothAdapter {
   // Indicates whether the adapter supports BLE Peripheral Role.
   virtual bool IsPeripheralRoleSupported() const = 0;
 
+  // Indicates whether the adapter supports BLE Central Role.
+  virtual bool IsCentralRoleSupported() const = 0;
+
   // Returns the status of the browser's Bluetooth permission status.
   virtual PermissionStatus GetOsPermissionStatus() const = 0;
 
