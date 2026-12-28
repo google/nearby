@@ -41,6 +41,7 @@ class MockBluetoothAdapter : public nearby::sharing::api::BluetoothAdapter {
   MOCK_METHOD(bool, IsAdvertisementOffloadSupported, (), (const, override));
   MOCK_METHOD(bool, IsExtendedAdvertisingSupported, (), (const, override));
   MOCK_METHOD(bool, IsPeripheralRoleSupported, (), (const, override));
+  MOCK_METHOD(bool, IsCentralRoleSupported, (), (const, override));
   MOCK_METHOD(PermissionStatus, GetOsPermissionStatus, (), (const, override));
   MOCK_METHOD(void, SetPowered,
               (bool powered, std::function<void()> success_callback,

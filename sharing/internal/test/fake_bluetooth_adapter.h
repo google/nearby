@@ -67,6 +67,10 @@ class FakeBluetoothAdapter : public sharing::api::BluetoothAdapter {
     return is_peripheral_role_supported_;
   }
 
+  bool IsCentralRoleSupported() const override {
+    return is_central_role_supported_;
+  }
+
   sharing::api::BluetoothAdapter::PermissionStatus GetOsPermissionStatus()
       const override {
     return sharing::api::BluetoothAdapter::PermissionStatus::kAllowed;
@@ -158,6 +162,11 @@ class FakeBluetoothAdapter : public sharing::api::BluetoothAdapter {
     is_peripheral_role_supported_ = is_supported;
   }
 
+  // Mock the behavior where the device does not support BLE Central Role
+  void SetCentralRoleSupported(bool is_supported) {
+    is_central_role_supported_ = is_supported;
+  }
+
   int GetNumPresentReceivedFromOS() { return num_present_received_; }
   int GetNumPoweredReceivedFromOS() { return num_powered_received_; }
 
@@ -171,6 +180,7 @@ class FakeBluetoothAdapter : public sharing::api::BluetoothAdapter {
   bool is_advertisement_offload_supported_ = true;
   bool is_extended_advertising_supported_ = true;
   bool is_peripheral_role_supported_ = true;
+  bool is_central_role_supported_ = true;
   int num_present_received_;
   int num_powered_received_;
 };
