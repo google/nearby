@@ -35,6 +35,7 @@ namespace nearby::connections {
 
 Mediums::Mediums()
     : bluetooth_classic_(CreateBluetoothClassic(bluetooth_radio_)),
+      ble_(bluetooth_radio_, bluetooth_classic_.get()),
       wifi_aware_(CreateWifiAware()),
       wifi_direct_(CreateWifiDirect()),
 #ifndef NO_WEBRTC

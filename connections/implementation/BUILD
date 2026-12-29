@@ -390,7 +390,6 @@ cc_library(
         "//connections/implementation/mediums:bluetooth_radio",
         "//connections/implementation/mediums:utils",
         "//connections/implementation/mediums:webrtc",
-        "//connections/implementation/mediums/advertisements:dct_advertisement",
         "//connections/implementation/mediums/advertisements:util",
         "//connections/implementation/mediums/awdl",
         "//connections/implementation/mediums/ble:ble_socket",

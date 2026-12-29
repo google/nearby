@@ -37,6 +37,7 @@
 #include "connections/implementation/mediums/ble/discovered_peripheral_callback.h"
 #include "connections/implementation/mediums/ble/discovered_peripheral_tracker.h"
 #include "connections/implementation/mediums/ble/instant_on_lost_manager.h"
+#include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_medium.h"
@@ -85,7 +86,10 @@ class Ble final : public PcpMedium {
     kDct = 2,
   };
 
-  explicit Ble(BluetoothRadio& bluetooth_radio);
+  // `bluetooth_classic`, if non-null, must outlive this `Ble` instance.
+  explicit Ble(
+      BluetoothRadio& bluetooth_radio,
+      BluetoothClassicInterface* absl_nullable bluetooth_classic = nullptr);
   ~Ble() override;
 
   location::nearby::proto::connections::Medium GetMedium() const override {
@@ -205,6 +209,14 @@ class Ble final : public PcpMedium {
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool IsAcceptingL2capConnections(const std::string& service_id)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
+      ClientProxy& client, const PcpAdvertisingParams& params,
+      IncomingConnectionCallback on_incoming) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpAdvertising(ClientProxy& client) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,
@@ -355,7 +367,8 @@ class Ble final : public PcpMedium {
   SingleThreadExecutor serial_executor_;
 
   mutable absl::Mutex mutex_;
-  BluetoothRadio& radio_ ABSL_GUARDED_BY(mutex_);
+  BluetoothRadio& radio_;
+  BluetoothClassicInterface* absl_nullable bluetooth_classic_ = nullptr;
   BluetoothAdapter& adapter_ ABSL_GUARDED_BY(mutex_);
   BleMedium medium_ ABSL_GUARDED_BY(mutex_){adapter_};
   absl::btree_map<std::string, AdvertisingInfo> advertising_infos_

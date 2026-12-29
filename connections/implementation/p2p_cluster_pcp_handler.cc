@@ -42,8 +42,6 @@
 #include "connections/implementation/endpoint_manager.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/injected_bluetooth_device_store.h"
-#include "connections/implementation/mediums/advertisements/advertisement_util.h"
-#include "connections/implementation/mediums/advertisements/dct_advertisement.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/ble.h"
 #include "connections/implementation/mediums/ble/ble_socket.h"
@@ -99,16 +97,6 @@ using ::nearby::analytics::OperationResultWithMedium;
 ByteArray P2pClusterPcpHandler::GenerateHash(const std::string& source,
                                              size_t size) {
   return Utils::Sha256Hash(source, size);
-}
-
-bool P2pClusterPcpHandler::ShouldAdvertiseBluetoothMacOverBle(
-    PowerLevel power_level) {
-  return power_level == PowerLevel::kHighPower;
-}
-
-bool P2pClusterPcpHandler::ShouldAcceptBluetoothConnections(
-    const AdvertisingOptions& advertising_options) {
-  return advertising_options.enable_bluetooth_listening;
 }
 
 P2pClusterPcpHandler::P2pClusterPcpHandler(
@@ -269,10 +257,10 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
   }
 
   if (advertising_options.allowed.ble) {
-    ErrorOr<Medium> ble_result = {Error(OperationResultCode::DETAIL_UNKNOWN)};
-    ble_result = StartBleAdvertising(client, service_id, local_endpoint_id,
-                                     local_endpoint_info, advertising_options,
-                                     web_rtc_state);
+    ErrorOr<Medium> ble_result = ble_medium_.StartPcpAdvertising(
+        *client, advertising_params,
+        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                         this));
     if (ble_result.has_value() && ble_result.value() != UNKNOWN_MEDIUM) {
       VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: Ble added";
       mediums_started_successfully.push_back(ble_result.value());
@@ -315,13 +303,7 @@ Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
 
   wifi_lan_medium_.StopPcpAdvertising(*client);
 
-  ble_medium_.StopAdvertising(client->GetAdvertisingServiceId());
-  ble_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableBleL2cap)) {
-    ble_medium_.StopAcceptingL2capConnections(
-        client->GetAdvertisingServiceId());
-  }
+  ble_medium_.StopPcpAdvertising(*client);
 
   wifi_aware_medium_.StopPcpAdvertising(*client);
 
@@ -1577,11 +1559,10 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
           GetOperationResultWithMediumByResultCode(
               client, BLE, update_index, OperationResultCode::DETAIL_SUCCESS));
     } else {
-      ErrorOr<Medium> ble_result = {Error(OperationResultCode::DETAIL_UNKNOWN)};
-      ble_result = StartBleAdvertising(
-          client, std::string(service_id), std::string(local_endpoint_id),
-          ByteArray(std::string(local_endpoint_info)), advertising_options,
-          web_rtc_state);
+      ErrorOr<Medium> ble_result = ble_medium_.StartPcpAdvertising(
+          *client, advertising_params,
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                           this));
       if (ble_result.has_value() && ble_result.value() != UNKNOWN_MEDIUM) {
         restarted_mediums.push_back(BLE);
       } else {
@@ -2066,222 +2047,6 @@ void P2pClusterPcpHandler::BleConnectionAcceptedHandler2(
                                    std::move(channel), BLE, device_type);
             }
           });
-}
-
-ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
-    ClientProxy* client, const std::string& service_id,
-    const std::string& local_endpoint_id, const ByteArray& local_endpoint_info,
-    const AdvertisingOptions& advertising_options, WebRtcState web_rtc_state) {
-  bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
-      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
-  // Start listening for connections before advertising in case a connection
-  // request comes in very quickly. BLE allows connecting over BLE itself, as
-  // well as advertising the Bluetooth MAC address to allow connecting over
-  // Bluetooth Classic.
-  LOG(INFO) << "P2pClusterPcpHandler::StartBleAdvertising: service_id="
-            << service_id << " : start";
-
-  // If L2CAP is enabled, this will be overwritten by the actual result.
-  ErrorOr<int> ble_l2cap_result{
-      Error{OperationResultCode::MEDIUM_UNAVAILABLE_L2CAP_NOT_AVAILABLE}};
-  if (!ble_medium_.IsAcceptingConnections(service_id)) {
-    // TODO(b/380411884): Remove this check since we shouldn't enable radio by
-    // NC.
-    if (!bluetooth_radio_.Enable()) {
-      LOG(WARNING)
-          << "In StartBleAdvertising("
-          << absl::BytesToHexString(local_endpoint_info.data())
-          << "), client=" << client->GetClientId()
-          << " failed to start accepting for incoming BLE connections to "
-             "service_id="
-          << service_id;
-      return {Error(OperationResultCode::DEVICE_STATE_RADIO_ENABLING_FAILURE)};
-    }
-    // TODO: b/419654808 - Add more tests for StartAcceptingL2capConnections
-    // below.
-    if (NearbyFlags::GetInstance().GetBoolFlag(
-            config_package_nearby::nearby_connections_feature::
-                kEnableBleL2cap)) {
-      if (refactor_ble_l2cap) {
-        ble_l2cap_result = ble_medium_.StartAcceptingL2capConnections(
-            service_id,
-            absl::bind_front(
-                &P2pClusterPcpHandler::BleConnectionAcceptedHandler2, this,
-                client, NearbyDevice::Type::kConnectionsDevice));
-      } else {
-        ble_l2cap_result = ble_medium_.StartAcceptingL2capConnections(
-            service_id,
-            absl::bind_front(
-                &P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler, this,
-                client, NearbyDevice::Type::kConnectionsDevice));
-      }
-    }
-
-    ErrorOr<bool> ble_result = false;
-    if (refactor_ble_l2cap) {
-      ble_result = ble_medium_.StartAcceptingConnections(
-          service_id,
-          absl::bind_front(&P2pClusterPcpHandler::BleConnectionAcceptedHandler2,
-                           this, client,
-                           NearbyDevice::Type::kConnectionsDevice));
-    } else {
-      ble_result = ble_medium_.StartAcceptingConnections(
-          service_id,
-          absl::bind_front(&P2pClusterPcpHandler::BleConnectionAcceptedHandler,
-                           this, client,
-                           NearbyDevice::Type::kConnectionsDevice));
-    }
-    if (ble_result.has_error() && ble_l2cap_result.has_error()) {
-      LOG(WARNING)
-          << "In StartBleAdvertising("
-          << absl::BytesToHexString(local_endpoint_info.data())
-          << "), client=" << client->GetClientId()
-          << " failed to start accepting for incoming BLE connections to "
-             "service_id="
-          << service_id;
-      return {Error(ble_result.error().operation_result_code().value())};
-    }
-    LOG(INFO)
-        << "In StartBleAdvertising("
-        << absl::BytesToHexString(local_endpoint_info.data())
-        << "), client=" << client->GetClientId()
-        << " started accepting for incoming BLE connections to service_id="
-        << service_id;
-  }
-
-  PowerLevel power_level = advertising_options.low_power
-                               ? PowerLevel::kLowPower
-                               : PowerLevel::kHighPower;
-  if (ShouldAdvertiseBluetoothMacOverBle(power_level) ||
-      ShouldAcceptBluetoothConnections(advertising_options)) {
-    if (bluetooth_medium_.IsAvailable() &&
-        !bluetooth_medium_.IsAcceptingConnections(service_id)) {
-      // TODO(b/380411884): Remove this check since we shouldn't enable radio by
-      // NC.
-      if (!bluetooth_radio_.Enable()) {
-        LOG(WARNING)
-            << "In BT StartBleAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " failed to start accepting for incoming BLE connections to "
-               "service_id="
-            << service_id;
-        return {
-            Error(OperationResultCode::DEVICE_STATE_RADIO_ENABLING_FAILURE)};
-      }
-      ErrorOr<bool> accept_result = bluetooth_medium_.StartAcceptingConnections(
-          service_id,
-          absl::bind_front(
-              &P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler, this,
-              client, NearbyDevice::Type::kConnectionsDevice));
-      if (accept_result.has_error()) {
-        LOG(WARNING)
-            << "In BT StartBleAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " failed to start accepting for incoming BLE connections to "
-               "service_id="
-            << service_id;
-        ble_medium_.StopAcceptingConnections(service_id);
-        return {Error(accept_result.error().operation_result_code().value())};
-      }
-      LOG(INFO)
-          << "In BT StartBleAdvertising("
-          << absl::BytesToHexString(local_endpoint_info.data())
-          << "), client=" << client->GetClientId()
-          << " started accepting for incoming BLE connections to service_id="
-          << service_id;
-    }
-  }
-
-  LOG(INFO) << "In StartBleAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " start to generate BleAdvertisement with service_id="
-            << service_id << ", local endpoint_id=" << local_endpoint_id;
-  // Generate a BleAdvertisement. If a fast advertisement service UUID was
-  // provided, create a fast BleAdvertisement.
-  ByteArray advertisement_bytes;
-  bool fast_advertisement =
-      !advertising_options.fast_advertisement_service_uuid.empty();
-  if (fast_advertisement) {
-    advertisement_bytes = ByteArray(
-        BleAdvertisement(kBleAdvertisementVersion, GetPcp(), local_endpoint_id,
-                         local_endpoint_info, /*uwb_address=*/ByteArray{}));
-  } else {
-    const ByteArray service_id_hash =
-        GenerateHash(service_id, BleAdvertisement::kServiceIdHashLength);
-    MacAddress bluetooth_mac_address;
-    if (bluetooth_medium_.IsAvailable() &&
-        ShouldAdvertiseBluetoothMacOverBle(power_level))
-      bluetooth_mac_address = bluetooth_medium_.GetAddress();
-
-    advertisement_bytes = ByteArray(BleAdvertisement(
-        kBleAdvertisementVersion, GetPcp(), service_id_hash, local_endpoint_id,
-        local_endpoint_info, bluetooth_mac_address,
-        /*uwb_address=*/ByteArray{}, web_rtc_state));
-  }
-
-  ByteArray dct_advertisement_bytes;
-  if (client->IsDctEnabled() && ble_l2cap_result.has_value()) {
-    // Try to read device name from local_endpoint_info.
-    std::optional<std::string> device_name =
-        advertisements::ReadDeviceName(local_endpoint_info);
-    uint16_t psm = ble_l2cap_result.value();
-    if (device_name.has_value()) {
-      std::optional<advertisements::ble::DctAdvertisement> dct_advertisement =
-          advertisements::ble::DctAdvertisement::Create(
-              service_id, *device_name, psm, client->GetDctDedup());
-      if (dct_advertisement.has_value()) {
-        dct_advertisement_bytes = ByteArray(dct_advertisement->ToData());
-      }
-    }
-  }
-  if (advertisement_bytes.Empty() && dct_advertisement_bytes.Empty()) {
-    LOG(WARNING) << "In StartBleAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " failed to create an advertisement (fast_advertisement="
-                 << fast_advertisement
-                 << ", local_endpoint_info size=" << local_endpoint_info.size()
-                 << ").";
-    ble_medium_.StopAcceptingConnections(service_id);
-    return {Error(OperationResultCode::NEARBY_BLE_ADVERTISE_TO_BYTES_FAILURE)};
-  }
-
-  LOG(INFO) << "In StartBleAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " generated BleAdvertisement with service_id=" << service_id;
-
-  ErrorOr<bool> ble_result = false;
-  if (dct_advertisement_bytes.Empty()) {
-    ble_result = ble_medium_.StartAdvertising(
-        service_id, power_level,
-        advertising_options.fast_advertisement_service_uuid.empty()
-            ? Ble::AdvertisingType::kRegular
-            : Ble::AdvertisingType::kFast,
-        advertisement_bytes);
-  } else {
-    ble_result = ble_medium_.StartAdvertising(service_id, power_level,
-                                              Ble::AdvertisingType::kDct,
-                                              dct_advertisement_bytes);
-  }
-  if (ble_result.has_error()) {
-    LOG(WARNING) << "In StartBleAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " couldn't start BLE Advertising with BleAdvertisement "
-                 << absl::BytesToHexString(advertisement_bytes.data());
-    ble_medium_.StopAcceptingConnections(service_id);
-    return {Error(ble_result.error().operation_result_code().value())};
-  }
-  LOG(INFO) << "In StartBleAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " started BLE Advertising with BleAdvertisement "
-            << absl::BytesToHexString(advertisement_bytes.data());
-  return {BLE};
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(

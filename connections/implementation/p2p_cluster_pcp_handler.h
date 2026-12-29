@@ -47,11 +47,9 @@
 #include "connections/implementation/mediums/wifi_lan.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_medium_types.h"
-#include "connections/implementation/webrtc_state.h"
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/medium_selector.h"
 #include "connections/out_of_band_connection_metadata.h"
-#include "connections/power_level.h"
 #include "connections/status.h"
 #include "connections/v3/connection_listening_options.h"
 #include "internal/interop/device.h"
@@ -184,9 +182,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       BleAdvertisement::Version::kV1;
 
   static ByteArray GenerateHash(const std::string& source, size_t size);
-  static bool ShouldAdvertiseBluetoothMacOverBle(PowerLevel power_level);
-  static bool ShouldAcceptBluetoothConnections(
-      const AdvertisingOptions& advertising_options);
 
   // Bluetooth
   bool IsRecognizedBluetoothEndpoint(const std::string& name_string,
@@ -260,11 +255,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                      NearbyDevice::Type device_type,
                                      std::unique_ptr<mediums::BleSocket> socket,
                                      const std::string& service_id);
-  ErrorOr<location::nearby::proto::connections::Medium> StartBleAdvertising(
-      ClientProxy* client, const std::string& service_id,
-      const std::string& local_endpoint_id,
-      const ByteArray& local_endpoint_info,
-      const AdvertisingOptions& advertising_options, WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartBleScanning(
       ClientProxy* client, const std::string& service_id,
       const DiscoveryOptions& discovery_options);

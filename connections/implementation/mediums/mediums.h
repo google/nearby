@@ -71,13 +71,16 @@ class Mediums {
   // destruction.
   //
   // 1) Construction: The individual mediums have a dependency on the
-  // corresponding radio, so the radio must be initialized first.
+  // corresponding radio, so the radio must be initialized first. Additionally,
+  // `bluetooth_classic_` must be initialized before `ble_` because `ble_` holds
+  // a non-owning pointer to `bluetooth_classic_`.
   //
   // 2) Destruction: The individual mediums should be shut down before the
-  // corresponding radio.
+  // corresponding radio, and `ble_` must be destroyed before
+  // `bluetooth_classic_`.
   BluetoothRadio bluetooth_radio_;
   const std::unique_ptr<BluetoothClassicInterface> bluetooth_classic_;
-  Ble ble_{bluetooth_radio_};
+  Ble ble_;
   Wifi wifi_;
   WifiLan wifi_lan_;
   const std::unique_ptr<WifiAwareInterface> wifi_aware_;
