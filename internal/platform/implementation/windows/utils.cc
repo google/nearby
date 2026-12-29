@@ -40,6 +40,7 @@
 #include "internal/platform/uuid.h"
 #include "winrt/Windows.Foundation.Collections.h"
 #include "winrt/Windows.Networking.Connectivity.h"
+#include "winrt/Windows.Storage.Streams.h"
 #include "winrt/base.h"
 
 namespace nearby::windows {
@@ -87,6 +88,24 @@ winrt::guid nearby_uuid_to_winrt_guid(Uuid uuid) {
 bool is_nearby_uuid_equal_to_winrt_guid(const Uuid& uuid,
                                         const ::winrt::guid& guid) {
   return uuid == winrt_guid_to_nearby_uuid(guid);
+}
+
+std::string ReadBufferToString(
+    const winrt::Windows::Storage::Streams::IBuffer& buffer) {
+  if (buffer == nullptr) {
+    return "";
+  }
+  uint32_t length = buffer.Length();
+  if (length == 0) {
+    return "";
+  }
+  std::string data(length, '\0');
+  winrt::Windows::Storage::Streams::DataReader reader =
+      winrt::Windows::Storage::Streams::DataReader::FromBuffer(buffer);
+  for (uint32_t i = 0; i < length; ++i) {
+    data[i] = static_cast<char>(reader.ReadByte());
+  }
+  return data;
 }
 
 bool InspectableReader::ReadBoolean(IInspectable inspectable) {

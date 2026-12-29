@@ -28,6 +28,7 @@
 #include "internal/platform/logging.h"
 #include "internal/platform/uuid.h"
 #include "winrt/Windows.Foundation.h"
+#include "winrt/Windows.Storage.Streams.h"
 #include "winrt/base.h"
 
 namespace nearby {
@@ -70,6 +71,10 @@ winrt::guid nearby_uuid_to_winrt_guid(Uuid uuid);
 // Check whether Uuid and guid is the same value.
 bool is_nearby_uuid_equal_to_winrt_guid(const Uuid& uuid,
                                         const ::winrt::guid& guid);
+
+// Copies the bytes of a WinRT IBuffer into a std::string.
+std::string ReadBufferToString(
+    const winrt::Windows::Storage::Streams::IBuffer& buffer);
 
 // Returns the DNS host name of the computer or std::nullopt if it fails.
 std::optional<std::wstring> GetDnsHostName();

@@ -17,6 +17,7 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <optional>
@@ -38,6 +39,7 @@
 #include "winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h"
 #include "winrt/Windows.Devices.Bluetooth.h"
 #include "winrt/Windows.Foundation.Collections.h"
+#include "winrt/Windows.Foundation.h"
 #include "winrt/base.h"
 
 namespace nearby {
@@ -173,6 +175,64 @@ class BleGattServer : public api::ble::GattServer {
           GattServiceProvider::AdvertisementStatusChanged_revoker>>
       service_provider_advertisement_changed_revoker_ ABSL_GUARDED_BY(mutex_);
 };
+
+namespace gatt_server_internal {
+
+inline constexpr uint8_t kAttWriteNotPermitted = 0x03;
+inline constexpr uint8_t kAttUnlikelyError = 0x0E;
+
+// Completes a WinRT Deferral, catching and logging any exception.
+void CompleteWinRtDeferral(winrt::Windows::Foundation::Deferral deferral);
+
+// Completes a WinRT Deferral on scope exit unless ownership is released.
+class ScopedDeferral {
+ public:
+  ScopedDeferral() = default;
+  ScopedDeferral(const ScopedDeferral&) = delete;
+  ScopedDeferral& operator=(const ScopedDeferral&) = delete;
+  ~ScopedDeferral() { Complete(); }
+
+  void Reset(winrt::Windows::Foundation::Deferral deferral);
+  winrt::Windows::Foundation::Deferral Release();
+  void Complete();
+
+ private:
+  winrt::Windows::Foundation::Deferral deferral_{nullptr};
+};
+
+// Tracks an asynchronous GATT write request and ensures its WinRT deferral is
+// completed even if the response callback is dropped without being invoked.
+class WriteContext {
+ public:
+  WriteContext(
+      winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+          GattWriteRequest request,
+      winrt::Windows::Foundation::Deferral deferral);
+  WriteContext(const WriteContext&) = delete;
+  WriteContext& operator=(const WriteContext&) = delete;
+  ~WriteContext();
+
+  void Respond(absl::Status status) ABSL_LOCKS_EXCLUDED(mutex_);
+
+ private:
+  absl::Mutex mutex_;
+  bool completed_ ABSL_GUARDED_BY(mutex_) = false;
+  winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattWriteRequest
+      request_ ABSL_GUARDED_BY(mutex_);
+  winrt::Windows::Foundation::Deferral deferral_ ABSL_GUARDED_BY(mutex_);
+};
+
+// Validates the target characteristic for a write request. Returns an ATT error
+// code if the write should be rejected, or std::nullopt if allowed.
+std::optional<uint8_t> ValidateCharacteristicWrite(
+    const std::optional<api::ble::GattCharacteristic>& matched_characteristic);
+
+// Extracts the remote 48-bit Bluetooth address from a WinRT BluetoothDeviceId
+// string when present, falling back to a hash otherwise.
+api::ble::BlePeripheral::UniqueId ResolveRemoteDeviceId(
+    absl::string_view device_id);
+
+}  // namespace gatt_server_internal
 
 }  // namespace windows
 }  // namespace nearby

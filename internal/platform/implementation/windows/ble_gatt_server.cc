@@ -25,9 +25,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -37,8 +40,10 @@
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/utils.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/mac_address.h"
 #include "internal/platform/uuid.h"
 #include "winrt/Windows.Foundation.Collections.h"
+#include "winrt/Windows.Foundation.h"
 #include "winrt/Windows.Storage.Streams.h"
 #include "winrt/base.h"
 
@@ -77,7 +82,12 @@ using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
 using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
     GattSubscribedClient;
 using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+    GattWriteOption;
+using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+    GattWriteRequest;
+using ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
     GattWriteRequestedEventArgs;
+using ::winrt::Windows::Foundation::Deferral;
 using ::winrt::Windows::Foundation::Collections::IVectorView;
 using ::winrt::Windows::Storage::Streams::Buffer;
 using ::winrt::Windows::Storage::Streams::DataWriter;
@@ -592,8 +602,81 @@ void BleGattServer::SetCloseNotifier(absl::AnyInvocable<void()> notifier) {
         GattLocalCharacteristic const& gatt_local_characteristic,
     ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
         GattWriteRequestedEventArgs args) {
-  // In Nearby Connections, don't support write characteristics right now.
-  throw std::logic_error("Not implemented.");
+  gatt_server_internal::ScopedDeferral deferral_guard;
+  try {
+    deferral_guard.Reset(args.GetDeferral());
+
+    Uuid characteristic_uuid =
+        winrt_guid_to_nearby_uuid(gatt_local_characteristic.Uuid());
+    std::optional<api::ble::GattCharacteristic> matched_characteristic;
+    {
+      absl::MutexLock lock(mutex_);
+      for (const auto& characteristic_data : gatt_characteristic_datas_) {
+        if (characteristic_data.gatt_characteristic.uuid ==
+            characteristic_uuid) {
+          matched_characteristic = characteristic_data.gatt_characteristic;
+          break;
+        }
+      }
+    }
+
+    GattWriteRequest request = args.GetRequestAsync().get();
+    if (request == nullptr) {
+      return {};
+    }
+
+    std::optional<uint8_t> validation_error =
+        gatt_server_internal::ValidateCharacteristicWrite(
+            matched_characteristic);
+    if (validation_error.has_value()) {
+      if (request.Option() == GattWriteOption::WriteWithResponse) {
+        request.RespondWithProtocolError(*validation_error);
+      }
+      return {};
+    }
+
+    if (gatt_connection_callback_.on_characteristic_write_cb == nullptr) {
+      if (request.Option() == GattWriteOption::WriteWithResponse) {
+        request.RespondWithProtocolError(
+            gatt_server_internal::kAttUnlikelyError);
+      }
+      return {};
+    }
+
+    auto session = args.Session();
+    auto bluetooth_device_id =
+        session != nullptr ? session.DeviceId() : nullptr;
+    if (bluetooth_device_id == nullptr) {
+      if (request.Option() == GattWriteOption::WriteWithResponse) {
+        request.RespondWithProtocolError(
+            gatt_server_internal::kAttUnlikelyError);
+      }
+      return {};
+    }
+
+    std::string data = ReadBufferToString(request.Value());
+    std::string device_id = winrt::to_string(bluetooth_device_id.Id());
+    api::ble::BlePeripheral::UniqueId remote_device_id =
+        gatt_server_internal::ResolveRemoteDeviceId(device_id);
+    auto context = std::make_unique<gatt_server_internal::WriteContext>(
+        std::move(request), deferral_guard.Release());
+    gatt_connection_callback_.on_characteristic_write_cb(
+        remote_device_id, *matched_characteristic,
+        static_cast<int>(request.Offset()), data,
+        [context = std::move(context)](absl::Status status) {
+          context->Respond(status);
+        });
+    return {};
+  } catch (const winrt::hresult_error& error) {
+    LOG(ERROR) << __func__ << ": WinRT exception: " << error.code() << ": "
+               << winrt::to_string(error.message());
+  } catch (const std::exception& exception) {
+    LOG(ERROR) << __func__ << ": Exception: " << exception.what();
+  } catch (...) {
+    LOG(ERROR) << __func__ << ": Unknown exception.";
+  }
+
+  return {};
 }
 
 void BleGattServer::Characteristic_SubscribedClientsChanged(
@@ -749,5 +832,113 @@ BleGattServer::UpdateSubscribedClients(
 
   return std::nullopt;
 }
+
+namespace gatt_server_internal {
+
+void CompleteWinRtDeferral(Deferral deferral) {
+  if (deferral == nullptr) {
+    return;
+  }
+  try {
+    deferral.Complete();
+  } catch (const winrt::hresult_error& error) {
+    LOG(ERROR) << "WinRT exception completing GATT deferral: " << error.code()
+               << ": " << winrt::to_string(error.message());
+  } catch (const std::exception& exception) {
+    LOG(ERROR) << "Exception completing GATT deferral: " << exception.what();
+  } catch (...) {
+    LOG(ERROR) << "Unknown exception completing GATT deferral.";
+  }
+}
+
+void ScopedDeferral::Reset(Deferral deferral) {
+  Complete();
+  deferral_ = std::move(deferral);
+}
+
+Deferral ScopedDeferral::Release() {
+  Deferral released = std::move(deferral_);
+  deferral_ = nullptr;
+  return released;
+}
+
+void ScopedDeferral::Complete() {
+  if (deferral_ == nullptr) {
+    return;
+  }
+  Deferral deferral = std::move(deferral_);
+  deferral_ = nullptr;
+  CompleteWinRtDeferral(std::move(deferral));
+}
+
+WriteContext::WriteContext(GattWriteRequest request, Deferral deferral)
+    : request_(std::move(request)), deferral_(std::move(deferral)) {}
+
+WriteContext::~WriteContext() {
+  Respond(absl::CancelledError("Write callback dropped"));
+}
+
+void WriteContext::Respond(absl::Status status) {
+  GattWriteRequest request{nullptr};
+  Deferral deferral{nullptr};
+  {
+    absl::MutexLock lock(mutex_);
+    if (completed_) {
+      return;
+    }
+    completed_ = true;
+    request = std::move(request_);
+    request_ = nullptr;
+    deferral = std::move(deferral_);
+    deferral_ = nullptr;
+  }
+  if (request != nullptr) {
+    try {
+      if (request.Option() == GattWriteOption::WriteWithResponse) {
+        if (status.ok()) {
+          request.Respond();
+        } else {
+          request.RespondWithProtocolError(kAttUnlikelyError);
+        }
+      }
+    } catch (const winrt::hresult_error& error) {
+      LOG(ERROR) << "WinRT exception responding to GATT write: " << error.code()
+                 << ": " << winrt::to_string(error.message());
+    } catch (const std::exception& exception) {
+      LOG(ERROR) << "Exception responding to GATT write: " << exception.what();
+    } catch (...) {
+      LOG(ERROR) << "Unknown exception responding to GATT write.";
+    }
+  }
+  CompleteWinRtDeferral(std::move(deferral));
+}
+
+std::optional<uint8_t> ValidateCharacteristicWrite(
+    const std::optional<api::ble::GattCharacteristic>& matched_characteristic) {
+  if (!matched_characteristic.has_value()) {
+    return kAttUnlikelyError;
+  }
+  if ((matched_characteristic->permission & Permission::kWrite) ==
+      Permission::kNone) {
+    return kAttWriteNotPermitted;
+  }
+  return std::nullopt;
+}
+
+api::ble::BlePeripheral::UniqueId ResolveRemoteDeviceId(
+    absl::string_view device_id) {
+  size_t dash_pos = device_id.rfind('-');
+  if (dash_pos != absl::string_view::npos) {
+    MacAddress mac_address;
+    if (MacAddress::FromString(device_id.substr(dash_pos + 1), mac_address)) {
+      return static_cast<api::ble::BlePeripheral::UniqueId>(
+          mac_address.address());
+    }
+  }
+  return static_cast<api::ble::BlePeripheral::UniqueId>(
+      absl::HashOf(device_id));
+}
+
+}  // namespace gatt_server_internal
 
 }  // namespace nearby::windows
