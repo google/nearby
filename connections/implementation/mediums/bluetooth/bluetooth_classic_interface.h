@@ -43,7 +43,22 @@ class BluetoothClassicInterface : public PcpMedium {
   using AcceptedConnectionCallback = absl::AnyInvocable<void(
       const std::string& service_id, std::unique_ptr<EndpointChannel> channel)>;
 
+  using StartLegacyBleAdvertisingCallback = absl::AnyInvocable<bool(
+      const std::string& service_id, const std::string& local_endpoint_id,
+      const std::string& fast_advertisement_service_uuid) const>;
+  using StopLegacyBleAdvertisingCallback =
+      absl::AnyInvocable<void(const std::string& service_id) const>;
+
   ~BluetoothClassicInterface() override = default;
+
+  // Registers callbacks used on ChromeOS and Linux to start and stop legacy BLE
+  // advertising alongside Bluetooth Classic PCP advertising. Callers must clear
+  // these callbacks (by passing empty callbacks) and ensure no
+  // `StartPcpAdvertising` / `StopPcpAdvertising` calls are concurrently in
+  // flight before any objects captured by them (such as `Ble`) are destroyed.
+  virtual void SetLegacyBleAdvertisingCallbacks(
+      StartLegacyBleAdvertisingCallback start_cb,
+      StopLegacyBleAdvertisingCallback stop_cb) {}
 
   location::nearby::proto::connections::Medium GetMedium() const override {
     return location::nearby::proto::connections::Medium::BLUETOOTH;

@@ -94,6 +94,15 @@ class BluetoothClassicStub : public BluetoothClassicInterface {
                       MEDIUM_UNAVAILABLE_BLUETOOTH_NOT_AVAILABLE)};
   }
 
+  ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
+      ClientProxy& client, const PcpAdvertisingParams& params,
+      IncomingConnectionCallback on_incoming) override {
+    return {Error(location::nearby::proto::connections::OperationResultCode::
+                      MEDIUM_UNAVAILABLE_BLUETOOTH_NOT_AVAILABLE)};
+  }
+
+  void StopPcpAdvertising(ClientProxy& client) override {}
+
   ConnectResult ConnectToEndpoint(ClientProxy& client,
                                   DiscoveredEndpoint& endpoint) override {
     return ConnectResult{

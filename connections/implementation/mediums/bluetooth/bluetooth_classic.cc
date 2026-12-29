@@ -14,12 +14,15 @@
 
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <variant>
 
+#include "absl/strings/escaping.h"
 #include "absl/synchronization/mutex.h"
+#include "connections/implementation/bluetooth_device_name.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
@@ -27,14 +30,18 @@
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/status.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
+#include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
+#include "internal/platform/os_name.h"
 #include "internal/platform/uuid.h"
 #include "proto/connections_enums.pb.h"
 
@@ -445,6 +452,181 @@ bool BluetoothClassic::StopAcceptingConnections(const std::string& service_id) {
   }
 
   return true;
+}
+
+void BluetoothClassic::SetLegacyBleAdvertisingCallbacks(
+    StartLegacyBleAdvertisingCallback start_cb,
+    StopLegacyBleAdvertisingCallback stop_cb) {
+  absl::MutexLock lock(mutex_);
+  start_legacy_ble_advertising_cb_ =
+      start_cb ? std::make_shared<const StartLegacyBleAdvertisingCallback>(
+                     std::move(start_cb))
+               : nullptr;
+  stop_legacy_ble_advertising_cb_ =
+      stop_cb ? std::make_shared<const StopLegacyBleAdvertisingCallback>(
+                    std::move(stop_cb))
+              : nullptr;
+}
+
+ErrorOr<location::nearby::proto::connections::Medium>
+BluetoothClassic::StartPcpAdvertising(ClientProxy& client,
+                                      const PcpAdvertisingParams& params,
+                                      IncomingConnectionCallback on_incoming) {
+  LOG(INFO) << "BluetoothClassic::StartPcpAdvertising: service="
+            << params.service_id << ": start";
+  if (!IsAcceptingConnections(params.service_id)) {
+    ErrorOr<bool> error = true;
+    // TODO(b/380411884): Remove this check since we shouldn't enable radio by
+    // NC.
+    bool radio_enabled = radio_.Enable();
+    if (!radio_enabled) {
+      error = {Error(OperationResultCode::DEVICE_STATE_RADIO_ENABLING_FAILURE)};
+    } else {
+      ErrorOr<bool> accept_result = StartAcceptingConnections(
+          params.service_id,
+          [client_ptr = &client, device_type = params.device_type,
+           on_incoming = std::move(on_incoming)](
+              const std::string& service_id,
+              std::unique_ptr<EndpointChannel> channel) mutable {
+            if (!on_incoming) {
+              return;
+            }
+            ByteArray remote_device_info{channel->GetName()};
+            on_incoming(client_ptr, std::move(remote_device_info),
+                        std::move(channel),
+                        location::nearby::proto::connections::Medium::BLUETOOTH,
+                        device_type);
+          },
+          /*for_upgrade=*/false);
+      if (accept_result.has_error()) {
+        error = {Error(accept_result.error().operation_result_code().value())};
+      }
+    }
+    if (error.has_error()) {
+      LOG(WARNING) << "In BluetoothClassic::StartPcpAdvertising("
+                   << absl::BytesToHexString(
+                          params.local_endpoint_info.AsStringView())
+                   << "), client=" << client.GetClientId()
+                   << " failed to start listening for incoming Bluetooth "
+                      "connections to service_id="
+                   << params.service_id;
+      return {Error(error.error().operation_result_code().value())};
+    }
+    LOG(INFO) << "In BluetoothClassic::StartPcpAdvertising("
+              << absl::BytesToHexString(
+                     params.local_endpoint_info.AsStringView())
+              << "), client=" << client.GetClientId()
+              << " started listening for incoming Bluetooth connections to "
+                 "service_id="
+              << params.service_id;
+  }
+
+  const ByteArray service_id_hash = Utils::Sha256Hash(
+      params.service_id, BluetoothDeviceName::kServiceIdHashLength);
+  std::string device_name(BluetoothDeviceName(
+      BluetoothDeviceName::Version::kV1, params.pcp, params.local_endpoint_id,
+      service_id_hash, params.local_endpoint_info, ByteArray{},
+      params.web_rtc_state));
+  if (device_name.empty()) {
+    LOG(WARNING) << "In BluetoothClassic::StartPcpAdvertising("
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "), client=" << client.GetClientId()
+                 << " failed to generate BluetoothDeviceName {version="
+                 << static_cast<int>(BluetoothDeviceName::Version::kV1)
+                 << ", pcp=" << static_cast<int>(params.pcp)
+                 << ", endpoint_id=" << params.local_endpoint_id
+                 << ", service_id_hash="
+                 << absl::BytesToHexString(service_id_hash.AsStringView())
+                 << ", endpoint_info="
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "}.";
+    StopAcceptingConnections(params.service_id);
+    return {Error(
+        OperationResultCode::NEARBY_BLUETOOTH_ADVERTISE_TO_BYTES_FAILURE)};
+  }
+  LOG(INFO) << "In BluetoothClassic::StartPcpAdvertising("
+            << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+            << "), client=" << client.GetClientId()
+            << " generated BluetoothDeviceName " << device_name
+            << " with service_id=" << params.service_id;
+
+  ErrorOr<bool> bluetooth_result = TurnOnDiscoverability(device_name);
+  if (bluetooth_result.has_error()) {
+    LOG(INFO) << "In BluetoothClassic::StartPcpAdvertising("
+              << absl::BytesToHexString(
+                     params.local_endpoint_info.AsStringView())
+              << "), client=" << client.GetClientId()
+              << " couldn't start Bluetooth advertising with "
+                 "BluetoothDeviceName "
+              << device_name;
+    StopAcceptingConnections(params.service_id);
+    return {Error(bluetooth_result.error().operation_result_code().value())};
+  }
+  LOG(INFO) << "In BluetoothClassic::StartPcpAdvertising("
+            << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+            << "), client=" << client.GetClientId()
+            << " started Bluetooth advertising with BluetoothDeviceName "
+            << device_name;
+
+  if (api::ImplementationPlatform::GetCurrentOS() == api::OSName::kChromeOS ||
+      api::ImplementationPlatform::GetCurrentOS() == api::OSName::kLinux) {
+    std::shared_ptr<const StartLegacyBleAdvertisingCallback> start_cb;
+    {
+      absl::MutexLock lock(mutex_);
+      start_cb = start_legacy_ble_advertising_cb_;
+    }
+    if (start_cb &&
+        !(*start_cb)(
+            params.service_id, params.local_endpoint_id,
+            params.advertising_options.fast_advertisement_service_uuid)) {
+      LOG(WARNING) << "BluetoothClassic::StartPcpAdvertising: "
+                      "BLE legacy failed, revert BTC";
+      TurnOffDiscoverability();
+      StopAcceptingConnections(params.service_id);
+      return {location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM};
+    }
+  }
+
+  {
+    absl::MutexLock lock(mutex_);
+    advertiser_client_id_ = client.GetClientId();
+  }
+  return {location::nearby::proto::connections::Medium::BLUETOOTH};
+}
+
+void BluetoothClassic::StopPcpAdvertising(ClientProxy& client) {
+  bool should_turn_off = false;
+  std::int64_t current_advertiser_id = 0;
+  {
+    absl::MutexLock lock(mutex_);
+    current_advertiser_id = advertiser_client_id_;
+    if (client.GetClientId() == advertiser_client_id_) {
+      should_turn_off = true;
+      advertiser_client_id_ = 0;
+    }
+  }
+  if (should_turn_off) {
+    TurnOffDiscoverability();
+    if (api::ImplementationPlatform::GetCurrentOS() == api::OSName::kChromeOS ||
+        api::ImplementationPlatform::GetCurrentOS() == api::OSName::kLinux) {
+      std::shared_ptr<const StopLegacyBleAdvertisingCallback> stop_cb;
+      {
+        absl::MutexLock lock(mutex_);
+        stop_cb = stop_legacy_ble_advertising_cb_;
+      }
+      if (stop_cb) {
+        (*stop_cb)(client.GetAdvertisingServiceId());
+      }
+    }
+  } else {
+    LOG(INFO) << "Skipped BT TurnOffDiscoverability for client="
+              << client.GetClientId()
+              << ", client that turned on discoverability is "
+              << current_advertiser_id;
+  }
+  StopAcceptingConnections(client.GetAdvertisingServiceId());
 }
 
 ConnectResult BluetoothClassic::ConnectToEndpoint(

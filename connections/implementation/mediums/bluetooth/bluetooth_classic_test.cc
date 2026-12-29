@@ -21,26 +21,34 @@
 #include <utility>
 
 #include "gtest/gtest.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "connections/implementation/bluetooth_device_name.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"  // IWYU pragma: keep
 #include "connections/implementation/mediums/bluetooth_radio.h"
+#include "connections/implementation/mediums/utils.h"
+#include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/status.h"
+#include "connections/strategy.h"
+#include "internal/interop/device.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
+#include "internal/platform/os_name.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -837,6 +845,274 @@ TEST_F(BluetoothClassicTest, ConnectToEndpointReturnsBluetoothErrorOnFailure) {
   EXPECT_EQ(result.endpoint_channel, nullptr);
 }
 
+TEST_F(BluetoothClassicTest, StartAndStopPcpAdvertising) {
+  ClientProxy server_client;
+  ClientProxy other_client;
+  ClientProxy connecting_client;
+  std::string service_id(kServiceId1);
+  server_client.StartedAdvertising(service_id, Strategy::kP2pCluster, {}, {},
+                                   {});
+  other_client.StartedAdvertising(service_id, Strategy::kP2pCluster, {}, {},
+                                  {});
+
+  const bool expect_legacy_ble =
+      api::ImplementationPlatform::GetCurrentOS() == api::OSName::kChromeOS ||
+      api::ImplementationPlatform::GetCurrentOS() == api::OSName::kLinux;
+
+  bool legacy_start_called = false;
+  std::string legacy_start_service_id;
+  std::string legacy_start_endpoint_id;
+  std::string legacy_start_fast_uuid;
+  bool legacy_stop_called = false;
+  std::string legacy_stop_service_id;
+
+  absl::Notification incoming_latch;
+  ClientProxy* accepted_client = nullptr;
+  ByteArray accepted_endpoint_info;
+  std::unique_ptr<EndpointChannel> accepted_channel;
+  location::nearby::proto::connections::Medium accepted_medium =
+      location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM;
+  NearbyDevice::Type accepted_device_type = NearbyDevice::Type::kUnknownDevice;
+
+  // Clear legacy callbacks and destroy `bt_b_` (joining `accept_loops_runner_`)
+  // before stack locals captured by callbacks unwind.
+  absl::Cleanup cleanup_bt = [this] {
+    if (bt_b_ != nullptr) {
+      bt_b_->SetLegacyBleAdvertisingCallbacks(nullptr, nullptr);
+      bt_b_.reset();
+    }
+  };
+
+  bt_b_->SetLegacyBleAdvertisingCallbacks(
+      [&legacy_start_called, &legacy_start_service_id,
+       &legacy_start_endpoint_id, &legacy_start_fast_uuid](
+          const std::string& cb_service_id,
+          const std::string& cb_local_endpoint_id,
+          const std::string& cb_fast_uuid) {
+        legacy_start_called = true;
+        legacy_start_service_id = cb_service_id;
+        legacy_start_endpoint_id = cb_local_endpoint_id;
+        legacy_start_fast_uuid = cb_fast_uuid;
+        return true;
+      },
+      [&legacy_stop_called, &legacy_stop_service_id](
+          const std::string& cb_service_id) {
+        legacy_stop_called = true;
+        legacy_stop_service_id = cb_service_id;
+      });
+
+  PcpAdvertisingParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+      .web_rtc_state = WebRtcState::kConnectable,
+      .device_type = NearbyDevice::Type::kPresenceDevice,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> start_result =
+      bt_b_->StartPcpAdvertising(
+          server_client, params,
+          [&accepted_client, &accepted_endpoint_info, &accepted_channel,
+           &accepted_medium, &accepted_device_type, &incoming_latch](
+              ClientProxy* client, ByteArray remote_endpoint_info,
+              std::unique_ptr<EndpointChannel> channel,
+              location::nearby::proto::connections::Medium medium,
+              NearbyDevice::Type device_type) {
+            accepted_client = client;
+            accepted_endpoint_info = std::move(remote_endpoint_info);
+            accepted_channel = std::move(channel);
+            accepted_medium = medium;
+            accepted_device_type = device_type;
+            if (!incoming_latch.HasBeenNotified()) {
+              incoming_latch.Notify();
+            }
+          });
+  ASSERT_TRUE(start_result.has_value());
+  EXPECT_EQ(start_result.value(),
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  EXPECT_TRUE(bt_b_->IsAcceptingConnections(service_id));
+  EXPECT_EQ(legacy_start_called, expect_legacy_ble);
+  if (expect_legacy_ble) {
+    EXPECT_EQ(legacy_start_service_id, service_id);
+    EXPECT_EQ(legacy_start_endpoint_id, "ABCD");
+    EXPECT_TRUE(legacy_start_fast_uuid.empty());
+  }
+
+  BluetoothDeviceName advertised_name(
+      radio_b_->GetBluetoothAdapter().GetName());
+  ASSERT_TRUE(advertised_name.IsValid());
+  EXPECT_EQ(advertised_name.GetVersion(), BluetoothDeviceName::Version::kV1);
+  EXPECT_EQ(advertised_name.GetPcp(), Pcp::kP2pCluster);
+  EXPECT_EQ(advertised_name.GetEndpointId(), "ABCD");
+  EXPECT_EQ(advertised_name.GetServiceIdHash(),
+            Utils::Sha256Hash(service_id,
+                              BluetoothDeviceName::kServiceIdHashLength));
+  EXPECT_EQ(advertised_name.GetEndpointInfo(), ByteArray("endpoint_info"));
+  EXPECT_EQ(advertised_name.GetWebRtcState(), WebRtcState::kConnectable);
+
+  MacAddress server_mac = bt_b_->GetAddress();
+  BluetoothDevice remote_device = bt_a_->GetRemoteDevice(server_mac);
+  ASSERT_TRUE(remote_device.IsValid());
+  connecting_client.AddCancellationFlag("ABCD");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray("endpoint_info"), service_id,
+      location::nearby::proto::connections::Medium::BLUETOOTH,
+      WebRtcState::kConnectable,
+      BluetoothEndpointInfo{
+          .bluetooth_device = remote_device,
+          .mac_address = server_mac,
+          .device_identity =
+              BluetoothEndpointInfo::GetDeviceIdentity(remote_device),
+      });
+  ConnectResult connect_result =
+      bt_a_->ConnectToEndpoint(connecting_client, endpoint);
+  EXPECT_EQ(connect_result.status, Status{Status::kSuccess});
+
+  ASSERT_TRUE(incoming_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(accepted_client, &server_client);
+  ASSERT_NE(accepted_channel, nullptr);
+  EXPECT_EQ(accepted_endpoint_info, ByteArray(accepted_channel->GetName()));
+  EXPECT_EQ(accepted_medium,
+            location::nearby::proto::connections::Medium::BLUETOOTH);
+  EXPECT_EQ(accepted_device_type, NearbyDevice::Type::kPresenceDevice);
+
+  // Stopping with a different client does not stop legacy BLE or
+  // discoverability, though it stops accepting connections for the service_id.
+  bt_b_->StopPcpAdvertising(other_client);
+  EXPECT_FALSE(legacy_stop_called);
+  EXPECT_EQ(radio_b_->GetBluetoothAdapter().GetScanMode(),
+            BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  EXPECT_FALSE(bt_b_->IsAcceptingConnections(service_id));
+
+  bt_b_->StopPcpAdvertising(server_client);
+  EXPECT_EQ(legacy_stop_called, expect_legacy_ble);
+  if (expect_legacy_ble) {
+    EXPECT_EQ(legacy_stop_service_id, service_id);
+  }
+  EXPECT_EQ(radio_b_->GetBluetoothAdapter().GetName(), "Device-B");
+  EXPECT_NE(radio_b_->GetBluetoothAdapter().GetScanMode(),
+            BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  EXPECT_FALSE(bt_b_->IsAcceptingConnections(service_id));
+}
+
+TEST_F(BluetoothClassicTest, StartPcpAdvertisingRevertsWhenLegacyBleFails) {
+  ClientProxy server_client;
+  std::string service_id(kServiceId1);
+  server_client.StartedAdvertising(service_id, Strategy::kP2pCluster, {}, {},
+                                   {});
+  bt_b_->SetLegacyBleAdvertisingCallbacks(
+      [](const std::string&, const std::string&, const std::string&) {
+        return false;
+      },
+      [](const std::string&) {});
+
+  PcpAdvertisingParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> result =
+      bt_b_->StartPcpAdvertising(
+          server_client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_value());
+  const bool expect_legacy_ble =
+      api::ImplementationPlatform::GetCurrentOS() == api::OSName::kChromeOS ||
+      api::ImplementationPlatform::GetCurrentOS() == api::OSName::kLinux;
+  if (expect_legacy_ble) {
+    EXPECT_EQ(result.value(),
+              location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM);
+    EXPECT_FALSE(bt_b_->IsAcceptingConnections(service_id));
+    EXPECT_NE(radio_b_->GetBluetoothAdapter().GetScanMode(),
+              BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+  } else {
+    EXPECT_EQ(result.value(),
+              location::nearby::proto::connections::Medium::BLUETOOTH);
+    EXPECT_TRUE(bt_b_->IsAcceptingConnections(service_id));
+    EXPECT_EQ(radio_b_->GetBluetoothAdapter().GetScanMode(),
+              BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+    bt_b_->StopPcpAdvertising(server_client);
+    EXPECT_NE(radio_b_->GetBluetoothAdapter().GetScanMode(),
+              BluetoothAdapter::ScanMode::kConnectableDiscoverable);
+    EXPECT_FALSE(bt_b_->IsAcceptingConnections(service_id));
+  }
+}
+
+TEST_F(BluetoothClassicTest, StartPcpAdvertisingFailsWithInvalidDeviceName) {
+  ClientProxy server_client;
+  std::string service_id(kServiceId1);
+  PcpAdvertisingParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "INVALID_TOO_LONG",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> result =
+      bt_b_->StartPcpAdvertising(
+          server_client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_error());
+  EXPECT_EQ(result.error().operation_result_code().value(),
+            location::nearby::proto::connections::OperationResultCode::
+                NEARBY_BLUETOOTH_ADVERTISE_TO_BYTES_FAILURE);
+  EXPECT_FALSE(bt_b_->IsAcceptingConnections(service_id));
+}
+
+TEST_F(BluetoothClassicTest,
+       StartPcpAdvertisingFailsWhenStartAcceptingConnectionsFails) {
+  ClientProxy server_client;
+  PcpAdvertisingParams params{
+      .service_id = "",
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> result =
+      bt_b_->StartPcpAdvertising(
+          server_client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_error());
+  EXPECT_EQ(result.error().operation_result_code().value(),
+            location::nearby::proto::connections::OperationResultCode::
+                NEARBY_LOCAL_CLIENT_STATE_WRONG);
+  EXPECT_FALSE(bt_b_->IsAcceptingConnections(""));
+}
+
+TEST_F(BluetoothClassicTest,
+       StartPcpAdvertisingRollsBackWhenTurnOnDiscoverabilityFails) {
+  ClientProxy server_client;
+  std::string service_id(kServiceId1);
+  // Already discoverable, so TurnOnDiscoverability fails with
+  // CONNECTIVITY_BLUETOOTH_SCAN_FAILURE and rolls back the accept loop.
+  ASSERT_TRUE(bt_b_->TurnOnDiscoverability("existing_device").has_value());
+
+  PcpAdvertisingParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> result =
+      bt_b_->StartPcpAdvertising(
+          server_client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_error());
+  EXPECT_EQ(result.error().operation_result_code().value(),
+            location::nearby::proto::connections::OperationResultCode::
+                CONNECTIVITY_BLUETOOTH_SCAN_FAILURE);
+  EXPECT_FALSE(bt_b_->IsAcceptingConnections(service_id));
+  EXPECT_TRUE(bt_b_->TurnOffDiscoverability());
+}
+
 #endif  // !defined(__APPLE__)
 
 // Verifies that BluetoothClassicStub reports all operations as unavailable via
@@ -892,6 +1168,25 @@ TEST(BluetoothClassicAppleTest, IsStubbedOnApple) {
   EXPECT_EQ(accepting.error().operation_result_code(),
             location::nearby::proto::connections::OperationResultCode::
                 MEDIUM_UNAVAILABLE_BLUETOOTH_NOT_AVAILABLE);
+
+  ClientProxy client;
+  PcpAdvertisingParams pcp_params{
+      .service_id = "service_id",
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+  };
+  ErrorOr<location::nearby::proto::connections::Medium> pcp_advertise_result =
+      bluetooth.StartPcpAdvertising(
+          client, pcp_params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(pcp_advertise_result.has_error());
+  EXPECT_EQ(pcp_advertise_result.error().operation_result_code(),
+            location::nearby::proto::connections::OperationResultCode::
+                MEDIUM_UNAVAILABLE_BLUETOOTH_NOT_AVAILABLE);
+  bluetooth.StopPcpAdvertising(client);
 }
 #endif  // defined(__APPLE__)
 

@@ -247,39 +247,17 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
   }
 
   if (advertising_options.allowed.bluetooth) {
-    const ByteArray bluetooth_hash =
-        GenerateHash(service_id, BluetoothDeviceName::kServiceIdHashLength);
-    ErrorOr<Medium> bluetooth_result = StartBluetoothAdvertising(
-        client, service_id, bluetooth_hash, local_endpoint_id,
-        local_endpoint_info, web_rtc_state);
+    ErrorOr<Medium> bluetooth_result = bluetooth_medium_.StartPcpAdvertising(
+        *client, advertising_params,
+        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                         this));
     Medium bluetooth_medium = UNKNOWN_MEDIUM;
     if (bluetooth_result.has_value()) {
       bluetooth_medium = bluetooth_result.value();
     }
     if (bluetooth_medium != UNKNOWN_MEDIUM) {
-      LOG(INFO) << "P2pClusterPcpHandler::StartAdvertisingImpl: BT started";
-
-      if (api::ImplementationPlatform::GetCurrentOS() ==
-              api::OSName::kChromeOS ||
-          api::ImplementationPlatform::GetCurrentOS() == api::OSName::kLinux) {
-        if (ble_medium_.StartLegacyAdvertising(
-                service_id, local_endpoint_id,
-                advertising_options.fast_advertisement_service_uuid)) {
-          LOG(INFO) << __func__ << "Ble started advertising for legacy device.";
-          mediums_started_successfully.push_back(bluetooth_medium);
-          VLOG(1) << __func__ << "After Ble, BT added";
-          bluetooth_classic_advertiser_client_id_ = client->GetClientId();
-        } else {
-          LOG(WARNING) << "P2pClusterPcpHandler::StartAdvertisingImpl: "
-                          "BLE legacy failed, revert BTC";
-          bluetooth_medium_.TurnOffDiscoverability();
-          bluetooth_medium_.StopAcceptingConnections(service_id);
-        }
-      } else {
-        VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: BT added";
-        mediums_started_successfully.push_back(bluetooth_medium);
-        bluetooth_classic_advertiser_client_id_ = client->GetClientId();
-      }
+      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: BT added";
+      mediums_started_successfully.push_back(bluetooth_medium);
     }
     operation_result_with_mediums.push_back(
         GetOperationResultWithMediumByResultCode(
@@ -333,23 +311,10 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
 
 Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
-  if (client->GetClientId() == bluetooth_classic_advertiser_client_id_) {
-    bluetooth_medium_.TurnOffDiscoverability();
-    if (api::ImplementationPlatform::GetCurrentOS() == api::OSName::kChromeOS ||
-        api::ImplementationPlatform::GetCurrentOS() == api::OSName::kLinux) {
-      ble_medium_.StopLegacyAdvertising(client->GetAdvertisingServiceId());
-    }
-    bluetooth_classic_advertiser_client_id_ = 0;
-  } else {
-    LOG(INFO) << "Skipped BT TurnOffDiscoverability for client="
-              << client->GetClientId()
-              << ", client that turned on discoverability is "
-              << bluetooth_classic_advertiser_client_id_;
-  }
+  bluetooth_medium_.StopPcpAdvertising(*client);
 
   wifi_lan_medium_.StopPcpAdvertising(*client);
 
-  bluetooth_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
   ble_medium_.StopAdvertising(client->GetAdvertisingServiceId());
   ble_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
   if (NearbyFlags::GetInstance().GetBoolFlag(
@@ -1722,51 +1687,23 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
               client, BLUETOOTH, update_index,
               OperationResultCode::DETAIL_SUCCESS));
     } else {
-      const ByteArray bluetooth_hash = GenerateHash(
-          std::string(service_id), BluetoothDeviceName::kServiceIdHashLength);
-      ErrorOr<Medium> bluetooth_result = StartBluetoothAdvertising(
-          client, std::string(service_id), bluetooth_hash,
-          std::string(local_endpoint_id),
-          ByteArray(std::string(local_endpoint_info)), web_rtc_state);
-      if (bluetooth_result.has_value() &&
-          bluetooth_result.value() != UNKNOWN_MEDIUM) {
-        if (api::ImplementationPlatform::GetCurrentOS() ==
-                api::OSName::kChromeOS ||
-            api::ImplementationPlatform::GetCurrentOS() ==
-                api::OSName::kLinux) {
-          if (ble_medium_.StartLegacyAdvertising(
-                  std::string(service_id), std::string(local_endpoint_id),
-                  advertising_options.fast_advertisement_service_uuid)) {
-            LOG(INFO) << __func__
-                      << "Ble started advertising for legacy device.";
-            restarted_mediums.push_back(BLUETOOTH);
-            LOG(INFO) << __func__
-                      << "After Ble started advertising, for "
-                         "legacy, BT added to restarted mediums";
-          } else {
-            LOG(WARNING)
-                << __func__
-                << "BLE failed advertising for legacy device, revert BTC";
-            bluetooth_medium_.TurnOffDiscoverability();
-            bluetooth_medium_.StopAcceptingConnections(std::string(service_id));
-          }
-        } else {
+      ErrorOr<Medium> bluetooth_result = bluetooth_medium_.StartPcpAdvertising(
+          *client, advertising_params,
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                           this));
+      if (bluetooth_result.has_value()) {
+        if (bluetooth_result.value() != UNKNOWN_MEDIUM) {
           restarted_mediums.push_back(BLUETOOTH);
         }
-
         operation_result_with_mediums.push_back(
             GetOperationResultWithMediumByResultCode(
                 client, BLUETOOTH, update_index,
-                bluetooth_result.has_error()
-                    ? bluetooth_result.error().operation_result_code().value()
-                    : OperationResultCode::DETAIL_SUCCESS));
+                OperationResultCode::DETAIL_SUCCESS));
       } else {
         operation_result_with_mediums.push_back(
             GetOperationResultWithMediumByResultCode(
                 client, BLUETOOTH, update_index,
-                bluetooth_result.has_error()
-                    ? bluetooth_result.error().operation_result_code().value()
-                    : OperationResultCode::DETAIL_SUCCESS));
+                bluetooth_result.error().operation_result_code().value()));
         return StartOperationResult{.status = {Status::kBluetoothError},
                                     .mediums = restarted_mediums,
                                     .operation_result_with_mediums = std::move(
@@ -1976,96 +1913,6 @@ void P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler(
             OnIncomingConnection(client, remote_device_info, std::move(channel),
                                  BLUETOOTH, device_type);
           });
-}
-
-ErrorOr<Medium> P2pClusterPcpHandler::StartBluetoothAdvertising(
-    ClientProxy* client, const std::string& service_id,
-    const ByteArray& service_id_hash, const std::string& local_endpoint_id,
-    const ByteArray& local_endpoint_info, WebRtcState web_rtc_state) {
-  // Start listening for connections before advertising in case a connection
-  // request comes in very quickly.
-  LOG(INFO) << "P2pClusterPcpHandler::StartBluetoothAdvertising: service="
-            << service_id << ": start";
-  if (!bluetooth_medium_.IsAcceptingConnections(service_id)) {
-    ErrorOr<bool> error = true;
-    // TODO(b/380411884): Remove this check since we shouldn't enable radio by
-    // NC.
-    if (!bluetooth_radio_.Enable()) {
-      error = {Error(OperationResultCode::DEVICE_STATE_RADIO_ENABLING_FAILURE)};
-    } else {
-      ErrorOr<bool> accept_result = bluetooth_medium_.StartAcceptingConnections(
-          service_id,
-          absl::bind_front(
-              &P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler, this,
-              client, NearbyDevice::Type::kConnectionsDevice));
-      if (accept_result.has_error()) {
-        error = {Error(accept_result.error().operation_result_code().value())};
-      }
-    }
-    if (error.has_error()) {
-      LOG(WARNING) << "In StartBluetoothAdvertising("
-                   << absl::BytesToHexString(local_endpoint_info.data())
-                   << "), client=" << client->GetClientId()
-                   << " failed to start listening for incoming Bluetooth "
-                      "connections to service_id="
-                   << service_id;
-      return {Error(error.error().operation_result_code().value())};
-    }
-    LOG(INFO) << "In StartBluetoothAdvertising("
-              << absl::BytesToHexString(local_endpoint_info.data())
-              << "), client=" << client->GetClientId()
-              << " started listening for incoming Bluetooth connections to "
-                 "service_id="
-              << service_id;
-  }
-
-  // Generate a BluetoothDeviceName with which to become Bluetooth
-  // discoverable.
-  // TODO(b/169550050): Implement UWBAddress.
-  std::string device_name(BluetoothDeviceName(
-      kBluetoothDeviceNameVersion, GetPcp(), local_endpoint_id, service_id_hash,
-      local_endpoint_info, ByteArray{}, web_rtc_state));
-  if (device_name.empty()) {
-    LOG(WARNING) << "In StartBluetoothAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " failed to generate BluetoothDeviceName {version="
-                 << static_cast<int>(kBluetoothDeviceNameVersion)
-                 << ", pcp=" << PcpToStrategy(GetPcp()).GetName()
-                 << ", endpoint_id=" << local_endpoint_id
-                 << ", service_id_hash="
-                 << absl::BytesToHexString(service_id_hash.data())
-                 << ", endpoint_info="
-                 << absl::BytesToHexString(local_endpoint_info.data()) << "}.";
-    bluetooth_medium_.StopAcceptingConnections(service_id);
-    return {Error(
-        OperationResultCode::NEARBY_BLUETOOTH_ADVERTISE_TO_BYTES_FAILURE)};
-  }
-  LOG(INFO) << "In StartBluetoothAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " generated BluetoothDeviceName " << device_name
-            << " with service_id=" << service_id;
-
-  // Become Bluetooth discoverable.
-  ErrorOr<bool> bluetooth_result =
-      bluetooth_medium_.TurnOnDiscoverability(device_name);
-  if (bluetooth_result.has_error()) {
-    LOG(INFO)
-        << "In StartBluetoothAdvertising("
-        << absl::BytesToHexString(local_endpoint_info.data())
-        << "), client=" << client->GetClientId()
-        << " couldn't start Bluetooth advertising with BluetoothDeviceName "
-        << device_name;
-    bluetooth_medium_.StopAcceptingConnections(service_id);
-    return {Error(bluetooth_result.error().operation_result_code().value())};
-  }
-  LOG(INFO) << "In StartBluetoothAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " started Bluetooth advertising with BluetoothDeviceName "
-            << device_name;
-  return {BLUETOOTH};
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartBluetoothDiscovery(

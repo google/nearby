@@ -15,6 +15,7 @@
 #ifndef CORE_INTERNAL_MEDIUMS_BLUETOOTH_BLUETOOTH_CLASSIC_H_
 #define CORE_INTERNAL_MEDIUMS_BLUETOOTH_BLUETOOTH_CLASSIC_H_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -113,6 +114,19 @@ class BluetoothClassic : public BluetoothClassicInterface {
     absl::MutexLock lock(mutex_);
     return adapter_.IsValid();
   }
+
+  void SetLegacyBleAdvertisingCallbacks(
+      StartLegacyBleAdvertisingCallback start_cb,
+      StopLegacyBleAdvertisingCallback stop_cb) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
+      ClientProxy& client, const PcpAdvertisingParams& params,
+      IncomingConnectionCallback on_incoming) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpAdvertising(ClientProxy& client) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,
                                   DiscoveredEndpoint& endpoint) override
@@ -214,7 +228,7 @@ class BluetoothClassic : public BluetoothClassicInterface {
       ABSL_LOCKS_EXCLUDED(discovery_callbacks_mutex_);
 
   mutable absl::Mutex mutex_;
-  BluetoothRadio& radio_ ABSL_GUARDED_BY(mutex_);
+  BluetoothRadio& radio_;
   BluetoothAdapter& adapter_ ABSL_GUARDED_BY(mutex_);
   std::unique_ptr<BluetoothClassicMedium> medium_ ABSL_GUARDED_BY(mutex_);
 
@@ -245,6 +259,12 @@ class BluetoothClassic : public BluetoothClassicInterface {
   mutable absl::Mutex discovery_callbacks_mutex_;
   absl::flat_hash_map<std::string, DiscoveredDeviceCallback>
       discovery_callbacks_ ABSL_GUARDED_BY(discovery_callbacks_mutex_);
+
+  std::int64_t advertiser_client_id_ ABSL_GUARDED_BY(mutex_) = 0;
+  std::shared_ptr<const StartLegacyBleAdvertisingCallback>
+      start_legacy_ble_advertising_cb_ ABSL_GUARDED_BY(mutex_);
+  std::shared_ptr<const StopLegacyBleAdvertisingCallback>
+      stop_legacy_ble_advertising_cb_ ABSL_GUARDED_BY(mutex_);
 };
 
 }  // namespace nearby::connections

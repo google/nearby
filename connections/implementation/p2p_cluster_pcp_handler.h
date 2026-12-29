@@ -180,8 +180,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   using AwdlDiscoveredServiceCallback =
       AwdlInterface::DiscoveredServiceCallback;
 
-  static constexpr BluetoothDeviceName::Version kBluetoothDeviceNameVersion =
-      BluetoothDeviceName::Version::kV1;
   static constexpr BleAdvertisement::Version kBleAdvertisementVersion =
       BleAdvertisement::Version::kV1;
 
@@ -221,12 +219,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   void BluetoothConnectionAcceptedHandler(
       ClientProxy* client, NearbyDevice::Type device_type,
       const std::string& service_id, std::unique_ptr<EndpointChannel> channel);
-  ErrorOr<location::nearby::proto::connections::Medium>
-  StartBluetoothAdvertising(ClientProxy* client, const std::string& service_id,
-                            const ByteArray& service_id_hash,
-                            const std::string& local_endpoint_id,
-                            const ByteArray& local_endpoint_info,
-                            WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartBluetoothDiscovery(
       ClientProxy* client, const std::string& service_id);
   void StartBluetoothDiscoveryWithPause(
@@ -342,7 +334,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   // discoverer.
   absl::flat_hash_map<std::int64_t, std::string>
       bluetooth_classic_client_id_to_service_id_map_;
-  std::int64_t bluetooth_classic_advertiser_client_id_{0};
 
   // Maps a BlePeripheral to its corresponding BleEndpointState.
   absl::flat_hash_map<std::string, BleEndpointState> found_ble_endpoints_;

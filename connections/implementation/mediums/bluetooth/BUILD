@@ -27,7 +27,18 @@ cc_library(
     deps = select({
         "@platforms//os:ios": [":bluetooth_classic_stub"],
         "//conditions:default": [":bluetooth_internal"],
-    }),
+    }) + [
+        "//connections/implementation:bwu_handler",
+        "//connections/implementation:endpoint_channel",
+        "//connections/implementation:pcp_medium",
+        "//connections/implementation/mediums:bluetooth_radio",
+        "//internal/platform:base",
+        "//internal/platform:cancellation_flag",
+        "//internal/platform:comm",
+        "//internal/platform:mac_address",
+        "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/functional:any_invocable",
+    ],
 )
 
 cc_library(
@@ -85,12 +96,14 @@ cc_library(
     deps = [
         ":bluetooth_classic_interface",
         "//connections:core_types",
+        "//connections/implementation:bluetooth_device_name",
         "//connections/implementation:bwu_handler",
         "//connections/implementation:client_proxy",
         "//connections/implementation:endpoint_channel",
         "//connections/implementation:offline_frames",
         "//connections/implementation:pcp_medium_types",
         "//connections/implementation/mediums:bluetooth_radio",
+        "//connections/implementation/mediums:utils",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform:comm",
@@ -98,12 +111,14 @@ cc_library(
         "//internal/platform:mac_address",
         "//internal/platform:types",
         "//internal/platform:uuid",
+        "//internal/platform/implementation:platform",
         "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/functional:bind_front",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
     ],
 )
@@ -118,9 +133,14 @@ cc_test(
     deps = [
         ":bluetooth_classic_interface",
         "//connections:core_types",
+        "//connections/implementation:bluetooth_device_name",
         "//connections/implementation:pcp_medium_types",
         "//connections/implementation:types",
+        "//connections/implementation/mediums:utils",
+        "//internal/interop:device",
+        "//internal/platform/implementation:platform",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/synchronization",
     ] + select({
         "@platforms//os:ios": [":bluetooth_classic_stub"],

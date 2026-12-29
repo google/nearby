@@ -28,14 +28,13 @@
 #include "connections/implementation/mediums/wifi_hotspot/wifi_hotspot.h"
 #include "connections/implementation/mediums/wifi_lan.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 // Facilitates convenient and reliable usage of various wireless mediums.
 class Mediums {
  public:
   Mediums();
-  ~Mediums() = default;
+  ~Mediums();
 
   // Returns a handle to the Bluetooth radio.
   BluetoothRadio& GetBluetoothRadio();
@@ -88,7 +87,6 @@ class Mediums {
   const std::unique_ptr<AwdlInterface> awdl_;
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_MEDIUMS_MEDIUMS_H_

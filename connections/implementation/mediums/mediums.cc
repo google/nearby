@@ -15,6 +15,7 @@
 #include "connections/implementation/mediums/mediums.h"
 
 #include <memory>
+#include <string>
 
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/ble.h"
@@ -30,8 +31,7 @@
 #include "connections/implementation/mediums/wifi_hotspot/wifi_hotspot.h"
 #include "connections/implementation/mediums/wifi_lan.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 Mediums::Mediums()
     : bluetooth_classic_(CreateBluetoothClassic(bluetooth_radio_)),
@@ -43,6 +43,22 @@ Mediums::Mediums()
       webrtc_(std::make_unique<mediums::WebRtc>()),
 #endif
       awdl_(CreateAwdl()) {
+  bluetooth_classic_->SetLegacyBleAdvertisingCallbacks(
+      [this](const std::string& service_id,
+             const std::string& local_endpoint_id,
+             const std::string& fast_advertisement_service_uuid) {
+        return ble_
+            .StartLegacyAdvertising(service_id, local_endpoint_id,
+                                    fast_advertisement_service_uuid)
+            .has_value();
+      },
+      [this](const std::string& service_id) {
+        ble_.StopLegacyAdvertising(service_id);
+      });
+}
+
+Mediums::~Mediums() {
+  bluetooth_classic_->SetLegacyBleAdvertisingCallbacks({}, {});
 }
 
 BluetoothRadio& Mediums::GetBluetoothRadio() { return bluetooth_radio_; }
@@ -67,5 +83,4 @@ mediums::WebRtc& Mediums::GetWebRtc() { return *webrtc_; }
 
 AwdlInterface& Mediums::GetAwdl() { return *awdl_; }
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
