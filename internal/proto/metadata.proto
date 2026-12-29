@@ -127,6 +127,9 @@ enum DeviceType {
 
   // The device is a speaker.
   DEVICE_TYPE_SPEAKER = 10;
+
+  // The device is an extended reality (XR) device.
+  DEVICE_TYPE_XR = 11;
 }
 // LINT.ThenChange(//depot/google3/java/com/google/android/gmscore/integ/client/nearby/src/com/google/android/gms/nearby/presence/PresenceDevice.java)
 
