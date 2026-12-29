@@ -23,6 +23,7 @@ cc_library(
     ],
     visibility = ["//internal/platform/implementation:__subpackages__"],
     deps = [
+        "//internal/platform:logging",
         "@abseil-cpp//absl/types:span",
         "@boringssl//:crypto",
     ],

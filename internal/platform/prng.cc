@@ -15,45 +15,34 @@
 #include "internal/platform/prng.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 
-#include "absl/time/clock.h"
+#include "absl/random/distributions.h"
+#include "absl/random/random.h"
 
 namespace nearby {
 
-#define UNSIGNED_INT_BITMASK (std::numeric_limits<unsigned int>::max())
+Prng::Prng() = default;
 
-Prng::Prng() {
-  // absl::GetCurrentTimeNanos() returns 64 bits, but srand() wants an unsigned
-  // int, so we may have to lose some of those 64 bits.
-  //
-  // The lower bits of the current-time-in-nanos are likely to have more entropy
-  // than the upper bits, so choose the former.
-  srand(static_cast<unsigned int>(absl::GetCurrentTimeNanos() &
-                                  UNSIGNED_INT_BITMASK));
+Prng::~Prng() = default;
+
+int32_t Prng::NextInt32() {
+  absl::BitGen bitgen;
+  return absl::Uniform<int32_t>(absl::IntervalClosed, bitgen,
+                                std::numeric_limits<int32_t>::min(),
+                                std::numeric_limits<int32_t>::max());
 }
 
-Prng::~Prng() {
-  // Nothing to do.
+uint32_t Prng::NextUint32() {
+  absl::BitGen bitgen;
+  return absl::Uniform<uint32_t>(bitgen);
 }
 
-#define RANDOM_BYTE (rand() & 0x0FF)  // NOLINT
-
-std::int32_t Prng::NextInt32() {
-  return (static_cast<std::int32_t>(RANDOM_BYTE) << 24) |
-         (static_cast<std::int32_t>(RANDOM_BYTE) << 16) |
-         (static_cast<std::int32_t>(RANDOM_BYTE) << 8) |
-         (static_cast<std::int32_t>(RANDOM_BYTE));
-}
-
-std::uint32_t Prng::NextUint32() {
-  return static_cast<std::uint32_t>(NextInt32());
-}
-
-std::int64_t Prng::NextInt64() {
-  return (static_cast<std::int64_t>(NextInt32()) << 32) |
-         (static_cast<std::int64_t>(NextUint32()));
+int64_t Prng::NextInt64() {
+  absl::BitGen bitgen;
+  return absl::Uniform<int64_t>(absl::IntervalClosed, bitgen,
+                                std::numeric_limits<int64_t>::min(),
+                                std::numeric_limits<int64_t>::max());
 }
 
 }  // namespace nearby

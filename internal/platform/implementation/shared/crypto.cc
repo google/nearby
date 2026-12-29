@@ -16,16 +16,17 @@
 #include <stdint.h>
 
 #include "absl/types/span.h"
+#include "internal/platform/logging.h"
 #include <openssl/rand.h>
 
 namespace nearby {
 
 void RandBytes(void* bytes, size_t length) {
-  RAND_bytes(reinterpret_cast<uint8_t*>(bytes), length);
+  CHECK_EQ(RAND_bytes(reinterpret_cast<uint8_t*>(bytes), length), 1);
 }
 
 void RandBytes(absl::Span<uint8_t> bytes) {
-  RAND_bytes(bytes.data(), bytes.size());
+  CHECK_EQ(RAND_bytes(bytes.data(), bytes.size()), 1);
 }
 
 }  // namespace nearby

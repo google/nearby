@@ -28,7 +28,6 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/crypto.h"  //NOLINT
 #include "internal/platform/nsd_service_info.h"
-#include "internal/platform/prng.h"
 
 namespace nearby {
 namespace connections {
@@ -43,23 +42,12 @@ constexpr absl::string_view kWifiAwareServiceIdSuffixForServiceName = "_AWARE";
 }  // namespace
 
 ByteArray Utils::GenerateRandomBytes(size_t length) {
-  Prng prng;
-  std::string data;
-  data.reserve(length);
-
-  // Adds 4 random bytes per iteration.
-  while (length > 0) {
-    std::uint32_t val = prng.NextUint32();
-    for (int i = 0; i < 4; i++) {
-      data += val & 0xFF;
-      val >>= 8;
-      length--;
-
-      if (!length) break;
-    }
+  if (length == 0) {
+    return ByteArray();
   }
-
-  return ByteArray(data);
+  ByteArray random_bytes(length);
+  nearby::RandBytes(random_bytes.data(), random_bytes.size());
+  return random_bytes;
 }
 
 ByteArray Utils::Sha256Hash(const ByteArray& source, size_t length) {
