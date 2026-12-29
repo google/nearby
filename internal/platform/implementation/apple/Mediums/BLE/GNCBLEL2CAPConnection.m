@@ -143,6 +143,13 @@ static NSData *PrefixLengthData(NSData *data) {
   });
 }
 
+- (void)close {
+  dispatch_async(_selfQueue, ^{
+    [self->_stream close];
+    self.connectionHandlers = nil;
+  });
+}
+
 #pragma mark GNCBLEL2CAPStreamDelegate
 
 - (void)stream:(GNCBLEL2CAPStream *)stream didReceiveData:(NSData *)data {
@@ -188,10 +195,9 @@ static NSData *PrefixLengthData(NSData *data) {
 
     [strongSelf->_stream close];
 
-    if (_connectionHandlers.disconnectedHandler) {
-      dispatch_async(_callbackQueue, ^{
-        _connectionHandlers.disconnectedHandler();
-      });
+    dispatch_block_t disconnectedHandler = strongSelf.connectionHandlers.disconnectedHandler;
+    if (disconnectedHandler) {
+      dispatch_async(strongSelf->_callbackQueue, disconnectedHandler);
     }
   });
 }
@@ -209,9 +215,11 @@ static NSData *PrefixLengthData(NSData *data) {
   bytesProcessed = realData.length + kL2CAPPacketLength;
 
   if (GNCFeatureFlags.refactorBleL2capEnabled) {
-    if (_connectionHandlers.payloadHandler) {
+    GNCMPayloadHandler payloadHandler = self.connectionHandlers.payloadHandler;
+    if (payloadHandler) {
+      NSData *copiedData = [realData copy];
       dispatch_async(_callbackQueue, ^{
-        _connectionHandlers.payloadHandler([realData copy]);
+        payloadHandler(copiedData);
       });
     }
   } else {
@@ -245,10 +253,12 @@ static NSData *PrefixLengthData(NSData *data) {
           completionBlock:^(BOOL result){
           }];
     });
-    if (_connectionHandlers.payloadHandler) {
+    GNCMPayloadHandler payloadHandler = self.connectionHandlers.payloadHandler;
+    if (payloadHandler) {
+      NSData *payload =
+          [realData subdataWithRange:NSMakeRange(prefixLength, realData.length - prefixLength)];
       dispatch_async(_callbackQueue, ^{
-        _connectionHandlers.payloadHandler(
-            [realData subdataWithRange:NSMakeRange(prefixLength, realData.length - prefixLength)]);
+        payloadHandler(payload);
       });
     }
   }
@@ -274,10 +284,9 @@ static NSData *PrefixLengthData(NSData *data) {
                      (unsigned long)kGNCBLEL2CAPMaxFrameLength);
       _expectedDataLength = 0;
       [_stream close];
-      if (_connectionHandlers.disconnectedHandler) {
-        dispatch_async(_callbackQueue, ^{
-          _connectionHandlers.disconnectedHandler();
-        });
+      dispatch_block_t disconnectedHandler = self.connectionHandlers.disconnectedHandler;
+      if (disconnectedHandler) {
+        dispatch_async(_callbackQueue, disconnectedHandler);
       }
       return nil;
     }

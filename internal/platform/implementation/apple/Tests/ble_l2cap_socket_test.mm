@@ -128,6 +128,79 @@
   XCTAssertEqual(inputStream.Close().value, nearby::Exception::kSuccess);
 }
 
+- (void)testBleL2capInputStreamCloseReleasesConnectionAndFailsRead {
+  __weak GNCBLEL2CAPConnection *weakConnection = nil;
+  std::unique_ptr<nearby::apple::BleL2capInputStream> inputStream;
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1024];
+  @autoreleasepool {
+    GNCBLEL2CAPStream *stream = [[GNCBLEL2CAPStream alloc]
+        initWithClosedBlock:^{
+        }
+                inputStream:fakeStreams.inputStream
+               outputStream:fakeStreams.outputStream];
+    GNCBLEL2CAPConnection *connection =
+        [GNCBLEL2CAPConnection connectionWithStream:stream
+                                          serviceID:nil
+                                 incomingConnection:NO
+                                      callbackQueue:dispatch_get_main_queue()];
+    weakConnection = connection;
+    inputStream = std::make_unique<nearby::apple::BleL2capInputStream>(connection);
+    [stream tearDown];
+    XCTAssertNotNil(weakConnection);
+    XCTAssertEqual(inputStream->Close().value, nearby::Exception::kSuccess);
+  }
+  XCTAssertNil(weakConnection);
+  nearby::ExceptionOr<nearby::ByteArray> result = inputStream->Read(1);
+  XCTAssertFalse(result.ok());
+  XCTAssertEqual(result.exception(), nearby::Exception::kIo);
+  [fakeStreams tearDown];
+}
+
+- (void)testBleL2capSocketCloseClosesStreamAndReleasesConnection {
+  XCTestExpectation *closedExpectation = [self expectationWithDescription:@"stream closed"];
+  __weak GNCBLEL2CAPConnection *weakConnection = nil;
+  std::unique_ptr<nearby::apple::BleL2capSocket> socket;
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1024];
+  @autoreleasepool {
+    GNCBLEL2CAPStream *stream = [[GNCBLEL2CAPStream alloc]
+        initWithClosedBlock:^{
+          [closedExpectation fulfill];
+        }
+                inputStream:fakeStreams.inputStream
+               outputStream:fakeStreams.outputStream];
+    GNCBLEL2CAPConnection *connection =
+        [GNCBLEL2CAPConnection connectionWithStream:stream
+                                          serviceID:nil
+                                 incomingConnection:NO
+                                      callbackQueue:dispatch_get_main_queue()];
+    weakConnection = connection;
+    socket = std::make_unique<nearby::apple::BleL2capSocket>(connection);
+    [stream tearDown];
+    XCTAssertEqual(socket->Close().value, nearby::Exception::kSuccess);
+    [self waitForExpectations:@[ closedExpectation ] timeout:2.0];
+    // Keep |connection| strongly retained across the wait so dealloc cannot satisfy it.
+    XCTAssertNotNil(connection);
+  }
+  // Allow the async close block on the connection's internal queue to finish releasing |self|.
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+  while (weakConnection != nil && [deadline timeIntervalSinceNow] > 0) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  XCTAssertNil(weakConnection);
+  XCTAssertTrue(socket->IsClosed());
+  [fakeStreams tearDown];
+}
+
+- (void)testBleL2capInputStreamCloseSafeWithLateCallbacks {
+  GNCMConnectionHandlers *handlers = _handlers;
+  XCTAssertEqual(_socket->Close().value, nearby::Exception::kSuccess);
+  _socket.reset();
+  handlers.payloadHandler([@"Late" dataUsingEncoding:NSUTF8StringEncoding]);
+  handlers.disconnectedHandler();
+}
+
 - (void)testBleL2capOutputStreamFlush {
   nearby::apple::BleL2capOutputStream &outputStream = _socket->GetOutputStream();
   XCTAssertEqual(outputStream.Flush().value, nearby::Exception::kSuccess);

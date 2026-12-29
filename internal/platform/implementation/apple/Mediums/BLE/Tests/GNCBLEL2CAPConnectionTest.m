@@ -318,4 +318,76 @@ static const NSTimeInterval kTestTimeout = 1.0;
   [self waitForExpectationsWithTimeout:kTestTimeout handler:nil];
 }
 
+- (void)testCloseClosesStreamAndClearsHandlers {
+  XCTestExpectation *closedExpectation = [self expectationWithDescription:@"stream closed"];
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1024];
+  GNCBLEL2CAPStream *stream = [[GNCBLEL2CAPStream alloc]
+      initWithClosedBlock:^{
+        [closedExpectation fulfill];
+      }
+              inputStream:fakeStreams.inputStream
+             outputStream:fakeStreams.outputStream];
+  GNCBLEL2CAPConnection *connection =
+      [GNCBLEL2CAPConnection connectionWithStream:stream
+                                        serviceID:_serviceID
+                               incomingConnection:YES
+                                    callbackQueue:_testCallbackQueue];
+  connection.connectionHandlers = [GNCMConnectionHandlers
+      payloadHandler:^(NSData *data) {
+      }
+      disconnectedHandler:^{
+      }];
+
+  [connection close];
+
+  [self waitForExpectations:@[ closedExpectation ] timeout:kTestTimeout];
+  [self waitForSelfQueueWithConnection:connection];
+  XCTAssertNil(connection.connectionHandlers);
+  [stream tearDown];
+  [fakeStreams tearDown];
+}
+
+- (void)testCloseSnapshotsInFlightHandlerAndSuppressesPostCloseCallbacks {
+  _connection = [self createConnectionWithIncoming:YES];
+  dispatch_semaphore_t callbackStarted = dispatch_semaphore_create(0);
+  dispatch_semaphore_t releaseCallback = dispatch_semaphore_create(0);
+  XCTestExpectation *disconnectionExpectation =
+      [self expectationWithDescription:@"snapshotted disconnection handler"];
+  __block NSInteger disconnectCount = 0;
+
+  _connection.connectionHandlers = [GNCMConnectionHandlers
+      payloadHandler:^(NSData *data) {
+      }
+      disconnectedHandler:^{
+        disconnectCount += 1;
+        [disconnectionExpectation fulfill];
+      }];
+
+  // Block _testCallbackQueue so the disconnect handler stays queued while -close runs.
+  dispatch_async(_testCallbackQueue, ^{
+    dispatch_semaphore_signal(callbackStarted);
+    dispatch_semaphore_wait(releaseCallback, DISPATCH_TIME_FOREVER);
+  });
+  XCTAssertEqual(
+      dispatch_semaphore_wait(callbackStarted, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+
+  [_connection stream:_stream didDisconnectWithError:nil];
+  [self waitForSelfQueueWithConnection:_connection];
+
+  [_connection close];
+  [self waitForSelfQueueWithConnection:_connection];
+  XCTAssertNil(_connection.connectionHandlers);
+
+  // A subsequent disconnect after -close must not invoke the cleared handler.
+  [_connection stream:_stream didDisconnectWithError:nil];
+  [self waitForSelfQueueWithConnection:_connection];
+
+  dispatch_semaphore_signal(releaseCallback);
+  [self waitForExpectations:@[ disconnectionExpectation ] timeout:kTestTimeout];
+  dispatch_sync(_testCallbackQueue, ^{
+                });
+  XCTAssertEqual(disconnectCount, 1);
+}
+
 @end

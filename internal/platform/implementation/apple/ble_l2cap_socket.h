@@ -41,11 +41,18 @@ class BleL2capInputStream : public InputStream {
   Exception Close() override;
 
  private:
+  // Shared with `connection_`'s async handler blocks so queued callbacks remain safe if
+  // `BleL2capInputStream` is destroyed concurrently.
+  struct SharedState {
+    // Guarded by `condition`. Set to `nil` when closed or disconnected.
+    NSMutableArray<NSData *> *new_data_packets;
+    NSCondition *condition;
+  };
+
   GNCMConnectionHandlers *connectionHandlers_;
   GNCBLEL2CAPConnection *connection_;
-  NSMutableArray<NSData *> *newDataPackets_;
+  std::shared_ptr<SharedState> state_;
   NSMutableData *accumulatedData_;
-  NSCondition *condition_;
 };
 
 /** A writable stream of bytes. */
@@ -114,10 +121,13 @@ class BleL2capSocket : public api::ble::BleL2capSocket {
   bool IsClosed() const ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
-  void DoClose() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  GNCBLEL2CAPConnection *DoClose() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   mutable absl::Mutex mutex_;
   bool closed_ ABSL_GUARDED_BY(mutex_) = false;
+  // Retained by `input_stream_` and `output_stream_` while open; promoted in `DoClose()` to close
+  // the connection without extending its lifetime.
+  __weak GNCBLEL2CAPConnection *connection_ ABSL_GUARDED_BY(mutex_);
   std::unique_ptr<BleL2capInputStream> input_stream_;
   std::unique_ptr<BleL2capOutputStream> output_stream_;
   api::ble::BlePeripheral::UniqueId peripheral_id_;

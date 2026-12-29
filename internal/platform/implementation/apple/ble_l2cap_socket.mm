@@ -28,29 +28,37 @@ namespace apple {
 
 BleL2capInputStream::BleL2capInputStream(GNCBLEL2CAPConnection *connection)
     : connection_(connection),
-      newDataPackets_([NSMutableArray array]),
-      accumulatedData_([NSMutableData data]),
-      condition_([[NSCondition alloc] init]) {
+      state_(std::make_shared<SharedState>(
+          SharedState{[NSMutableArray array], [[NSCondition alloc] init]})),
+      accumulatedData_([NSMutableData data]) {
+  // Capture shared state rather than |this| so callbacks already dispatched onto the connection's
+  // callback queue remain safe if the input stream is closed and destroyed concurrently.
+  std::shared_ptr<SharedState> state = state_;
   // Create the handlers of incoming data from the remote endpoint.
   connection.connectionHandlers = [GNCMConnectionHandlers
       payloadHandler:^(NSData *data) {
-        [condition_ lock];
+        [state->condition lock];
         // Add the incoming data to the data packet array to be processed in read() below.
-        [newDataPackets_ addObject:data];
-        [condition_ broadcast];
-        [condition_ unlock];
+        [state->new_data_packets addObject:data];
+        [state->condition broadcast];
+        [state->condition unlock];
       }
       disconnectedHandler:^{
-        [condition_ lock];
+        [state->condition lock];
         // Release the data packet array, meaning the stream has been closed or severed.
-        newDataPackets_ = nil;
-        [condition_ broadcast];
-        [condition_ unlock];
+        state->new_data_packets = nil;
+        [state->condition broadcast];
+        [state->condition unlock];
       }];
 }
 
 BleL2capInputStream::~BleL2capInputStream() {
-  NSCAssert(!newDataPackets_, @"BleInputStream not closed before destruction");
+#if !defined(NS_BLOCK_ASSERTIONS)
+  [state_->condition lock];
+  bool isClosed = !state_->new_data_packets && !connection_;
+  [state_->condition unlock];
+  NSCAssert(isClosed, @"BleL2capInputStream not closed before destruction");
+#endif
 }
 
 ExceptionOr<ByteArray> BleL2capInputStream::Read(std::int64_t size) {
@@ -58,19 +66,19 @@ ExceptionOr<ByteArray> BleL2capInputStream::Read(std::int64_t size) {
     std::string dataToReturn;
     bool success = false;
 
-    [condition_ lock];
+    [state_->condition lock];
     while (true) {
       // Check if the stream has been closed or severed.
-      if (!newDataPackets_) break;
+      if (!state_->new_data_packets) break;
 
-      if (newDataPackets_.count > 0) {
+      if (state_->new_data_packets.count > 0) {
         // Add the packet data to the accumulated data.
-        for (NSData *data in newDataPackets_) {
+        for (NSData *data in state_->new_data_packets) {
           if (data.length > 0) {
             [accumulatedData_ appendData:data];
           }
         }
-        [newDataPackets_ removeAllObjects];
+        [state_->new_data_packets removeAllObjects];
       }
 
       if (accumulatedData_.length > 0) {
@@ -85,9 +93,9 @@ ExceptionOr<ByteArray> BleL2capInputStream::Read(std::int64_t size) {
         success = true;
         break;
       }
-      [condition_ wait];
+      [state_->condition wait];
     }
-    [condition_ unlock];
+    [state_->condition unlock];
 
     if (success) {
       // OPTIMIZATION: Zero-copy transfer from std::string to ByteArray
@@ -98,17 +106,17 @@ ExceptionOr<ByteArray> BleL2capInputStream::Read(std::int64_t size) {
   } else {
     // Legacy Path
     NSData *dataToReturn;
-    [condition_ lock];
+    [state_->condition lock];
     while (true) {
-      if (!newDataPackets_) break;
+      if (!state_->new_data_packets) break;
 
-      if (newDataPackets_.count > 0) {
-        for (NSData *data in newDataPackets_) {
+      if (state_->new_data_packets.count > 0) {
+        for (NSData *data in state_->new_data_packets) {
           if (data.length > 0) {
             [accumulatedData_ appendData:data];
           }
         }
-        [newDataPackets_ removeAllObjects];
+        [state_->new_data_packets removeAllObjects];
       }
 
       if (accumulatedData_.length > 0) {
@@ -119,9 +127,9 @@ ExceptionOr<ByteArray> BleL2capInputStream::Read(std::int64_t size) {
         [accumulatedData_ replaceBytesInRange:range withBytes:nil length:0];
         break;
       }
-      [condition_ wait];
+      [state_->condition wait];
     }
-    [condition_ unlock];
+    [state_->condition unlock];
 
     if (dataToReturn) {
       return ExceptionOr<ByteArray>{
@@ -133,11 +141,15 @@ ExceptionOr<ByteArray> BleL2capInputStream::Read(std::int64_t size) {
 }
 
 Exception BleL2capInputStream::Close() {
-  // Unblock pending read operation.
-  [condition_ lock];
-  newDataPackets_ = nil;
-  [condition_ broadcast];
-  [condition_ unlock];
+  // Unblock pending read operation and release the connection outside the lock.
+  GNCBLEL2CAPConnection *connection = nil;
+  [state_->condition lock];
+  state_->new_data_packets = nil;
+  connection = connection_;
+  connection_ = nil;
+  [state_->condition broadcast];
+  [state_->condition unlock];
+  connection = nil;
   return {Exception::kSuccess};
 }
 
@@ -207,11 +219,14 @@ Exception BleL2capOutputStream::Flush() {
 
 Exception BleL2capOutputStream::Close() {
   GNCLoggerInfo(@"[NEARBY] BleL2capOutputStream Closing");
-  // Unblock pending write operation.
+  // Unblock pending write operation and release the connection outside the lock.
+  GNCBLEL2CAPConnection *connection = nil;
   [condition_ lock];
+  connection = connection_;
   connection_ = nil;
   [condition_ broadcast];
   [condition_ unlock];
+  connection = nil;
   return {Exception::kSuccess};
 }
 
@@ -222,13 +237,18 @@ BleL2capSocket::BleL2capSocket(GNCBLEL2CAPConnection *connection)
 
 BleL2capSocket::BleL2capSocket(GNCBLEL2CAPConnection *connection,
                                api::ble::BlePeripheral::UniqueId peripheral_id)
-    : input_stream_(std::make_unique<BleL2capInputStream>(connection)),
+    : connection_(connection),
+      input_stream_(std::make_unique<BleL2capInputStream>(connection)),
       output_stream_(std::make_unique<BleL2capOutputStream>(connection)),
       peripheral_id_(peripheral_id) {}
 
 BleL2capSocket::~BleL2capSocket() {
-  absl::MutexLock lock(mutex_);
-  DoClose();
+  GNCBLEL2CAPConnection *connection = nil;
+  {
+    absl::MutexLock lock(mutex_);
+    connection = DoClose();
+  }
+  [connection close];
 }
 
 bool BleL2capSocket::IsClosed() const {
@@ -237,18 +257,26 @@ bool BleL2capSocket::IsClosed() const {
 }
 
 Exception BleL2capSocket::Close() {
-  absl::MutexLock lock(mutex_);
-  DoClose();
+  GNCBLEL2CAPConnection *connection = nil;
+  {
+    absl::MutexLock lock(mutex_);
+    connection = DoClose();
+  }
+  [connection close];
   return {Exception::kSuccess};
 }
 
-void BleL2capSocket::DoClose() {
+GNCBLEL2CAPConnection *BleL2capSocket::DoClose() {
   GNCLoggerInfo(@"[NEARBY] BleL2capSocket DoClose");
   if (!closed_) {
+    GNCBLEL2CAPConnection *connection = connection_;
+    connection_ = nil;
     input_stream_->Close();
     output_stream_->Close();
     closed_ = true;
+    return connection;
   }
+  return nil;
 }
 
 }  // namespace apple

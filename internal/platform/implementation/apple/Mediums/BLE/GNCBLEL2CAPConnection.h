@@ -23,7 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
  * This class is thread-safe.
  */
 @interface GNCBLEL2CAPConnection : NSObject
-@property(nonatomic) GNCMConnectionHandlers *connectionHandlers;
+@property(atomic, nullable) GNCMConnectionHandlers *connectionHandlers;
 
 /*
  * Creates a |GNCBLEL2CAPConnection|.
@@ -54,6 +54,13 @@ NS_ASSUME_NONNULL_BEGIN
  *        BOOL parameter indicating whether the data connection is ready.
  */
 - (void)requestDataConnectionWithCompletion:(void (^)(BOOL))completion;
+
+/**
+ * Asynchronously closes the underlying L2CAP stream and clears connection handlers on the
+ * connection's internal queue. Handlers already dispatched to the callback queue may still run
+ * after this method returns.
+ */
+- (void)close;
 
 @end
 
