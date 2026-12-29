@@ -20,7 +20,9 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
@@ -324,47 +326,121 @@ class IncomingFileInternalPayload : public IncomingInternalPayload {
   std::int64_t GetTotalSize() const override { return total_size_; }
 
   Exception AttachNextChunk(absl::string_view chunk) override {
-    // Opportunistic optimization to fail early; Write() will also fail with
-    // Exception::kIo if the file is closed.
-    if (is_closed_.Get()) {
-      return {Exception::kIo};
-    }
     if (chunk.empty()) {
-      // Received null last chunk for incoming payload.
-      if (is_closed_.Set(true)) {
-        return {Exception::kIo};
+      {
+        absl::MutexLock lock(
+            mutex_,
+            absl::Condition(this, &IncomingFileInternalPayload::CanAccessFile));
+        if (is_closed_) {
+          return {Exception::kIo};
+        }
+        is_closed_ = true;
       }
       LOG(INFO) << "Payload receive completed: " << GetId();
       output_file_.SetLastModifiedTime(last_modified_time_);
       output_file_.Close();
+      MarkFileClosed();
       return {Exception::kSuccess};
     }
-    // Truncate 1 incoming chunk to the total size of the payload.
-    // If we receive more chunks after the total size is reached, we will return
-    // an error.
-    // For file payloads, total size must be valid.
-    if (bytes_written_ + chunk.size() > total_size_) {
-      if (total_size_ <= bytes_written_) {
-        Close();
+
+    bool exceeded_total_size = false;
+    {
+      absl::MutexLock lock(
+          mutex_,
+          absl::Condition(this, &IncomingFileInternalPayload::CanAccessFile));
+      if (is_closed_) {
         return {Exception::kIo};
       }
-      // TODO(b/511806938): Add metrics to track if this ever happens.  If not,
-      // remove this.
-      chunk = chunk.substr(0, total_size_ - bytes_written_);
-      bytes_written_ = total_size_;
-    } else {
-      bytes_written_ += chunk.size();
+      // Truncate 1 incoming chunk to the total size of the payload.
+      // If we receive more chunks after the total size is reached, we will
+      // return an error.
+      // For file payloads, total size must be valid.
+      if (bytes_written_ + chunk.size() > total_size_) {
+        if (total_size_ <= bytes_written_) {
+          is_closed_ = true;
+          exceeded_total_size = true;
+        } else {
+          // TODO(b/511806938): Add metrics to track if this ever happens. If
+          // not, remove this.
+          chunk = chunk.substr(0, total_size_ - bytes_written_);
+          bytes_written_ = total_size_;
+          is_writing_ = true;
+        }
+      } else {
+        bytes_written_ += chunk.size();
+        is_writing_ = true;
+      }
+    }
+    if (exceeded_total_size) {
+      CloseIncomplete();
+      return {Exception::kIo};
     }
 
+    // Perform file I/O outside `mutex_`; `is_writing_` guarantees exclusive
+    // access to `output_file_` while allowing `Close()` to mark `is_closed_`
+    // and await completion without holding the lock across disk I/O.
     Exception write_result = output_file_.Write(chunk);
-    if (!write_result.Ok()) {
-      Close();
+
+    bool closed_concurrently = false;
+    bool should_close = false;
+    {
+      absl::MutexLock lock(mutex_);
+      is_writing_ = false;
+      closed_concurrently = is_closed_;
+      should_close = !is_closed_ && !write_result.Ok();
+      if (should_close) {
+        is_closed_ = true;
+      }
+    }
+    if (should_close) {
+      CloseIncomplete();
+      return write_result;
+    }
+    if (closed_concurrently) {
+      return write_result.Ok() ? Exception{Exception::kIo} : write_result;
     }
     return write_result;
   }
 
   void Close() override {
-    if (is_closed_.Set(true)) return;
+    bool should_close = false;
+    {
+      absl::MutexLock lock(mutex_);
+      if (!is_closed_) {
+        is_closed_ = true;
+        should_close = true;
+      }
+      // Wait for any in-flight Write() before closing or deleting
+      // `output_file_`, or for an in-flight close started elsewhere, so the
+      // file handle is released before Close() returns.
+      mutex_.Await(absl::Condition(
+          this, should_close ? &IncomingFileInternalPayload::NotWriting
+                             : &IncomingFileInternalPayload::IsFileClosed));
+    }
+    if (should_close) {
+      CloseIncomplete();
+    }
+  }
+
+ private:
+  bool CanAccessFile() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    return !is_writing_ || is_closed_;
+  }
+
+  bool NotWriting() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    return !is_writing_;
+  }
+
+  bool IsFileClosed() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    return is_file_closed_;
+  }
+
+  void MarkFileClosed() ABSL_LOCKS_EXCLUDED(mutex_) {
+    absl::MutexLock lock(mutex_);
+    is_file_closed_ = true;
+  }
+
+  void CloseIncomplete() ABSL_LOCKS_EXCLUDED(mutex_) {
     if (NearbyFlags::GetInstance().GetBoolFlag(
             config_package_nearby::nearby_connections_feature::
                 kDeleteIncompleteIncomingFile)) {
@@ -373,15 +449,18 @@ class IncomingFileInternalPayload : public IncomingInternalPayload {
     } else {
       output_file_.Close();
     }
+    MarkFileClosed();
   }
 
- private:
-  AtomicBoolean is_closed_{false};
+  absl::Mutex mutex_;
+  bool is_closed_ ABSL_GUARDED_BY(mutex_) = false;
+  bool is_writing_ ABSL_GUARDED_BY(mutex_) = false;
+  bool is_file_closed_ ABSL_GUARDED_BY(mutex_) = false;
   OutputFile output_file_;
   const absl::Time last_modified_time_;
   const int64_t total_size_;
   // Bytes written to the output file.
-  int64_t bytes_written_ = 0;
+  int64_t bytes_written_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 }  // namespace
