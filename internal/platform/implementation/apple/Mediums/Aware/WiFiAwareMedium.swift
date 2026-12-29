@@ -998,6 +998,32 @@ func isRetriableWiFiAwareBrowseError(_ error: Error) -> Bool {
   return nsError.domain == "InternalConnectionWrapper" && nsError.code == -2
 }
 
+/// Returns true when a failed narrowed browse (`.selected(_:)`) should retry across all paired
+/// devices.
+///
+/// The fallback guards against `.selected(_:)` failing before discovery (for example, `-11992` or
+/// a discovery timeout when the recorded pairing is stale). Once any attempt got past discovery
+/// (a retriable post-discovery error or any `InternalConnectionWrapper` error), was cancelled
+/// (`NetworkManager` or `CancellationError`), or failed because the service is missing from
+/// `Info.plist` (`WiFiAwareMedium`), retrying unrestricted is skipped.
+func shouldFallbackToAllPairedDevices(
+  hadPeerDevice: Bool, isCancelled: Bool, browseErrors: [Error]
+) -> Bool {
+  guard hadPeerDevice, !isCancelled, !browseErrors.isEmpty else {
+    return false
+  }
+  let nonFallbackDomains: Set<String> = [
+    "InternalConnectionWrapper",
+    "NetworkManager",
+    "WiFiAwareMedium",
+  ]
+  return !browseErrors.contains { error in
+    isRetriableWiFiAwareBrowseError(error)
+      || error is CancellationError
+      || nonFallbackDomains.contains((error as NSError).domain)
+  }
+}
+
 @available(iOS 26.0, *)
 actor ConnectionManager: Sendable {
   private var connections: [WiFiAwareConnectionID: WiFiAwareConnection] = [:]
@@ -1589,12 +1615,13 @@ public class AwareManager: NSObject, @unchecked Sendable {
   private let pairingWatchTaskLock = OSAllocatedUnfairLock(
     initialState: Optional<Task<Void, Never>>.none)
   private let logger = Logger(component: "AwareManager")
+  typealias BrowseHook =
+    @Sendable (_ port: Int, _ peerDevice: WAPairedDevice?, _ peerId: String) async throws
+    -> WiFiAwareConnectionWrapper
+
   var retryDelayNanoseconds: UInt64 = kDataPathRetryDelayNanoseconds
-  var browseHookForTesting:
-    (
-      @Sendable (_ port: Int, _ peerDevice: WAPairedDevice?, _ peerId: String) async throws
-        -> WiFiAwareConnectionWrapper
-    )?
+  var hasNarrowedPeerDeviceForTesting = false
+  var browseHookForTesting: BrowseHook?
 
   @objc public var latestListenerWrapper: WiFiAwareConnectionWrapper? {
     get {
@@ -1691,10 +1718,14 @@ public class AwareManager: NSObject, @unchecked Sendable {
   }
 
   private func performSingleBrowse(
-    serviceName: String, port: Int, peerDevice: WAPairedDevice?, peerId: String
+    serviceName: String,
+    port: Int,
+    peerDevice: WAPairedDevice?,
+    peerId: String,
+    browseHook: BrowseHook?
   ) async throws -> WiFiAwareConnectionWrapper {
-    if let browseHookForTesting {
-      return try await browseHookForTesting(port, peerDevice, peerId)
+    if let browseHook {
+      return try await browseHook(port, peerDevice, peerId)
     }
     return try await networkManager.browse(
       serviceName: serviceName,
@@ -1715,12 +1746,20 @@ public class AwareManager: NSObject, @unchecked Sendable {
     cancelBrowseTask()
     latestConnectionLock.withLock { $0 = nil }
 
+    let browseHook = self.browseHookForTesting
+    let hasNarrowedPeerDeviceForTesting = self.hasNarrowedPeerDeviceForTesting
     let task = Task(priority: .userInitiated) {
       let peerDevice: WAPairedDevice? =
-        if self.browseHookForTesting != nil {
+        if browseHook != nil {
           nil
         } else {
           await PairedPeerRegistry.pairedDevice(forPeerId: peerId)
+        }
+      let hadNarrowedPeerDevice =
+        if browseHook != nil {
+          hasNarrowedPeerDeviceForTesting
+        } else {
+          peerDevice != nil
         }
       var lastError: Error?
       // Every browse failure of this call, used to tell a peer that was never discovered from one
@@ -1734,7 +1773,8 @@ public class AwareManager: NSObject, @unchecked Sendable {
             serviceName: serviceName,
             port: port,
             peerDevice: peerDevice,
-            peerId: peerId
+            peerId: peerId,
+            browseHook: browseHook
           )
           self.latestConnectionLock.withLock { $0 = wrapper }
           completion(nil)
@@ -1744,8 +1784,9 @@ public class AwareManager: NSObject, @unchecked Sendable {
           browseErrors.append(error)
           // Failures after discovery (data path refused, connection stuck in `.waiting`, or no
           // `.ready` within kConnectionReadyTimeoutSeconds) are retried with a fresh browser and
-          // connection. Any other error ends the loop. Either way, a narrowed browse falls back to
-          // an unrestricted one below.
+          // connection. Any other error ends the loop; only pre-discovery failures on a narrowed
+          // browse (excluding cancellations and missing-service errors) fall back to an
+          // unrestricted browse below.
           if isRetriableWiFiAwareBrowseError(error) {
             if attempt < kMaxDataPathBrowseAttempts, !Task.isCancelled {
               self.logger.warning(
@@ -1766,9 +1807,15 @@ public class AwareManager: NSObject, @unchecked Sendable {
 
       // A narrowed browse is the new behaviour and the riskier one: `.userSpecifiedDevices` with
       // an empty list is rejected outright by wifip2pd with -11992 ("has no Paired Devices"), and
-      // if `.selected()` turns out to share that fate then every upgrade would fail. Retrying
-      // unrestricted costs one round trip and keeps us no worse than before.
-      if peerDevice != nil, !Task.isCancelled {
+      // if `.selected()` fails to discover the peer (e.g. a stale pairing record) retrying
+      // unrestricted keeps us no worse than before. Skip the fallback once any attempt got past
+      // discovery (retriable or non-retriable), was cancelled, or hit a missing-service error so
+      // we do not issue a redundant unrestricted browse.
+      if shouldFallbackToAllPairedDevices(
+        hadPeerDevice: hadNarrowedPeerDevice,
+        isCancelled: Task.isCancelled,
+        browseErrors: browseErrors
+      ) {
         self.logger.error(
           "narrowed browse failed (\(String(describing: lastError))); retrying across all paired "
             + "devices"
@@ -1778,7 +1825,8 @@ public class AwareManager: NSObject, @unchecked Sendable {
             serviceName: serviceName,
             port: port,
             peerDevice: nil,
-            peerId: peerId
+            peerId: peerId,
+            browseHook: browseHook
           )
           self.latestConnectionLock.withLock { $0 = wrapper }
           completion(nil)

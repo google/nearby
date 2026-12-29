@@ -372,6 +372,197 @@ final class WiFiAwareMediumTests: XCTestCase {
         makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)))
   }
 
+  func testShouldFallbackToAllPairedDevices() {
+    let preDiscoveryError = NSError(domain: NSPOSIXErrorDomain, code: -11992)
+    let discoveryTimeout = makeWiFiAwareDiscoveryTimeoutError(
+      timeoutSeconds: kDiscoveryTimeoutSeconds)
+    let handshakeTimeout = NSError(domain: "InternalConnectionWrapper", code: -2)
+    let handshakeClosed = NSError(
+      domain: "InternalConnectionWrapper", code: -1,
+      userInfo: [NSLocalizedDescriptionKey: "Connection closed during handshake"])
+    let dataPathError = NSError(domain: NSPOSIXErrorDomain, code: kWiFiAwareDataPathError)
+    let browserCancelled = NSError(domain: "NetworkManager", code: -1)
+    let missingService = NSError(domain: "WiFiAwareMedium", code: -1)
+
+    XCTAssertTrue(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [preDiscoveryError]))
+    XCTAssertTrue(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [discoveryTimeout]))
+
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: false, isCancelled: false, browseErrors: [preDiscoveryError]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: true, browseErrors: [preDiscoveryError]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: []))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [handshakeClosed]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [handshakeTimeout]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [dataPathError]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [browserCancelled]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [missingService]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false, browseErrors: [CancellationError()]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false,
+        browseErrors: [handshakeTimeout, discoveryTimeout]))
+    XCTAssertFalse(
+      shouldFallbackToAllPairedDevices(
+        hadPeerDevice: true, isCancelled: false,
+        browseErrors: [discoveryTimeout, handshakeClosed]))
+  }
+
+  func testBrowse_narrowedPostDiscoveryFailure_skipsUnrestrictedFallback() async {
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      attemptCounter.withLock { $0 += 1 }
+      throw NSError(domain: NSPOSIXErrorDomain, code: kWiFiAwareDataPathError)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: "peer-1")
+    XCTAssertEqual(browseError?.code, kWiFiAwareDataPathError)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, kMaxDataPathBrowseAttempts)
+  }
+
+  func testBrowse_narrowedHandshakeTimeoutThenDiscoveryTimeout_skipsUnrestrictedFallback() async {
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      let attempt = attemptCounter.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if attempt == 1 {
+        throw NSError(domain: "InternalConnectionWrapper", code: -2)
+      }
+      throw makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: "peer-1")
+    XCTAssertEqual(browseError?.code, kWiFiAwareDiscoveryTimeoutErrorCode)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 2)
+  }
+
+  func testBrowse_narrowedNonRetriablePostDiscoveryFailure_skipsUnrestrictedFallback() async {
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      attemptCounter.withLock { $0 += 1 }
+      throw NSError(
+        domain: "InternalConnectionWrapper", code: -1,
+        userInfo: [NSLocalizedDescriptionKey: "Connection closed during handshake"])
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: "peer-1")
+    XCTAssertEqual(browseError?.domain, "InternalConnectionWrapper")
+    XCTAssertEqual(browseError?.code, -1)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 1)
+  }
+
+  func testBrowse_narrowedBrowserCancelled_skipsUnrestrictedFallback() async {
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      attemptCounter.withLock { $0 += 1 }
+      throw NSError(domain: "NetworkManager", code: -1)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: "peer-1")
+    XCTAssertEqual(browseError?.domain, "NetworkManager")
+    XCTAssertEqual(browseError?.code, -1)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 1)
+  }
+
+  func testBrowse_narrowedCancellationError_skipsUnrestrictedFallback() async {
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      attemptCounter.withLock { $0 += 1 }
+      throw CancellationError()
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: "peer-1")
+    XCTAssertNotNil(browseError)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 1)
+  }
+
+  func testBrowse_narrowedPreDiscoveryError_retriesUnrestrictedAndSucceeds() async {
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      let attempt = attemptCounter.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      if attempt == 1 {
+        throw NSError(domain: NSPOSIXErrorDomain, code: -11992)
+      }
+      return WiFiAwareConnectionWrapper(asListener: false)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: "peer-1")
+    XCTAssertNil(browseError)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 2)
+    XCTAssertNotNil(manager.getLatestConnectionWrapper())
+  }
+
+  func testBrowse_narrowedDiscoveryTimeout_retriesUnrestrictedAndForgetsOnSecondTimeout() async {
+    let peerId = "8c983c575d361dbb"
+    PairedPeerRegistry.save([
+      peerId: PairedPeerRegistry.Entry(deviceId: 2, fingerprint: "Pixel 11 Pro XL")
+    ])
+
+    let manager = AwareManager()
+    manager.retryDelayNanoseconds = 1_000_000
+    manager.hasNarrowedPeerDeviceForTesting = true
+    let attemptCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    manager.browseHookForTesting = { _, _, _ in
+      attemptCounter.withLock { $0 += 1 }
+      throw makeWiFiAwareDiscoveryTimeoutError(timeoutSeconds: kDiscoveryTimeoutSeconds)
+    }
+
+    let browseError = await runBrowse(manager: manager, port: 33349, peerId: peerId)
+    XCTAssertEqual(browseError?.code, kWiFiAwareDiscoveryTimeoutErrorCode)
+    XCTAssertEqual(attemptCounter.withLock { $0 }, 2)
+    XCTAssertNil(PairedPeerRegistry.load()[peerId])
+  }
+
   // MARK: - WiFiAwareConnectionWrapper Listener Tests
 
   func testListenerWrapper_buffersAndAcceptsIncomingConnection() async {
