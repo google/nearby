@@ -23,6 +23,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -32,6 +33,7 @@
 #include "connections/implementation/endpoint_channel_manager.h"
 #include "connections/implementation/endpoint_manager.h"
 #include "connections/implementation/fake_endpoint_channel.h"
+#include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/proto/offline_wire_formats.pb.h"
 #include "connections/listeners.h"
@@ -556,6 +558,334 @@ TEST_F(IncomingPayloadManagerTest,
   EXPECT_FALSE(incoming_payload_manager_.CancelPayload(kPayloadA));
   EXPECT_TRUE(incoming_payload_manager_.CancelPayload(kPayloadB));
 }
+
+#if !defined(NEARBY_CHROMIUM)
+TEST_F(IncomingPayloadManagerTest,
+       DuplicateZeroOffsetFilePayloadWithConcurrentChunks) {
+  constexpr int kIterations = 50;
+  constexpr int kChunksPerIteration = 8;
+  const std::string initial_body(16, 'h');
+  const std::string chunk_body(32 * 1024, 'x');
+  const int64_t total_size = int64_t{1} << 40;
+  const std::string temp_dir = ::testing::TempDir();
+  incoming_payload_manager_.SetCustomSavePath(&client_, temp_dir);
+
+  for (bool delete_incomplete : {false, true}) {
+    NearbyFlags::GetInstance().OverrideBoolFlagValue(
+        config_package_nearby::nearby_connections_feature::
+            kDeleteIncompleteIncomingFile,
+        delete_incomplete);
+    for (int i = 0; i < kIterations; ++i) {
+      const Payload::Id payload_id = 30000 + (delete_incomplete ? 1000 : 0) + i;
+      const std::string file_name =
+          absl::StrCat("dup_zero_", delete_incomplete ? "del_" : "", i, ".bin");
+      PayloadTransferFrame header_frame =
+          MakeDataFrame(payload_id, PayloadTransferFrame::PayloadHeader::FILE,
+                        total_size, /*offset=*/0, initial_body, /*flags=*/0,
+                        file_name);
+      incoming_payload_manager_.ProcessDataPacket(
+          &client_, std::string(kEndpointA), header_frame, Medium::WIFI_LAN);
+      incoming_payload_manager_.ProcessDataPacket(
+          &client_, std::string(kEndpointA), header_frame, Medium::WIFI_LAN);
+      for (int k = 0; k < kChunksPerIteration; ++k) {
+        PayloadTransferFrame chunk_frame =
+            MakeDataFrame(payload_id, PayloadTransferFrame::PayloadHeader::FILE,
+                          total_size,
+                          /*offset=*/initial_body.size() + k * chunk_body.size(),
+                          chunk_body, /*flags=*/0, file_name);
+        incoming_payload_manager_.ProcessDataPacket(
+            &client_, std::string(kEndpointA), chunk_frame, Medium::WIFI_LAN);
+      }
+      FlushStatusUpdateThread();
+      EXPECT_FALSE(incoming_payload_manager_.CancelPayload(payload_id));
+      {
+        absl::MutexLock lock(mutex_);
+        bool saw_failure = false;
+        for (const auto& [endpoint, info] : progress_updates_) {
+          if (info.payload_id == payload_id &&
+              info.status == PayloadProgressInfo::Status::kFailure) {
+            saw_failure = true;
+          }
+        }
+        EXPECT_TRUE(saw_failure);
+        for (auto& [endpoint, payload] : received_payloads_) {
+          if (payload.AsFile() != nullptr) {
+            payload.AsFile()->Close();
+          }
+        }
+        received_payloads_.clear();
+        progress_updates_.clear();
+      }
+      FilePath file_path = FilePath(temp_dir).append(FilePath(file_name));
+      if (delete_incomplete) {
+        EXPECT_FALSE(Files::FileExists(file_path));
+      } else {
+        EXPECT_TRUE(Files::FileExists(file_path));
+        Files::RemoveFile(file_path);
+      }
+    }
+  }
+}
+#endif  // !defined(NEARBY_CHROMIUM)
+
+TEST_F(IncomingPayloadManagerTest,
+       ConcurrentStopTrackingDuringCreateIncomingPayload) {
+  constexpr int kIterations = 500;
+  for (int i = 0; i < kIterations; ++i) {
+    const Payload::Id payload_id = 40000 + i;
+    PayloadTransferFrame init_frame =
+        MakeDataFrame(payload_id, PayloadTransferFrame::PayloadHeader::BYTES,
+                      /*total_size=*/4, /*offset=*/0, "init", /*flags=*/0);
+    // Pause status_update_executor_ so we can queue two error removals for the
+    // same payload_id: the first removes the initial payload, and the second
+    // races with re-creating payload_id.
+    absl::Notification block1_entered;
+    absl::Notification block1_release;
+    CHECK(status_update_executor_.Execute("block1", [&]() {
+      block1_entered.Notify();
+      CHECK(block1_release.WaitForNotificationWithTimeout(kDefaultTimeout));
+    }));
+    CHECK(block1_entered.WaitForNotificationWithTimeout(kDefaultTimeout));
+
+    incoming_payload_manager_.ProcessDataPacket(
+        &client_, std::string(kEndpointA), init_frame, Medium::WIFI_LAN);
+    // Duplicate offset=0 queues Error #1.
+    incoming_payload_manager_.ProcessDataPacket(
+        &client_, std::string(kEndpointA), init_frame, Medium::WIFI_LAN);
+
+    absl::Notification error1_done;
+    std::atomic<bool> release_error2{false};
+    CHECK(status_update_executor_.Execute("between-errors", [&]() {
+      error1_done.Notify();
+      while (!release_error2.load(std::memory_order_acquire)) {
+      }
+    }));
+
+    // Remote cancel queues Error #2 (still tracked because Error #1 is blocked).
+    PayloadTransferFrame cancel_frame =
+        MakeControlFrame(payload_id, PayloadTransferFrame::PayloadHeader::BYTES,
+                         /*total_size=*/4, /*offset=*/4,
+                         PayloadTransferFrame::ControlMessage::PAYLOAD_CANCELED);
+    incoming_payload_manager_.ProcessControlPacket(
+        &client_, std::string(kEndpointA), cancel_frame);
+
+    // Let Error #1 run and untrack payload_id; hold Error #2 spinning so both
+    // threads race without futex wakeup skew.
+    block1_release.Notify();
+    CHECK(error1_done.WaitForNotificationWithTimeout(kDefaultTimeout));
+
+    release_error2.store(true, std::memory_order_release);
+    incoming_payload_manager_.ProcessDataPacket(
+        &client_, std::string(kEndpointA), init_frame, Medium::WIFI_LAN);
+    FlushStatusUpdateThread();
+    {
+      absl::MutexLock lock(mutex_);
+      bool saw_failure = false;
+      for (const auto& [endpoint, info] : progress_updates_) {
+        if (info.payload_id == payload_id &&
+            info.status == PayloadProgressInfo::Status::kFailure) {
+          saw_failure = true;
+        }
+      }
+      EXPECT_TRUE(saw_failure);
+      received_payloads_.clear();
+      progress_updates_.clear();
+    }
+  }
+}
+
+TEST_F(IncomingPayloadManagerTest,
+       OtherEndpointDataAndControlFramesDoNotAffectTrackedPayload) {
+  std::shared_ptr<FakeEndpointChannel> channel_b = ConnectEndpoint(kEndpointB);
+  constexpr Payload::Id kPayloadId = 50001;
+
+  PayloadTransferFrame chunk0_a =
+      MakeDataFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                    /*total_size=*/-1, /*offset=*/0, "hello", /*flags=*/0);
+  incoming_payload_manager_.ProcessDataPacket(&client_, std::string(kEndpointA),
+                                              chunk0_a, Medium::WIFI_LAN);
+  FlushStatusUpdateThread();
+
+  // Duplicate offset=0 from another endpoint sends PAYLOAD_ERROR back to that
+  // endpoint without failing endpoint A's tracked payload.
+  PayloadTransferFrame dup_chunk0_b =
+      MakeDataFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                    /*total_size=*/-1, /*offset=*/0, "other", /*flags=*/0);
+  incoming_payload_manager_.ProcessDataPacket(&client_, std::string(kEndpointB),
+                                              dup_chunk0_b, Medium::WIFI_LAN);
+
+  // Continuation chunk and control packets from another endpoint are ignored.
+  PayloadTransferFrame cont_b =
+      MakeDataFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                    /*total_size=*/-1, /*offset=*/5, "extra", /*flags=*/0);
+  incoming_payload_manager_.ProcessDataPacket(&client_, std::string(kEndpointB),
+                                              cont_b, Medium::WIFI_LAN);
+  PayloadTransferFrame cancel_b =
+      MakeControlFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                       /*total_size=*/-1, /*offset=*/5,
+                       PayloadTransferFrame::ControlMessage::PAYLOAD_CANCELED);
+  EXPECT_FALSE(incoming_payload_manager_.ProcessControlPacket(
+      &client_, std::string(kEndpointB), cancel_b));
+  PayloadTransferFrame error_b =
+      MakeControlFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                       /*total_size=*/-1, /*offset=*/5,
+                       PayloadTransferFrame::ControlMessage::PAYLOAD_ERROR);
+  EXPECT_FALSE(incoming_payload_manager_.ProcessControlPacket(
+      &client_, std::string(kEndpointB), error_b));
+  FlushStatusUpdateThread();
+
+  // Endpoint B received PAYLOAD_ERROR for the duplicate offset=0 frame;
+  // endpoint A received no control frames.
+  EXPECT_TRUE(channel_a_->GetWrittenFrames().empty());
+  std::vector<std::string> frames_b = channel_b->GetWrittenFrames();
+  ASSERT_EQ(frames_b.size(), 1u);
+  ExceptionOr<OfflineFrame> parsed = parser::FromBytes(frames_b[0]);
+  ASSERT_TRUE(parsed.ok());
+  EXPECT_EQ(parsed.result().v1().payload_transfer().control_message().event(),
+            PayloadTransferFrame::ControlMessage::PAYLOAD_ERROR);
+
+  // Endpoint A's payload completes intact with only endpoint A's chunks.
+  PayloadTransferFrame chunk1_a =
+      MakeDataFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                    /*total_size=*/-1, /*offset=*/5, " world", /*flags=*/0);
+  PayloadTransferFrame last_a =
+      MakeDataFrame(kPayloadId, PayloadTransferFrame::PayloadHeader::STREAM,
+                    /*total_size=*/-1, /*offset=*/11, /*body=*/"",
+                    PayloadTransferFrame::PayloadChunk::LAST_CHUNK);
+  incoming_payload_manager_.ProcessDataPacket(&client_, std::string(kEndpointA),
+                                              chunk1_a, Medium::WIFI_LAN);
+  incoming_payload_manager_.ProcessDataPacket(&client_, std::string(kEndpointA),
+                                              last_a, Medium::WIFI_LAN);
+  FlushStatusUpdateThread();
+
+  InputStream* stream = nullptr;
+  {
+    absl::MutexLock lock(mutex_);
+    ASSERT_EQ(received_payloads_.size(), 1u);
+    EXPECT_EQ(received_payloads_[0].first, kEndpointA);
+    stream = received_payloads_[0].second.AsStream();
+    ASSERT_NE(stream, nullptr);
+    ASSERT_FALSE(progress_updates_.empty());
+    EXPECT_EQ(progress_updates_.back().first, kEndpointA);
+    EXPECT_EQ(progress_updates_.back().second.status,
+              PayloadProgressInfo::Status::kSuccess);
+    EXPECT_EQ(progress_updates_.back().second.bytes_transferred, 11);
+  }
+  std::string content;
+  while (true) {
+    ExceptionOr<ByteArray> chunk = stream->Read(64);
+    ASSERT_TRUE(chunk.ok());
+    if (chunk.result().Empty()) {
+      break;
+    }
+    content.append(chunk.result().AsStringView());
+  }
+  stream->Close();
+  EXPECT_EQ(content, "hello world");
+}
+
+#if !defined(NEARBY_CHROMIUM)
+TEST_F(IncomingPayloadManagerTest,
+       ConcurrentDuplicateFilePayloadFromOtherEndpointPreservesWinner) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kDeleteIncompleteIncomingFile,
+      true);
+  const std::string temp_dir = ::testing::TempDir();
+  incoming_payload_manager_.SetCustomSavePath(&client_, temp_dir);
+  std::shared_ptr<FakeEndpointChannel> channel_b = ConnectEndpoint(kEndpointB);
+
+  constexpr int kIterations = 40;
+  constexpr size_t kFileSize = 4096;
+  const std::string data_a(kFileSize, 'a');
+  const std::string data_b(kFileSize, 'b');
+  SingleThreadExecutor worker_executor;
+
+  size_t prev_frames_a = 0;
+  size_t prev_frames_b = 0;
+  for (int i = 0; i < kIterations; ++i) {
+    const Payload::Id payload_id = 60000 + i;
+    PayloadTransferFrame chunk0_a =
+        MakeDataFrame(payload_id, PayloadTransferFrame::PayloadHeader::FILE,
+                      kFileSize, /*offset=*/0, data_a, /*flags=*/0);
+    PayloadTransferFrame chunk0_b =
+        MakeDataFrame(payload_id, PayloadTransferFrame::PayloadHeader::FILE,
+                      kFileSize, /*offset=*/0, data_b, /*flags=*/0);
+
+    absl::Notification worker_ready;
+    absl::Notification start;
+    absl::Notification worker_done;
+    CHECK(worker_executor.Execute("concurrent-file-b", [&]() {
+      worker_ready.Notify();
+      CHECK(start.WaitForNotificationWithTimeout(kDefaultTimeout));
+      incoming_payload_manager_.ProcessDataPacket(
+          &client_, std::string(kEndpointB), chunk0_b, Medium::WIFI_LAN);
+      worker_done.Notify();
+    }));
+    CHECK(worker_ready.WaitForNotificationWithTimeout(kDefaultTimeout));
+    start.Notify();
+    incoming_payload_manager_.ProcessDataPacket(
+        &client_, std::string(kEndpointA), chunk0_a, Medium::WIFI_LAN);
+    CHECK(worker_done.WaitForNotificationWithTimeout(kDefaultTimeout));
+    FlushStatusUpdateThread();
+
+    std::string winner;
+    {
+      absl::MutexLock lock(mutex_);
+      ASSERT_EQ(received_payloads_.size(), 1u);
+      winner = received_payloads_[0].first;
+    }
+    const bool a_won = (winner == kEndpointA);
+    EXPECT_TRUE(a_won || winner == kEndpointB);
+
+    const std::vector<std::string> frames_a = channel_a_->GetWrittenFrames();
+    const std::vector<std::string> frames_b = channel_b->GetWrittenFrames();
+    EXPECT_EQ(frames_a.size() - prev_frames_a, a_won ? 0u : 1u);
+    EXPECT_EQ(frames_b.size() - prev_frames_b, a_won ? 1u : 0u);
+    prev_frames_a = frames_a.size();
+    prev_frames_b = frames_b.size();
+
+    PayloadTransferFrame last_chunk = MakeDataFrame(
+        payload_id, PayloadTransferFrame::PayloadHeader::FILE, kFileSize,
+        /*offset=*/kFileSize, /*body=*/"",
+        PayloadTransferFrame::PayloadChunk::LAST_CHUNK);
+    incoming_payload_manager_.ProcessDataPacket(&client_, winner, last_chunk,
+                                                Medium::WIFI_LAN);
+    FlushStatusUpdateThread();
+
+    const FilePath expected_path =
+        FilePath(temp_dir).append(FilePath(absl::StrCat(payload_id)));
+    EXPECT_TRUE(Files::FileExists(expected_path));
+
+    InputFile* file = nullptr;
+    {
+      absl::MutexLock lock(mutex_);
+      ASSERT_EQ(received_payloads_.size(), 1u);
+      file = received_payloads_[0].second.AsFile();
+      ASSERT_NE(file, nullptr);
+    }
+    std::string content;
+    while (true) {
+      ExceptionOr<ByteArray> chunk = file->Read(1024);
+      ASSERT_TRUE(chunk.ok());
+      if (chunk.result().Empty()) {
+        break;
+      }
+      content.append(chunk.result().AsStringView());
+    }
+    file->Close();
+    EXPECT_EQ(content, a_won ? data_a : data_b);
+
+    {
+      absl::MutexLock lock(mutex_);
+      received_payloads_.clear();
+      progress_updates_.clear();
+    }
+    Files::RemoveFile(expected_path);
+  }
+  worker_executor.Shutdown();
+}
+#endif  // !defined(NEARBY_CHROMIUM)
 
 }  // namespace
 }  // namespace nearby::connections

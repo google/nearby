@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/bind_front.h"
@@ -117,17 +118,33 @@ bool IncomingPayloadManager::CancelPayload(Payload::Id payload_id) {
 }
 
 void IncomingPayloadManager::CancelAllPayloads() {
-  absl::MutexLock lock(mutex_);
-  for (const auto& [payload_id, pending_payload] : pending_payloads_) {
+  std::vector<std::shared_ptr<IncomingPendingPayload>> payloads_to_cancel;
+  {
+    absl::MutexLock lock(mutex_);
+    payloads_to_cancel.reserve(pending_payloads_.size());
+    for (const auto& [payload_id, pending_payload] : pending_payloads_) {
+      payloads_to_cancel.push_back(pending_payload);
+    }
+  }
+  for (const auto& pending_payload : payloads_to_cancel) {
     pending_payload->MarkLocallyCanceledAndClose();
   }
 }
 
 void IncomingPayloadManager::StopTrackingAllPayloads() {
   NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
-  absl::MutexLock lock(mutex_);
-  for (auto it = pending_payloads_.begin(); it != pending_payloads_.end();) {
-    Remove(it++);
+  std::vector<std::shared_ptr<IncomingPendingPayload>> removed_payloads;
+  {
+    absl::MutexLock lock(mutex_);
+    removed_payloads.reserve(pending_payloads_.size());
+    for (auto it = pending_payloads_.begin(); it != pending_payloads_.end();) {
+      if (auto removed = Remove(it++)) {
+        removed_payloads.push_back(std::move(removed));
+      }
+    }
+  }
+  for (const auto& pending_payload : removed_payloads) {
+    pending_payload->Close();
   }
 }
 
@@ -143,9 +160,13 @@ void IncomingPayloadManager::OnEndpointDisconnect(
         ++it;
         continue;
       }
-      finished_payloads.push_back(it->second);
-      Remove(it++);
+      if (auto removed = Remove(it++)) {
+        finished_payloads.push_back(std::move(removed));
+      }
     }
+  }
+  for (const auto& pending_payload : finished_payloads) {
+    pending_payload->Close();
   }
   for (const auto& pending_payload : finished_payloads) {
     int64_t endpoint_offset = pending_payload->GetOffset();
@@ -166,31 +187,46 @@ void IncomingPayloadManager::OnEndpointDisconnect(
   }
 }
 
-void IncomingPayloadManager::StartTrackingPayload(
+bool IncomingPayloadManager::StartTrackingPayload(
     Payload::Id payload_id,
-    std::unique_ptr<IncomingPendingPayload> pending_payload) {
+    std::shared_ptr<IncomingPendingPayload> pending_payload) {
   absl::MutexLock lock(mutex_);
-
-  // If the |payload_id| is being re-used, always prefer the newer payload.
-  Remove(pending_payloads_.find(payload_id));
-  VLOG(1) << "StartTrackingPayload: " << pending_payload->ToString();
-  pending_payloads_[payload_id] = std::move(pending_payload);
+  creating_payloads_.erase(payload_id);
+  auto [it, inserted] =
+      pending_payloads_.try_emplace(payload_id, std::move(pending_payload));
+  if (!inserted) {
+    LOG(WARNING) << "StartTrackingPayload: payload_id=" << payload_id
+                 << " is already tracked for endpoint_id="
+                 << it->second->GetEndpointId();
+    return false;
+  }
+  VLOG(1) << "StartTrackingPayload: " << it->second->ToString();
+  return true;
 }
 
 void IncomingPayloadManager::StopTrackingPayload(Payload::Id payload_id) {
-  absl::MutexLock lock(mutex_);
-  VLOG(1) << "StopTrackingPayload " << payload_id;
-  Remove(pending_payloads_.find(payload_id));
+  std::shared_ptr<IncomingPendingPayload> removed;
+  {
+    absl::MutexLock lock(mutex_);
+    VLOG(1) << "StopTrackingPayload " << payload_id;
+    removed = Remove(pending_payloads_.find(payload_id));
+  }
+  if (removed != nullptr) {
+    removed->Close();
+  }
 }
 
-void IncomingPayloadManager::Remove(
+std::shared_ptr<IncomingPayloadManager::IncomingPendingPayload>
+IncomingPayloadManager::Remove(
     absl::flat_hash_map<Payload::Id,
                         std::shared_ptr<IncomingPendingPayload>>::iterator it) {
-  if (it != pending_payloads_.end()) {
-    VLOG(1) << "Removing payload: " << it->second->ToString();
-    it->second->Close();
-    pending_payloads_.erase(it);
+  if (it == pending_payloads_.end()) {
+    return nullptr;
   }
+  VLOG(1) << "Removing payload: " << it->second->ToString();
+  std::shared_ptr<IncomingPendingPayload> removed = std::move(it->second);
+  pending_payloads_.erase(it);
+  return removed;
 }
 
 std::shared_ptr<IncomingPayloadManager::IncomingPendingPayload>
@@ -208,6 +244,21 @@ ErrorOr<std::shared_ptr<IncomingPayloadManager::IncomingPendingPayload>>
 IncomingPayloadManager::CreateIncomingPayload(const PayloadTransferFrame& frame,
                                               const std::string& endpoint_id,
                                               const std::string& save_path) {
+  const Payload::Id payload_id = frame.payload_header().id();
+  {
+    absl::MutexLock lock(mutex_);
+    if (pending_payloads_.contains(payload_id) ||
+        !creating_payloads_.insert(payload_id).second) {
+      LOG(WARNING) << "CreateIncomingPayload: payload_id=" << payload_id
+                   << " is already tracked or being created";
+      return {Error(OperationResultCode::IO_FILE_OPENING_ERROR)};
+    }
+  }
+  auto release_reservation = absl::MakeCleanup([this, payload_id]() {
+    absl::MutexLock lock(mutex_);
+    creating_payloads_.erase(payload_id);
+  });
+
   ErrorOr<std::unique_ptr<IncomingInternalPayload>> result =
       CreateIncomingInternalPayload(
           frame, save_path.empty() ? custom_save_path_ : save_path);
@@ -216,12 +267,15 @@ IncomingPayloadManager::CreateIncomingPayload(const PayloadTransferFrame& frame,
   }
   std::unique_ptr<IncomingInternalPayload> internal_payload =
       std::move(result.value());
-  Payload::Id payload_id = internal_payload->GetId();
   VLOG(1) << "CreateIncomingPayload: payload_id=" << payload_id;
-  StartTrackingPayload(payload_id,
-                       std::make_unique<IncomingPendingPayload>(
-                           std::move(internal_payload), endpoint_id));
-  return {GetIncomingPayload(payload_id)};
+  auto pending_payload = std::make_shared<IncomingPendingPayload>(
+      std::move(internal_payload), endpoint_id);
+  const bool tracked = StartTrackingPayload(payload_id, pending_payload);
+  std::move(release_reservation).Cancel();
+  if (!tracked) {
+    return {Error(OperationResultCode::IO_FILE_OPENING_ERROR)};
+  }
+  return {std::move(pending_payload)};
 }
 
 void IncomingPayloadManager::HandleIncomingPayloadError(
@@ -261,10 +315,10 @@ void IncomingPayloadManager::HandleIncomingPayloadErrorOnStatusUpdateThread(
     int64_t offset_bytes, PayloadStatus status,
     OperationResultCode operation_result_code) {
   NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
-  // Make sure we're still tracking this payload.
+  // Make sure we're still tracking this payload for this endpoint.
   std::shared_ptr<IncomingPendingPayload> pending_payload =
       GetIncomingPayload(payload_header.id());
-  if (!pending_payload) {
+  if (!pending_payload || pending_payload->GetEndpointId() != endpoint_id) {
     return;
   }
 
@@ -337,7 +391,8 @@ void IncomingPayloadManager::HandleSuccessfulIncomingChunk(
 
     std::shared_ptr<IncomingPendingPayload> pending_payload =
         GetIncomingPayload(payload_header.id());
-    if (!pending_payload || shutdown_->load(std::memory_order_seq_cst)) {
+    if (!pending_payload || pending_payload->GetEndpointId() != endpoint_id ||
+        shutdown_->load(std::memory_order_seq_cst)) {
       return;
     }
     // CancelPayload() may have been called after ProcessDataPacket()
@@ -414,7 +469,18 @@ void IncomingPayloadManager::ProcessDataPacket(
   std::shared_ptr<IncomingPendingPayload> pending_payload;
   if (payload_chunk.offset() == 0) {
     absl::Time first_chunk_arrival_time = SystemClock::ElapsedRealtime();
-    if (GetIncomingPayload(payload_id)) {
+    if (std::shared_ptr<IncomingPendingPayload> existing_payload =
+            GetIncomingPayload(payload_id)) {
+      if (existing_payload->GetEndpointId() != from_endpoint_id) {
+        LOG(WARNING) << "ProcessDataPacket: [endpoint mismatch] endpoint_id="
+                     << from_endpoint_id << "; payload_id=" << payload_id
+                     << "; owner_endpoint_id="
+                     << existing_payload->GetEndpointId();
+        SendControlMessage(*endpoint_manager_, {from_endpoint_id},
+                           payload_header, payload_chunk.offset(),
+                           PayloadTransferFrame::ControlMessage::PAYLOAD_ERROR);
+        return;
+      }
       LOG(WARNING) << "ProcessDataPacket: [duplicate] endpoint_id="
                    << from_endpoint_id << "; payload_id=" << payload_id
                    << ", aborting receipt.";
@@ -467,21 +533,26 @@ void IncomingPayloadManager::ProcessDataPacket(
     // the bytes received after this point are counted against the duration.
     pending_payload->SetTransferStart(first_chunk_arrival_time,
                                       payload_chunk.body().size());
-    // Also, let the client know of this new incoming payload.
-    RunOnStatusUpdateThread(
-        "process-data-packet",
-        [to_client, from_endpoint_id,
-         pending_payload = GetIncomingPayload(payload_id)]() {
-          if (!pending_payload) return;
-          IncomingInternalPayload* incoming_payload =
-              pending_payload->GetIncomingInternalPayload();
-          if (incoming_payload == nullptr) return;
-          VLOG(1) << "PayloadManager received new payload_id="
-                  << incoming_payload->GetId()
-                  << " from endpoint_id=" << from_endpoint_id;
-          to_client->OnPayload(from_endpoint_id,
-                               incoming_payload->ReleasePayload());
-        });
+    // Also, let the client know of this new incoming payload if this exact
+    // entry is still tracked for `from_endpoint_id`.
+    std::shared_ptr<IncomingPendingPayload> callback_payload =
+        GetIncomingPayload(payload_id);
+    if (callback_payload == pending_payload &&
+        callback_payload->GetEndpointId() == from_endpoint_id) {
+      RunOnStatusUpdateThread(
+          "process-data-packet",
+          [to_client, from_endpoint_id,
+           callback_payload = std::move(callback_payload)]() {
+            IncomingInternalPayload* incoming_payload =
+                callback_payload->GetIncomingInternalPayload();
+            if (incoming_payload == nullptr) return;
+            VLOG(1) << "PayloadManager received new payload_id="
+                    << incoming_payload->GetId()
+                    << " from endpoint_id=" << from_endpoint_id;
+            to_client->OnPayload(from_endpoint_id,
+                                 incoming_payload->ReleasePayload());
+          });
+    }
   } else {
     pending_payload = GetIncomingPayload(payload_header.id());
   }
@@ -489,6 +560,12 @@ void IncomingPayloadManager::ProcessDataPacket(
   if (!pending_payload) {
     LOG(WARNING) << "ProcessDataPacket: [missing] endpoint_id="
                  << from_endpoint_id << "; payload_id=" << payload_header.id();
+    return;
+  }
+  if (pending_payload->GetEndpointId() != from_endpoint_id) {
+    LOG(WARNING) << "ProcessDataPacket: [endpoint mismatch] endpoint_id="
+                 << from_endpoint_id << "; payload_id=" << payload_header.id()
+                 << "; owner_endpoint_id=" << pending_payload->GetEndpointId();
     return;
   }
   if (pending_payload->IsLocallyCanceled()) {
@@ -508,9 +585,7 @@ void IncomingPayloadManager::ProcessDataPacket(
   // report back to the client. For the sake of accuracy, we update the
   // pending payload here because it's after all payload terminating events
   // are handled, but right before we actually start attaching the next chunk.
-  if (pending_payload->GetEndpointId() == from_endpoint_id) {
-    pending_payload->SetOffset(payload_chunk.offset());
-  }
+  pending_payload->SetOffset(payload_chunk.offset());
 
   // Save size of packet before we move it.
   int64_t payload_body_size = payload_chunk.body().size();
@@ -542,7 +617,8 @@ bool IncomingPayloadManager::ProcessControlPacket(
       payload_transfer_frame.control_message();
   std::shared_ptr<IncomingPendingPayload> incoming_payload =
       GetIncomingPayload(payload_header.id());
-  if (!incoming_payload) {
+  if (!incoming_payload ||
+      incoming_payload->GetEndpointId() != from_endpoint_id) {
     return false;
   }
   if (control_message.event() ==

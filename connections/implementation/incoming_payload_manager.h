@@ -22,6 +22,7 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -119,17 +120,20 @@ class IncomingPayloadManager {
     std::atomic<int64_t> offset_{0};
   };
 
-  void StartTrackingPayload(
+  // Clears any pending creation reservation for `payload_id` and tracks
+  // `pending_payload` if no payload is currently tracked for that ID. Returns
+  // false if `payload_id` is already tracked.
+  bool StartTrackingPayload(
       Payload::Id payload_id,
-      std::unique_ptr<IncomingPendingPayload> pending_payload)
+      std::shared_ptr<IncomingPendingPayload> pending_payload)
       ABSL_LOCKS_EXCLUDED(mutex_);
   void StopTrackingPayload(Payload::Id payload_id) ABSL_LOCKS_EXCLUDED(mutex_);
-  void Remove(
+  std::shared_ptr<IncomingPendingPayload> Remove(
       absl::flat_hash_map<Payload::Id,
                           std::shared_ptr<IncomingPendingPayload>>::iterator it)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  // Creates an incoming payload and returns a handle to it.
+  // Creates an incoming payload and returns a non-null handle to it on success.
   // If `save_path` is empty, the payload will be saved to the default save
   // path set in `SetCustomSavePath()`.
   ErrorOr<std::shared_ptr<IncomingPendingPayload>> CreateIncomingPayload(
@@ -177,6 +181,7 @@ class IncomingPayloadManager {
   std::string custom_save_path_;
   absl::flat_hash_map<Payload::Id, std::shared_ptr<IncomingPendingPayload>>
       pending_payloads_ ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_set<Payload::Id> creating_payloads_ ABSL_GUARDED_BY(mutex_);
   EndpointManager* endpoint_manager_;
   SingleThreadExecutor* status_update_executor_;
   std::atomic<bool>* shutdown_;

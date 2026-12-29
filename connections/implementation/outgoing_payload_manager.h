@@ -179,23 +179,29 @@ class OutgoingPayloadManager {
     OutgoingPendingPayloads() = default;
     ~OutgoingPendingPayloads() = default;
 
-    void StartTrackingPayload(
+    // Tracks `pending_payload` under `payload_id`. If an entry was already
+    // tracked under `payload_id`, detaches and returns it without calling
+    // Close(); callers must close any non-null return value outside mutexes.
+    std::shared_ptr<OutgoingPendingPayload> StartTrackingPayload(
         Payload::Id payload_id,
         std::unique_ptr<OutgoingPendingPayload> pending_payload)
         ABSL_LOCKS_EXCLUDED(mutex_);
     void StopTrackingPayload(Payload::Id payload_id)
         ABSL_LOCKS_EXCLUDED(mutex_);
-    void StopTrackingAllPayloads() ABSL_LOCKS_EXCLUDED(mutex_);
+    // Detaches and returns all tracked payloads without calling Close();
+    // callers must close each returned entry outside mutexes.
+    std::vector<std::shared_ptr<OutgoingPendingPayload>> TakeAllPayloads()
+        ABSL_LOCKS_EXCLUDED(mutex_);
     std::shared_ptr<OutgoingPendingPayload> GetPayload(
         Payload::Id payload_id) const ABSL_LOCKS_EXCLUDED(mutex_);
-    // Calls `callback` for each tracked payload. The callback must not call
-    // other `OutgoingPendingPayloads` methods.
-    void ForEachPayload(
-        absl::AnyInvocable<void(OutgoingPendingPayload*)> callback)
+    std::vector<std::shared_ptr<OutgoingPendingPayload>> GetAllPayloads() const
         ABSL_LOCKS_EXCLUDED(mutex_);
 
    private:
-    void Remove(
+    // Detaches and returns the entry at `it` without calling Close(), or
+    // returns nullptr if `it == pending_payloads_.end()`. Callers must close
+    // any non-null return value outside mutexes.
+    std::shared_ptr<OutgoingPendingPayload> Remove(
         absl::flat_hash_map<
             Payload::Id, std::shared_ptr<OutgoingPendingPayload>>::iterator it)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);

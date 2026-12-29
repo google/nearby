@@ -249,35 +249,49 @@ Payload::Id OutgoingPayloadManager::CreateOutgoingPayload(
       std::move(result.value());
   Payload::Id payload_id = internal_payload->GetId();
   VLOG(1) << "CreateOutgoingPayload: payload_id=" << payload_id;
-  absl::MutexLock lock(mutex_);
-  outgoing_pending_payloads_.StartTrackingPayload(
-      payload_id, std::make_unique<OutgoingPendingPayload>(
-                      std::move(internal_payload), endpoint_ids, [this]() {
-                        RunOnStatusUpdateThread("~OutgoingPendingPayload",
-                                                [this]() { NotifyShutdown(); });
-                      }));
+  std::shared_ptr<OutgoingPendingPayload> removed;
+  {
+    absl::MutexLock lock(mutex_);
+    removed = outgoing_pending_payloads_.StartTrackingPayload(
+        payload_id, std::make_unique<OutgoingPendingPayload>(
+                        std::move(internal_payload), endpoint_ids, [this]() {
+                          RunOnStatusUpdateThread(
+                              "~OutgoingPendingPayload",
+                              [this]() { NotifyShutdown(); });
+                        }));
+  }
+  if (removed != nullptr) {
+    removed->Close();
+  }
 
   return payload_id;
 }
 
 void OutgoingPayloadManager::CancelAllPayloadsAndWait() {
-  absl::MutexLock lock(mutex_);
-  int pending_outgoing_payloads = 0;
-  outgoing_pending_payloads_.ForEachPayload(
-      [&](OutgoingPendingPayload* pending) {
-        pending_outgoing_payloads++;
-        pending->MarkLocallyCanceledAndClose();
-      });
+  std::vector<std::shared_ptr<OutgoingPendingPayload>> payloads_to_cancel;
+  {
+    absl::MutexLock lock(mutex_);
+    payloads_to_cancel = outgoing_pending_payloads_.GetAllPayloads();
+    pending_shutdown_payloads_ = payloads_to_cancel.size();
+  }
+  const bool had_payloads = !payloads_to_cancel.empty();
+  for (const auto& pending : payloads_to_cancel) {
+    pending->MarkLocallyCanceledAndClose();
+  }
+  // Release local references before awaiting destruction notifications.
+  payloads_to_cancel.clear();
 
-  pending_shutdown_payloads_ = pending_outgoing_payloads;
-  if (pending_shutdown_payloads_ > 0) {
-    VLOG(1) << "PayloadManager: waiting for pending outgoing "
-               "payloads; self="
-            << this;
-    auto cond = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-      return pending_shutdown_payloads_ == 0;
-    };
-    mutex_.Await(absl::Condition(&cond));
+  if (had_payloads) {
+    absl::MutexLock lock(mutex_);
+    if (pending_shutdown_payloads_ > 0) {
+      VLOG(1) << "PayloadManager: waiting for pending outgoing "
+                 "payloads; self="
+              << this;
+      auto cond = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+        return pending_shutdown_payloads_ == 0;
+      };
+      mutex_.Await(absl::Condition(&cond));
+    }
   }
 }
 
@@ -288,8 +302,14 @@ void OutgoingPayloadManager::ShutdownExecutors() {
 }
 
 void OutgoingPayloadManager::StopTrackingAllPayloads() {
-  absl::MutexLock lock(mutex_);
-  outgoing_pending_payloads_.StopTrackingAllPayloads();
+  std::vector<std::shared_ptr<OutgoingPendingPayload>> removed_payloads;
+  {
+    absl::MutexLock lock(mutex_);
+    removed_payloads = outgoing_pending_payloads_.TakeAllPayloads();
+  }
+  for (const auto& pending_payload : removed_payloads) {
+    pending_payload->Close();
+  }
 }
 
 bool OutgoingPayloadManager::NotifyShutdown() {
@@ -431,34 +451,45 @@ bool OutgoingPayloadManager::CancelPayload(Payload::Id payload_id) {
 void OutgoingPayloadManager::OnEndpointDisconnect(
     ClientProxy* client, const std::string& endpoint_id,
     PayloadStatus payload_status, OperationResultCode operation_result_code) {
-  absl::MutexLock lock(mutex_);
-  outgoing_pending_payloads_.ForEachPayload(
-      [&](OutgoingPendingPayload* pending_payload) {
-        // Stop tracking the endpoint for this payload.
-        std::optional<EndpointInfo> endpoint_info =
-            pending_payload->RemoveEndpoint(endpoint_id);
-        if (!endpoint_info) return;
-        int64_t endpoint_offset = endpoint_info->offset;
-
-        int64_t payload_total_size =
-            pending_payload->GetOutgoingInternalPayload()->GetTotalSize();
-
-        // If no endpoints are left for this payload, close it.
-        if (pending_payload->IsEndpointsEmpty()) {
-          pending_payload->Close();
-        }
-        // Create the payload transfer update.
-        PayloadProgressInfo update{pending_payload->GetId(),
-                                   PayloadProgressInfo::Status::kFailure,
-                                   payload_total_size, endpoint_offset};
-
-        // Send a client notification of a payload transfer failure.
-        client->OnPayloadProgress(endpoint_id, update);
-
-        client->GetAnalyticsRecorder().OnOutgoingPayloadDone(
-            endpoint_id, pending_payload->GetId(), payload_status,
-            operation_result_code);
+  struct FinishedPayload {
+    std::shared_ptr<OutgoingPendingPayload> pending_payload;
+    int64_t offset;
+    int64_t total_size;
+    bool should_close;
+  };
+  std::vector<FinishedPayload> finished_payloads;
+  {
+    absl::MutexLock lock(mutex_);
+    for (auto& pending_payload : outgoing_pending_payloads_.GetAllPayloads()) {
+      // Stop tracking the endpoint for this payload.
+      std::optional<EndpointInfo> endpoint_info =
+          pending_payload->RemoveEndpoint(endpoint_id);
+      if (!endpoint_info) continue;
+      const int64_t endpoint_offset = endpoint_info->offset;
+      const int64_t payload_total_size =
+          pending_payload->GetOutgoingInternalPayload()->GetTotalSize();
+      const bool should_close = pending_payload->IsEndpointsEmpty();
+      finished_payloads.push_back(FinishedPayload{
+          std::move(pending_payload),
+          endpoint_offset,
+          payload_total_size,
+          should_close,
       });
+    }
+  }
+  for (const auto& finished : finished_payloads) {
+    // If no endpoints are left for this payload, close it before notifying.
+    if (finished.should_close) {
+      finished.pending_payload->Close();
+    }
+    PayloadProgressInfo update{finished.pending_payload->GetId(),
+                               PayloadProgressInfo::Status::kFailure,
+                               finished.total_size, finished.offset};
+    client->OnPayloadProgress(endpoint_id, update);
+    client->GetAnalyticsRecorder().OnOutgoingPayloadDone(
+        endpoint_id, finished.pending_payload->GetId(), payload_status,
+        operation_result_code);
+  }
 }
 
 PayloadStatus OutgoingPayloadManager::EndpointInfoStatusToPayloadStatus(
@@ -927,32 +958,44 @@ std::string OutgoingPayloadManager::OutgoingPendingPayload::ToString() const {
 
 ///////////////////////// OutgoingPendingPayloads //////////////////////////////
 
-void OutgoingPayloadManager::OutgoingPendingPayloads::StartTrackingPayload(
+std::shared_ptr<OutgoingPayloadManager::OutgoingPendingPayload>
+OutgoingPayloadManager::OutgoingPendingPayloads::StartTrackingPayload(
     Payload::Id payload_id,
     std::unique_ptr<OutgoingPendingPayload> pending_payload) {
   absl::MutexLock lock(mutex_);
 
   // If the |payload_id| is being re-used, always prefer the newer payload.
-  Remove(pending_payloads_.find(payload_id));
+  std::shared_ptr<OutgoingPendingPayload> removed =
+      Remove(pending_payloads_.find(payload_id));
   VLOG(1) << "StartTrackingPayload: " << pending_payload->ToString();
   pending_payloads_[payload_id] = std::move(pending_payload);
+  return removed;
 }
 
 void OutgoingPayloadManager::OutgoingPendingPayloads::StopTrackingPayload(
     Payload::Id payload_id) {
-  absl::MutexLock lock(mutex_);
-  VLOG(1) << "StopTrackingPayload " << payload_id;
-  Remove(pending_payloads_.find(payload_id));
+  std::shared_ptr<OutgoingPendingPayload> removed;
+  {
+    absl::MutexLock lock(mutex_);
+    VLOG(1) << "StopTrackingPayload " << payload_id;
+    removed = Remove(pending_payloads_.find(payload_id));
+  }
+  if (removed != nullptr) {
+    removed->Close();
+  }
 }
 
-void OutgoingPayloadManager::OutgoingPendingPayloads::Remove(
+std::shared_ptr<OutgoingPayloadManager::OutgoingPendingPayload>
+OutgoingPayloadManager::OutgoingPendingPayloads::Remove(
     absl::flat_hash_map<Payload::Id,
                         std::shared_ptr<OutgoingPendingPayload>>::iterator it) {
-  if (it != pending_payloads_.end()) {
-    VLOG(1) << "Removing payload: " << it->second->ToString();
-    it->second->Close();
-    pending_payloads_.erase(it);
+  if (it == pending_payloads_.end()) {
+    return nullptr;
   }
+  VLOG(1) << "Removing payload: " << it->second->ToString();
+  std::shared_ptr<OutgoingPendingPayload> removed = std::move(it->second);
+  pending_payloads_.erase(it);
+  return removed;
 }
 
 std::shared_ptr<OutgoingPayloadManager::OutgoingPendingPayload>
@@ -967,22 +1010,28 @@ OutgoingPayloadManager::OutgoingPendingPayloads::GetPayload(
   return item->second;
 }
 
-void OutgoingPayloadManager::OutgoingPendingPayloads::
-    StopTrackingAllPayloads() {
+std::vector<std::shared_ptr<OutgoingPayloadManager::OutgoingPendingPayload>>
+OutgoingPayloadManager::OutgoingPendingPayloads::TakeAllPayloads() {
+  std::vector<std::shared_ptr<OutgoingPendingPayload>> removed_payloads;
   absl::MutexLock lock(mutex_);
-
+  removed_payloads.reserve(pending_payloads_.size());
   for (auto it = pending_payloads_.begin(); it != pending_payloads_.end();) {
-    Remove(it++);
+    if (auto removed = Remove(it++)) {
+      removed_payloads.push_back(std::move(removed));
+    }
   }
+  return removed_payloads;
 }
 
-void OutgoingPayloadManager::OutgoingPendingPayloads::ForEachPayload(
-    absl::AnyInvocable<void(OutgoingPendingPayload*)> callback) {
+std::vector<std::shared_ptr<OutgoingPayloadManager::OutgoingPendingPayload>>
+OutgoingPayloadManager::OutgoingPendingPayloads::GetAllPayloads() const {
+  std::vector<std::shared_ptr<OutgoingPendingPayload>> payloads;
   absl::MutexLock lock(mutex_);
-
-  for (const auto& item : pending_payloads_) {
-    callback(item.second.get());
+  payloads.reserve(pending_payloads_.size());
+  for (const auto& [payload_id, pending_payload] : pending_payloads_) {
+    payloads.push_back(pending_payload);
   }
+  return payloads;
 }
 
 }  // namespace nearby::connections
