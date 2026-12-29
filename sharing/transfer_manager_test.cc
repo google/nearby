@@ -59,6 +59,32 @@ TEST(TransferManager, MediumUpgradeSuccess) {
   executor.Shutdown();
 }
 
+TEST(TransferManager, MediumUpgradeSuccessWifiAwareR4) {
+  FakeClock fake_clock;
+  TestSingleThreadExecutor executor(&fake_clock);
+  absl::Notification notification;
+  bool is_called = false;
+
+  TransferManager transfer_manager{
+      &executor, kEndpointId,
+      [&](absl::string_view endpoint_id, std::unique_ptr<Payload> payload) {
+        is_called = true;
+        if (!notification.HasBeenNotified()) {
+          notification.Notify();
+        }
+      }};
+  transfer_manager.Send(std::make_unique<Payload>());
+
+  ASSERT_FALSE(is_called);
+  ASSERT_TRUE(transfer_manager.StartTransfer());
+  transfer_manager.OnMediumQualityChanged(Medium::kWifiAwareR4);
+  ASSERT_TRUE(
+      notification.WaitForNotificationWithTimeout(kNotificationTimeout));
+  EXPECT_TRUE(is_called);
+  EXPECT_FALSE(transfer_manager.StartTransfer());
+  executor.Shutdown();
+}
+
 TEST(TransferManager, SendAfterMediumUpgradeSuccess) {
   FakeClock fake_clock;
   TestSingleThreadExecutor executor(&fake_clock);
