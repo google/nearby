@@ -617,20 +617,6 @@ class BleMedium {
 
   virtual void AddAlternateUuidForService(uint16_t uuid,
                                           const std::string& service_id) {}
-
-  // Retrieves a BlePeripheral ID from a native BLE peripheral id.
-  // The native ID is platform specific and is used to identify a BLE
-  // peripheral. On iOS, it should be NSUUID in string format. On other
-  // platforms, it should be the Bluetooth address in string format
-  // "XX:XX:XX:XX:XX:XX".
-  //
-  // Returns std::nullopt if cannot retrieve the BlePeripheral from the native
-  // BLE peripheral id.
-  virtual std::optional<BlePeripheral::UniqueId>
-  RetrieveBlePeripheralIdFromNativeId(
-      const std::string& ble_peripheral_native_id) {
-    return std::nullopt;
-  }
 };
 
 }  // namespace ble

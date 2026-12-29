@@ -921,44 +921,6 @@ static const char *const kTestServiceID = "TestServiceID";
   XCTAssertFalse(_medium->IsExtendedAdvertisementsAvailable());
 }
 
-- (void)testRetrieveBlePeripheralIdFromNativeId {
-  GNCFakePeripheral *fakePeripheral = [[GNCFakePeripheral alloc] init];
-  NSDictionary<CBUUID *, NSData *> *serviceData =
-      @{[CBUUID UUIDWithString:kTestServiceUUIDString] : [NSData dataWithBytes:"test" length:4]};
-  XCTestExpectation *expectation =
-      [self expectationWithDescription:@"Advertisement found callback should be called."];
-  nearby::api::ble::BleMedium::ScanCallback callback = {
-      .advertisement_found_cb = std::function<void(nearby::api::ble::BlePeripheral::UniqueId,
-                                                   nearby::api::ble::BleAdvertisementData)>(
-          [expectation](nearby::api::ble::BlePeripheral::UniqueId peripheral_id,
-                        const nearby::api::ble::BleAdvertisementData &advertisement) {
-            [expectation fulfill];
-          })};
-  _medium->StartScanning(nearby::Uuid(0x0000FE2C00001000, 0x800000805F9B34FB),
-                         nearby::api::ble::TxPowerLevel::kUltraLow, std::move(callback));
-  if (_fakeGNCBLEMedium.advertisementFoundHandler) {
-    _fakeGNCBLEMedium.advertisementFoundHandler(fakePeripheral, serviceData);
-  }
-  [self waitForExpectations:@[ expectation ] timeout:1.0];
-
-  // Test with a known UUID
-  std::optional<nearby::api::ble::BlePeripheral::UniqueId> result1 =
-      _medium->RetrieveBlePeripheralIdFromNativeId(
-          [fakePeripheral.identifier.UUIDString UTF8String]);
-  XCTAssertTrue(result1.has_value());
-  XCTAssertEqual(result1.value(), fakePeripheral.identifier.hash);
-
-  // Test with an unknown but valid UUID
-  NSString *unknownUUIDString = [[NSUUID alloc] init].UUIDString;
-  std::optional<nearby::api::ble::BlePeripheral::UniqueId> result2 =
-      _medium->RetrieveBlePeripheralIdFromNativeId([unknownUUIDString UTF8String]);
-  XCTAssertFalse(result2.has_value());
-
-  std::optional<nearby::api::ble::BlePeripheral::UniqueId> result3 =
-      _medium->RetrieveBlePeripheralIdFromNativeId("invalid-uuid-string");
-  XCTAssertFalse(result3.has_value());
-}
-
 #pragma mark - HandleAdvertisementFound Tests
 
 - (void)testHandleAdvertisementFound_NewPeripheral {

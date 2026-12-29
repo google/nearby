@@ -320,16 +320,6 @@ typedef struct NC_OUT_OF_BAND_CONNECTION_METADATA {
 
   // Used for Bluetooth connections.
   NC_DATA remote_bluetooth_mac_address;
-
-  //
-  // Properties for BLE out-of-band connections.
-  //
-
-  // The BLE peripheral native ID to use for the BLE connection.
-  NC_DATA ble_peripheral_native_id;
-
-  // The Protocol/Service Multiplexer(psm) value to use for the BLE connection.
-  int psm;
 } NC_OUT_OF_BAND_CONNECTION_METADATA, *PNC_OUT_OF_BAND_CONNECTION_METADATA;
 
 // Defines the minimal function interface for reading phenotype flags. Callbacks

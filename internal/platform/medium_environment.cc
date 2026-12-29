@@ -279,27 +279,6 @@ api::ble::BleMedium* MediumEnvironment::FindBleMedium(
   return device;
 }
 
-api::ble::BlePeripheral MediumEnvironment::FindBlePeripheral(
-    api::ble::BlePeripheral::UniqueId id) {
-  api::ble::BlePeripheral peripheral;
-  absl::Notification notification;
-  RunOnMediumEnvironmentThread([&]() {
-    for (auto& item : ble_mediums_) {
-      if (item.second.ble_peripheral_id == id) {
-        peripheral = api::ble::BlePeripheral(item.second.ble_peripheral_id);
-        break;
-      }
-    }
-    notification.Notify();
-  });
-  notification.WaitForNotification();
-  if (!peripheral.IsSet()) {
-    LOG(INFO) << "FindBlePeripheral, not found: " << id;
-  }
-
-  return peripheral;
-}
-
 void MediumEnvironment::OnBlePeripheralStateChanged(
     bool enabled, BleMediumContext& context, const Uuid& service_id,
     const api::ble::BleAdvertisementData& ble_advertisement_data,

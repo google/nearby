@@ -17,7 +17,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -246,16 +245,6 @@ class Ble final : public PcpMedium {
     absl::MutexLock lock(mutex_);
     return medium_.IsExtendedAdvertisementsAvailable();
   };
-
-  // Retrieves a BlePeripheral from a native BLE peripheral ID.
-  // On Apple platform, the native ID is NSUUID in string format like
-  // "E621E1F8-C36C-495A-93FC-0C247A3E6E5F", other platform will be MAC address
-  // as string format like "0C:24:7A:3E:6E:5F".
-  std::optional<BlePeripheral> RetrieveBlePeripheralFromNativeId(
-      const std::string& ble_peripheral_native_id) {
-    absl::MutexLock lock(mutex_);
-    return medium_.RetrieveBlePeripheralFromNativeId(ble_peripheral_native_id);
-  }
 
  private:
   struct AdvertisingInfo {

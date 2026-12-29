@@ -796,40 +796,6 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
   }
 }
 
-- (void)testRetrievePeripheralWithIdentifier_exists {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableSharedPeripheralManager,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    XCTAssertNotNil(
-        [medium retrievePeripheralWithIdentifier:
-                    [[NSUUID alloc] initWithUUIDString:@"11111111-1111-1111-1111-111111111111"]]);
-  }
-}
-
-- (void)testRetrievePeripheralWithIdentifier_doesNotExist {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableSharedPeripheralManager,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    XCTAssertNil(
-        [medium retrievePeripheralWithIdentifier:
-                    [[NSUUID alloc] initWithUUIDString:@"11111111-1111-1111-1111-111111111112"]]);
-  }
-}
-
 - (void)testOpeningL2CAPDoesNotBlockGATTCharacteristicDiscovery {
   GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
   GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];

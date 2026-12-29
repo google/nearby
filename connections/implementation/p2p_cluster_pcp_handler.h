@@ -339,8 +339,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   Status InjectBluetoothEndpoint(ClientProxy* client,
                                  const std::string& service_id,
                                  const OutOfBandConnectionMetadata& metadata);
-  Status InjectBleEndpoint(ClientProxy* client, const std::string& service_id,
-                           const OutOfBandConnectionMetadata& metadata);
 
   AwdlInterface& awdl_medium_;
   BluetoothRadio& bluetooth_radio_;

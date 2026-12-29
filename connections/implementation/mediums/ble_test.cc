@@ -1892,20 +1892,6 @@ TEST_F(BleTest, DestructWorksForStartAsyncScanningWithoutStop) {
   env_.Stop();
 }
 
-TEST_F(BleTest, RetrieveBlePeripheralIdFromNativeId) {
-  env_.Start();
-  BluetoothRadio radio;
-  MacAddress mac_address = radio.GetBluetoothAdapter().GetAddress();
-  Ble ble(radio);
-  env_.Sync(false);
-  EXPECT_TRUE(ble.RetrieveBlePeripheralFromNativeId(mac_address.ToString())
-                  .has_value());
-
-  EXPECT_FALSE(
-      ble.RetrieveBlePeripheralFromNativeId("FF:FF:FF:FF:FF:DE").has_value());
-  env_.Stop();
-}
-
 TEST_F(BleTest, StartAcceptingL2capConnectionsSurvivesInvalidPacketsAndEof) {
   env_.Start();
   env_.SetBleL2capAvailable(true);

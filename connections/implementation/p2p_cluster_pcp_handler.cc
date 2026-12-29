@@ -1307,8 +1307,6 @@ Status P2pClusterPcpHandler::InjectEndpointImpl(
   switch (metadata.medium) {
     case BLUETOOTH:
       return InjectBluetoothEndpoint(client, service_id, metadata);
-    case BLE:
-      return InjectBleEndpoint(client, service_id, metadata);
     default:
       LOG(WARNING) << "InjectEndpointImpl: medium "
                    << Medium_Name(metadata.medium) << " is not supported.";
@@ -2930,59 +2928,6 @@ Status P2pClusterPcpHandler::InjectBluetoothEndpoint(
   }
 
   BluetoothDeviceDiscoveredHandler(client, service_id, remote_bluetooth_device);
-  return {Status::kSuccess};
-}
-
-Status P2pClusterPcpHandler::InjectBleEndpoint(
-    ClientProxy* client, const std::string& service_id,
-    const OutOfBandConnectionMetadata& metadata) {
-  LOG(INFO) << "Inject BLE endpoint for service_id=" << service_id;
-
-  if (!NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::
-              kEnableBleMediumInjection)) {
-    LOG(ERROR) << "InjectBleEndpoint: BLE injection is disabled.";
-    return {Status::kError};
-  }
-
-  if (metadata.medium != Medium::BLE) {
-    LOG(WARNING) << "InjectBleEndpoint: Only BLE is supported.";
-    return {Status::kError};
-  }
-
-  if (metadata.ble_peripheral_native_id.empty()) {
-    LOG(WARNING) << "InjectBleEndpoint: Invalid parameters.";
-    return {Status::kError};
-  }
-
-  if (!client->IsDiscovering()) {
-    LOG(WARNING)
-        << "InjectBleEndpoint: Only allow injection when discovery is running.";
-    return {Status::kError};
-  }
-
-  std::optional<BlePeripheral> ble_peripheral =
-      ble_medium_.RetrieveBlePeripheralFromNativeId(
-          metadata.ble_peripheral_native_id);
-  if (!ble_peripheral.has_value()) {
-    LOG(WARNING) << "InjectBleEndpoint: Invalid peripheral native id.";
-    return {Status::kError};
-  }
-
-  ble_peripheral->SetPsm(metadata.psm);
-
-  RunOnPcpHandlerThread(
-      "p2p-bt-device-discovered",
-      [this, client, service_id, metadata, ble_peripheral = *ble_peripheral]()
-          RUN_ON_PCP_HANDLER_THREAD() {
-            OnEndpointFound(
-                client,
-                std::make_shared<DiscoveredEndpoint>(
-                    metadata.endpoint_id, metadata.endpoint_info, service_id,
-                    BLE, WebRtcState::kUndefined,
-                    BleEndpointInfo{.ble_peripheral = ble_peripheral}));
-          });
-
   return {Status::kSuccess};
 }
 
