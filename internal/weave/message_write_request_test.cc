@@ -95,8 +95,11 @@ TEST(MessageWriteRequestTest, TestGetSetFuture) {
 
 TEST(MessageWriteRequestTest, TestInvalidPacketSize) {
   MessageWriteRequest request = MessageWriteRequest(kShortMessage);
-  auto result = request.NextPacket(0);
-  EXPECT_THAT(result,
+  EXPECT_THAT(request.NextPacket(0),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(request.NextPacket(Packet::kPacketHeaderLength),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(request.NextPacket(-1),
               testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 

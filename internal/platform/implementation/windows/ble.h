@@ -28,6 +28,7 @@
 #include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/ble_gatt_server.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/uuid.h"
 #include "winrt/Windows.Devices.Bluetooth.Advertisement.h"
@@ -198,7 +199,35 @@ class BleMedium : public api::ble::BleMedium {
 
   winrt::event_token publisher_token_ ABSL_GUARDED_BY(mutex_);
 
+  // Shared lifetime holder for the active Weave server and GATT WeaveHost so
+  // `BleServerSocket` close notifiers never capture raw `BleMedium*` and
+  // `OpenServerSocket` can attach to `BleGattServer` outside `BleMedium::mutex_`.
+  class WeaveServerSlot {
+   public:
+    struct SwapResult {
+      std::shared_ptr<BleWeaveServer> previous_server;
+      std::shared_ptr<BleGattServer::WeaveHost> gatt_host;
+    };
+
+    std::shared_ptr<BleWeaveServer> SetGattWeaveHostAndGetWeaveServer(
+        std::weak_ptr<BleGattServer::WeaveHost> gatt_host)
+        ABSL_LOCKS_EXCLUDED(mutex_);
+    SwapResult SwapWeaveServerAndGetGattHost(
+        std::shared_ptr<BleWeaveServer> next_server)
+        ABSL_LOCKS_EXCLUDED(mutex_);
+    void ClearIfEqual(const std::shared_ptr<BleWeaveServer>& expected)
+        ABSL_LOCKS_EXCLUDED(mutex_);
+
+   private:
+    mutable absl::Mutex mutex_;
+    std::shared_ptr<BleWeaveServer> weave_server_ ABSL_GUARDED_BY(mutex_);
+    std::weak_ptr<BleGattServer::WeaveHost> gatt_weave_host_
+        ABSL_GUARDED_BY(mutex_);
+  };
+
   BleGattServer* ble_gatt_server_ = nullptr;
+  std::shared_ptr<WeaveServerSlot> weave_server_slot_ =
+      std::make_shared<WeaveServerSlot>();
   // Map of alternative BLE service UUID16s for a given Nearby service.
   // If a device does not support BLE extended advertisements, an alternate
   // service UUID16 may be used to trigger a GATT connection to retrieve GATT

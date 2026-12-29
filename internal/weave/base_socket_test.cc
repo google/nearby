@@ -230,6 +230,8 @@ TEST_F(BaseSocketTest, TestOnDisconnected) {
   absl::SleepFor(absl::Milliseconds(10));
   EXPECT_FALSE(socket_.IsConnected());
   EXPECT_TRUE(connection_.NoMorePackets());
+  absl::MutexLock lock(mutex_);
+  EXPECT_FALSE(connected_);
 }
 
 TEST_F(BaseSocketTest, TestWriteControlPacket) {
@@ -367,6 +369,26 @@ TEST_F(BaseSocketTest, TestOnTransmitFailure) {
   EXPECT_FALSE(connected_);
 }
 
+TEST_F(BaseSocketTest, TestMultiPacketTransmitFailureResolvesWriteFuture) {
+  connection_.SetInstantTransmit(false);
+  socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
+  nearby::Future<absl::Status> status =
+      socket_.Write(ByteArray("\x01\x02\x03"));
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_EQ(
+      connection_.PollWrittenPacket(),
+      CreateDataPacket(0, true, false, ByteArray("\x01\x02")).GetBytes());
+  connection_.OnTransmitProxy(absl::InternalError("EOF"));
+  EXPECT_THAT(status.Get().GetResult(),
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_THAT(error_status_,
+              testing::status::StatusIs(absl::StatusCode::kInternal));
+  absl::MutexLock lock(mutex_);
+  EXPECT_FALSE(connected_);
+}
+
 TEST_F(BaseSocketTest, TestOnRemoteTransmitOnePacket) {
   socket_.OnConnectedProxy(kMaxPacketSize);
   connection_.OnRemoteTransmitProxy(
@@ -377,10 +399,19 @@ TEST_F(BaseSocketTest, TestOnRemoteTransmitOnePacket) {
 
 TEST_F(BaseSocketTest, TestOnRemoteTransmitTwoPackets) {
   socket_.OnConnectedProxy(kMaxPacketSize);
+  absl::SleepFor(absl::Milliseconds(10));
   connection_.OnRemoteTransmitProxy(
       CreateDataPacket(0, true, false, ByteArray("\x01\x02")).GetBytes());
+  // Allow executor tasks to run between fragments to verify partial messages do
+  // not trigger a spurious disconnect.
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_TRUE(socket_.IsConnected());
+  EXPECT_OK(error_status_);
   connection_.OnRemoteTransmitProxy(
       CreateDataPacket(1, false, true, ByteArray("\x03")).GetBytes());
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_TRUE(socket_.IsConnected());
+  EXPECT_OK(error_status_);
   ASSERT_EQ(1, messages_read_.size());
   EXPECT_EQ(messages_read_[0], "\x01\x02\x03");
 }

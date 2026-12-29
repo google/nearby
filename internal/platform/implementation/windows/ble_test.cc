@@ -26,7 +26,10 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "internal/platform/cancellation_flag.h"
 #include "internal/platform/implementation/ble.h"
+#include "internal/platform/implementation/windows/ble_gatt_server.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/uuid.h"
@@ -95,6 +98,90 @@ TEST_F(BleMediumTest, StartScanningAdapterNoAdapterOnForge) {
                                               std::move(callback)));
 
   EXPECT_EQ(GetWatchersCount(), 0);
+}
+
+TEST_F(BleMediumTest, ConnectNullCancellationFlagReturnsNull) {
+  EXPECT_EQ(
+      ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                           /*remote_peripheral_id=*/1,
+                           /*cancellation_flag=*/nullptr),
+      nullptr);
+}
+
+TEST_F(BleMediumTest, ConnectCancelledFlagReturnsNull) {
+  CancellationFlag cancellation_flag(/*cancelled=*/true);
+  EXPECT_EQ(ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                                 /*remote_peripheral_id=*/1,
+                                 &cancellation_flag),
+            nullptr);
+}
+
+TEST_F(BleMediumTest, ConnectAdapterDisabledReturnsNull) {
+  EXPECT_CALL(bluetooth_adapter_, IsEnabled()).WillOnce(Return(false));
+  CancellationFlag cancellation_flag;
+  EXPECT_EQ(ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                                 /*remote_peripheral_id=*/1,
+                                 &cancellation_flag),
+            nullptr);
+}
+
+TEST_F(BleMediumTest, ConnectNoAdapterOnForgeReturnsNull) {
+  EXPECT_CALL(bluetooth_adapter_, IsEnabled()).WillOnce(Return(true));
+  CancellationFlag cancellation_flag;
+  EXPECT_EQ(ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                                 /*remote_peripheral_id=*/1,
+                                 &cancellation_flag),
+            nullptr);
+}
+
+TEST_F(BleMediumTest, OpenServerSocketAdapterDisabledReturnsNull) {
+  EXPECT_CALL(bluetooth_adapter_, IsEnabled()).WillOnce(Return(false));
+  EXPECT_EQ(ble_medium_->OpenServerSocket("service_id"), nullptr);
+}
+
+TEST_F(BleMediumTest, OpenServerSocketNoAdapterOnForgeReturnsNull) {
+  EXPECT_CALL(bluetooth_adapter_, IsEnabled()).WillOnce(Return(true));
+  EXPECT_EQ(ble_medium_->OpenServerSocket("service_id"), nullptr);
+}
+
+TEST(BleWeaveServerTest, NullAdapterLifecycle) {
+  std::shared_ptr<BleWeaveServer> server = BleWeaveServer::Create(
+      /*adapter=*/nullptr, "service_id",
+      [](std::unique_ptr<BleSocket>) {});
+  EXPECT_TRUE(server->IsActive());
+  EXPECT_FALSE(server->StartStandalone());
+  server->Stop();
+  EXPECT_FALSE(server->IsActive());
+  EXPECT_FALSE(server->AttachExternalCharacteristics(nullptr, nullptr));
+}
+
+TEST(BleGattServerWeaveHostTest, UuidFilteringAndDetachLifecycle) {
+  std::shared_ptr<BleWeaveServer> weave_server = BleWeaveServer::Create(
+      /*adapter=*/nullptr, "service_id",
+      [](std::unique_ptr<BleSocket>) {});
+  BleGattServer::WeaveHost host(/*initial_weave_server=*/nullptr);
+
+  EXPECT_EQ(host.GetActiveWeaveServer(kWeaveServiceUuid), nullptr);
+  EXPECT_FALSE(host.AttachWeaveServer(weave_server));
+  EXPECT_EQ(host.GetActiveWeaveServer(kWeaveServiceUuid), weave_server);
+  EXPECT_EQ(host.GetActiveWeaveServer(kTestServiceUuid), nullptr);
+  EXPECT_FALSE(host.HasWeaveCharacteristics());
+  EXPECT_FALSE(host.ShouldKeepConnectableForWeave());
+
+  std::shared_ptr<BleWeaveServer> detached = host.DetachAndMarkStopped();
+  EXPECT_EQ(detached, weave_server);
+  EXPECT_EQ(host.GetActiveWeaveServer(kWeaveServiceUuid), nullptr);
+  EXPECT_FALSE(host.AttachWeaveServer(weave_server));
+}
+
+TEST(BleWeaveConnectionTest, ClampWeavePacketSize) {
+  EXPECT_EQ(ClampWeavePacketSize(-1), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(0), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(19), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(kWeaveMinPacketSize), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(244), 244);
+  EXPECT_EQ(ClampWeavePacketSize(kWeaveMaxPacketSize), kWeaveMaxPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(1024), kWeaveMaxPacketSize);
 }
 
 TEST(BleMedium, DISABLED_StartAdvertising) {

@@ -34,6 +34,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/bluetooth_adapter.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/utils.h"
 #include "internal/platform/logging.h"
@@ -106,13 +107,292 @@ std::string ConvertGattStatusToString(
   }
 }
 
+bool StartDiscoverableGattAdvertising(const GattServiceProvider& provider,
+                                      const ByteArray& service_data) {
+  try {
+    GattServiceProviderAdvertisingParameters adv_params;
+    adv_params.IsConnectable(true);
+    adv_params.IsDiscoverable(true);
+    DataWriter data_writer;
+    for (int i = 0; i < service_data.size(); ++i) {
+      data_writer.WriteByte(static_cast<uint8_t>(*(service_data.data() + i)));
+    }
+    adv_params.ServiceData(data_writer.DetachBuffer());
+    provider.StartAdvertising(adv_params);
+    return true;
+  } catch (const winrt::hresult_error& error) {
+    LOG(ERROR) << __func__
+               << ": WinRT exception restarting GATT advertising: "
+               << error.code() << ": " << winrt::to_string(error.message());
+  } catch (const std::exception& exception) {
+    LOG(ERROR) << __func__
+               << ": Exception restarting GATT advertising: "
+               << exception.what();
+  } catch (...) {
+    LOG(ERROR) << __func__
+               << ": Unknown exception restarting GATT advertising.";
+  }
+  return false;
+}
+
+void EnsureConnectableOnlyAdvertising(const GattServiceProvider& provider) {
+  if (provider == nullptr) {
+    return;
+  }
+  try {
+    GattServiceProviderAdvertisementStatus status =
+        provider.AdvertisementStatus();
+    if (status == GattServiceProviderAdvertisementStatus::Started ||
+        status == GattServiceProviderAdvertisementStatus::
+                      StartedWithoutAllAdvertisementData) {
+      return;
+    }
+    GattServiceProviderAdvertisingParameters weave_params;
+    weave_params.IsConnectable(true);
+    weave_params.IsDiscoverable(false);
+    provider.StartAdvertising(weave_params);
+  } catch (const winrt::hresult_error& error) {
+    LOG(ERROR) << __func__
+               << ": WinRT exception starting connectable-only Weave "
+                  "advertising: "
+               << error.code() << ": " << winrt::to_string(error.message());
+  } catch (const std::exception& exception) {
+    LOG(ERROR) << __func__
+               << ": Exception starting connectable-only Weave advertising: "
+               << exception.what();
+  } catch (...) {
+    LOG(ERROR) << __func__
+               << ": Unknown exception starting connectable-only Weave "
+                  "advertising.";
+  }
+}
+
 }  // namespace
 
+BleGattServer::WeaveHost::WeaveHost(
+    std::shared_ptr<BleWeaveServer> initial_weave_server)
+    : weave_server_(std::move(initial_weave_server)) {}
+
+bool BleGattServer::WeaveHost::AttachWeaveServer(
+    std::shared_ptr<BleWeaveServer> weave_server) {
+  absl::MutexLock provider_lock(provider_op_mutex_);
+  GattServiceProvider provider = nullptr;
+  GattLocalCharacteristic existing_tx = nullptr;
+  GattLocalCharacteristic existing_rx = nullptr;
+  bool already_created = false;
+  bool was_advertising = false;
+  {
+    absl::MutexLock lock(mutex_);
+    if (stopped_) {
+      return false;
+    }
+    weave_server_ = weave_server;
+    if (weave_server == nullptr || !is_gatt_server_inited_ ||
+        gatt_service_provider_ == nullptr ||
+        service_uuid_ != kWeaveServiceUuid) {
+      return false;
+    }
+    provider = gatt_service_provider_;
+    was_advertising = is_advertising_;
+    if (weave_characteristics_created_) {
+      already_created = true;
+      existing_tx = weave_tx_characteristic_;
+      existing_rx = weave_rx_characteristic_;
+    }
+  }
+
+  if (already_created) {
+    if (existing_tx == nullptr || existing_rx == nullptr) {
+      return false;
+    }
+    if (!weave_server->AttachExternalCharacteristics(existing_tx,
+                                                     existing_rx)) {
+      return false;
+    }
+    if (!was_advertising) {
+      EnsureConnectableOnlyAdvertising(provider);
+    }
+    return true;
+  }
+
+  // Perform blocking WinRT provider stop and characteristic creation outside
+  // `mutex_` (while serialized against Start/StopAdvertisement and Stop via
+  // `provider_op_mutex_`) so concurrent GATT callbacks are not stalled.
+  if (was_advertising) {
+    try {
+      provider.StopAdvertising();
+    } catch (const winrt::hresult_error& error) {
+      LOG(WARNING) << __func__
+                   << ": WinRT exception stopping GATT advertising before "
+                      "attaching Weave: "
+                   << error.code() << ": " << winrt::to_string(error.message());
+    } catch (const std::exception& exception) {
+      LOG(WARNING) << __func__
+                   << ": Exception stopping GATT advertising before attaching "
+                      "Weave: "
+                   << exception.what();
+    } catch (...) {
+      LOG(WARNING) << __func__
+                   << ": Unknown exception stopping GATT advertising before "
+                      "attaching Weave.";
+    }
+  }
+
+  std::optional<WeaveGattCharacteristics> weave_chars =
+      CreateWeaveCharacteristicsOnProvider(provider);
+
+  bool still_this_server = false;
+  bool should_adv_discoverable = false;
+  ByteArray service_data;
+  {
+    absl::MutexLock lock(mutex_);
+    if (stopped_ || gatt_service_provider_ != provider) {
+      return false;
+    }
+    should_adv_discoverable = is_advertising_;
+    service_data = last_service_data_;
+    if (weave_chars.has_value()) {
+      weave_tx_characteristic_ = weave_chars->tx;
+      weave_rx_characteristic_ = weave_chars->rx;
+      weave_characteristics_created_ = true;
+      still_this_server = (weave_server_ == weave_server);
+    }
+  }
+
+  bool attached = false;
+  if (weave_chars.has_value() && still_this_server) {
+    attached = weave_server->AttachExternalCharacteristics(weave_chars->tx,
+                                                           weave_chars->rx);
+  }
+
+  if (should_adv_discoverable) {
+    if (!StartDiscoverableGattAdvertising(provider, service_data)) {
+      OnAdvertisingStopped();
+    }
+  } else if (attached) {
+    EnsureConnectableOnlyAdvertising(provider);
+  }
+
+  if (attached) {
+    LOG(INFO) << __func__
+              << ": Attached Weave TX/RX characteristics to BleGattServer.";
+  }
+  return attached;
+}
+
+std::shared_ptr<BleWeaveServer> BleGattServer::WeaveHost::GetActiveWeaveServer(
+    const Uuid& service_uuid) const {
+  std::shared_ptr<BleWeaveServer> server;
+  {
+    absl::MutexLock lock(mutex_);
+    if (stopped_ || service_uuid != kWeaveServiceUuid) {
+      return nullptr;
+    }
+    server = weave_server_;
+  }
+  return (server != nullptr && server->IsActive()) ? server : nullptr;
+}
+
+bool BleGattServer::WeaveHost::HasActiveWeaveServer(
+    const Uuid& service_uuid) const {
+  return GetActiveWeaveServer(service_uuid) != nullptr;
+}
+
+bool BleGattServer::WeaveHost::HasWeaveCharacteristics() const {
+  absl::MutexLock lock(mutex_);
+  return weave_characteristics_created_;
+}
+
+bool BleGattServer::WeaveHost::ShouldKeepConnectableForWeave() const {
+  std::shared_ptr<BleWeaveServer> server;
+  {
+    absl::MutexLock lock(mutex_);
+    if (stopped_ || !weave_characteristics_created_ ||
+        service_uuid_ != kWeaveServiceUuid) {
+      return false;
+    }
+    server = weave_server_;
+  }
+  return server != nullptr && server->IsActive();
+}
+
+bool BleGattServer::WeaveHost::IsAdvertising() const {
+  absl::MutexLock lock(mutex_);
+  return is_advertising_;
+}
+
+void BleGattServer::WeaveHost::OnProviderInitialized(
+    GattServiceProvider provider, const Uuid& service_uuid,
+    GattLocalCharacteristic weave_tx, GattLocalCharacteristic weave_rx) {
+  absl::MutexLock lock(mutex_);
+  if (stopped_) {
+    return;
+  }
+  gatt_service_provider_ = std::move(provider);
+  service_uuid_ = service_uuid;
+  is_gatt_server_inited_ = true;
+  weave_tx_characteristic_ = std::move(weave_tx);
+  weave_rx_characteristic_ = std::move(weave_rx);
+  weave_characteristics_created_ =
+      (weave_tx_characteristic_ != nullptr &&
+       weave_rx_characteristic_ != nullptr);
+}
+
+void BleGattServer::WeaveHost::OnProviderCleared() {
+  absl::MutexLock lock(mutex_);
+  is_gatt_server_inited_ = false;
+  is_advertising_ = false;
+  weave_characteristics_created_ = false;
+  service_uuid_ = Uuid();
+  gatt_service_provider_ = nullptr;
+  weave_tx_characteristic_ = nullptr;
+  weave_rx_characteristic_ = nullptr;
+}
+
+void BleGattServer::WeaveHost::OnAdvertisingStarted(
+    const ByteArray& service_data) {
+  absl::MutexLock lock(mutex_);
+  is_advertising_ = true;
+  last_service_data_ = service_data;
+}
+
+void BleGattServer::WeaveHost::OnAdvertisingStopped() {
+  absl::MutexLock lock(mutex_);
+  is_advertising_ = false;
+}
+
+std::shared_ptr<BleWeaveServer>
+BleGattServer::WeaveHost::DetachAndMarkStopped() {
+  absl::MutexLock lock(mutex_);
+  stopped_ = true;
+  is_gatt_server_inited_ = false;
+  is_advertising_ = false;
+  weave_characteristics_created_ = false;
+  service_uuid_ = Uuid();
+  gatt_service_provider_ = nullptr;
+  weave_tx_characteristic_ = nullptr;
+  weave_rx_characteristic_ = nullptr;
+  return std::move(weave_server_);
+}
+
 BleGattServer::BleGattServer(api::BluetoothAdapter* adapter,
-                             api::ble::ServerGattConnectionCallback callback)
+                             api::ble::ServerGattConnectionCallback callback,
+                             std::shared_ptr<BleWeaveServer> weave_server)
     : adapter_(dynamic_cast<BluetoothAdapter*>(adapter)),
-      gatt_connection_callback_(std::move(callback)) {
+      gatt_connection_callback_(std::move(callback)),
+      weave_host_(std::make_shared<WeaveHost>(std::move(weave_server))) {
   DCHECK(adapter_ != nullptr);
+}
+
+BleGattServer::~BleGattServer() {
+  std::shared_ptr<BleWeaveServer> weave_server;
+  {
+    absl::MutexLock provider_lock(weave_host_->provider_op_mutex());
+    weave_server = weave_host_->DetachAndMarkStopped();
+  }
+  if (weave_server != nullptr) {
+    weave_server->DetachExternalCharacteristics();
+  }
 }
 
 std::optional<api::ble::GattCharacteristic> BleGattServer::CreateCharacteristic(
@@ -168,8 +448,9 @@ bool BleGattServer::UpdateCharacteristic(
         found = true;
 
         // If it is in running, notify the value changed.
-        if (is_advertising_ && (it.gatt_characteristic.property &
-                                Property::kIndicate) != Property::kNone) {
+        if (weave_host_->IsAdvertising() &&
+            (it.gatt_characteristic.property & Property::kIndicate) !=
+                Property::kNone) {
           is_indicate_characteristic = true;
           local_characteristic = it.local_characteristic;
         }
@@ -204,36 +485,53 @@ absl::Status BleGattServer::NotifyCharacteristicChanged(
 
 void BleGattServer::Stop() {
   absl::AnyInvocable<void()> close_notifier = nullptr;
+  std::shared_ptr<BleWeaveServer> weave_server;
   {
-    absl::MutexLock lock(mutex_);
-    VLOG(1) << __func__ << ": Start to stop GATT server.";
-    if (gatt_service_provider_ != nullptr) {
-      if (is_advertising_) {
-        try {
-          gatt_service_provider_.StopAdvertising();
-        } catch (const winrt::hresult_error& error) {
-          LOG(ERROR) << __func__ << ": WinRT exception during StopAdvertising: "
-                     << error.code() << ": "
-                     << winrt::to_string(error.message());
-        } catch (const std::exception& exception) {
-          LOG(ERROR) << __func__ << ": Exception during StopAdvertising: "
-                     << exception.what();
-        } catch (...) {
-          LOG(ERROR) << __func__
-                     << ": Unknown exception during StopAdvertising.";
-        }
+    absl::MutexLock provider_lock(weave_host_->provider_op_mutex());
+    GattServiceProvider provider = nullptr;
+    bool should_stop_advertising = false;
+    {
+      absl::MutexLock lock(mutex_);
+      VLOG(1) << __func__ << ": Start to stop GATT server.";
+      bool was_advertising = weave_host_->IsAdvertising();
+      bool had_weave_characteristics = weave_host_->HasWeaveCharacteristics();
+      weave_server = weave_host_->DetachAndMarkStopped();
+      if (gatt_service_provider_ != nullptr) {
+        should_stop_advertising = was_advertising || had_weave_characteristics;
+        provider = std::move(gatt_service_provider_);
+        gatt_service_provider_ = nullptr;
+        service_provider_advertisement_changed_revoker_.reset();
+        gatt_characteristic_datas_.clear();
+        service_uuid_ = Uuid();
+        is_gatt_server_inited_ = false;
+      } else {
+        LOG(WARNING) << __func__ << ": no GATT server is running.";
       }
-
-      service_provider_advertisement_changed_revoker_.reset();
-      gatt_characteristic_datas_.clear();
-      service_uuid_ = Uuid();
-      gatt_service_provider_ = nullptr;
-      is_advertising_ = false;
-      is_gatt_server_inited_ = false;
-    } else {
-      LOG(WARNING) << __func__ << ": no GATT server is running.";
+      close_notifier = std::move(close_notifier_);
     }
-    close_notifier = std::move(close_notifier_);
+
+    if (weave_server != nullptr) {
+      weave_server->DetachExternalCharacteristics();
+    }
+
+    if (provider != nullptr && should_stop_advertising) {
+      try {
+        provider.StopAdvertising();
+      } catch (const winrt::hresult_error& error) {
+        LOG(ERROR) << __func__ << ": WinRT exception during StopAdvertising: "
+                   << error.code() << ": " << winrt::to_string(error.message());
+      } catch (const std::exception& exception) {
+        LOG(ERROR) << __func__
+                   << ": Exception during StopAdvertising: "
+                   << exception.what();
+      } catch (...) {
+        LOG(ERROR) << __func__ << ": Unknown exception during StopAdvertising.";
+      }
+    }
+  }
+
+  if (weave_server != nullptr) {
+    weave_server->ResumeStandaloneIfActive();
   }
 
   if (close_notifier != nullptr) {
@@ -242,6 +540,8 @@ void BleGattServer::Stop() {
 }
 
 bool BleGattServer::InitializeGattServer() {
+  std::shared_ptr<BleWeaveServer> active_weave_server;
+  bool init_ok = false;
   try {
     // Create and advertise GATT service.
     VLOG(1) << __func__ << ": Create GATT service service_uuid="
@@ -272,6 +572,11 @@ bool BleGattServer::InitializeGattServer() {
       return false;
     }
 
+    active_weave_server = weave_host_->GetActiveWeaveServer(service_uuid_);
+    if (active_weave_server != nullptr) {
+      active_weave_server->SuspendStandalone();
+    }
+
     winrt::guid service_uuid = nearby_uuid_to_winrt_guid(service_uuid_);
     GattServiceProviderResult service_provider_result =
         GattServiceProvider::CreateAsync(service_uuid).get();
@@ -279,114 +584,136 @@ bool BleGattServer::InitializeGattServer() {
     if (service_provider_result.Error() != BluetoothError::Success) {
       LOG(ERROR) << __func__ << ": Failed to create GATT service. Error: "
                  << static_cast<int>(service_provider_result.Error());
-      return false;
+    } else {
+      gatt_service_provider_ = service_provider_result.ServiceProvider();
+
+      service_provider_advertisement_changed_revoker_.emplace(
+          gatt_service_provider_.AdvertisementStatusChanged(
+              winrt::auto_revoke,
+              {this,
+               &BleGattServer::ServiceProvider_AdvertisementStatusChanged}));
+      LOG(INFO) << __func__ << ": GATT service created.";
+
+      // Create GATT characteristics.
+      bool characteristics_ok = true;
+      for (auto& characteristic_data : gatt_characteristic_datas_) {
+        bool is_read_supported = false;
+        bool is_write_supported = false;
+        bool is_indicate_supported = false;
+        bool is_notify_supported = false;
+        GattLocalCharacteristicParameters gatt_characteristic_parameters;
+
+        // Set GATT properties.
+        GattCharacteristicProperties properties =
+            GattCharacteristicProperties::None;
+        if ((characteristic_data.gatt_characteristic.property &
+             Property::kRead) != Property::kNone) {
+          properties |= GattCharacteristicProperties::Read;
+          is_read_supported = true;
+        }
+        if ((characteristic_data.gatt_characteristic.property &
+             Property::kWrite) != Property::kNone) {
+          properties |= GattCharacteristicProperties::Write;
+          is_write_supported = true;
+        }
+        if ((characteristic_data.gatt_characteristic.property &
+             Property::kIndicate) != Property::kNone) {
+          properties |= GattCharacteristicProperties::Indicate;
+          is_indicate_supported = true;
+        }
+        if ((characteristic_data.gatt_characteristic.property &
+             Property::kNotify) != Property::kNone) {
+          properties |= GattCharacteristicProperties::Notify;
+          is_notify_supported = true;
+        }
+
+        VLOG(1) << __func__
+                << ": GATT characteristic properties: read="
+                << is_read_supported << ",write=" << is_write_supported
+                << ",indicate=" << is_indicate_supported
+                << ",notify=" << is_notify_supported;
+
+        gatt_characteristic_parameters.CharacteristicProperties(properties);
+        gatt_characteristic_parameters.WriteProtectionLevel(
+            GattProtectionLevel::Plain);
+
+        winrt::guid characteristic_uuid = nearby_uuid_to_winrt_guid(
+            characteristic_data.gatt_characteristic.uuid);
+
+        VLOG(1) << __func__ << ": Create characteristic characteristic_uuid="
+                << winrt::to_string(winrt::to_hstring(characteristic_uuid));
+
+        GattLocalCharacteristicResult result =
+            gatt_service_provider_.Service()
+                .CreateCharacteristicAsync(characteristic_uuid,
+                                           gatt_characteristic_parameters)
+                .get();
+
+        if (result.Error() != BluetoothError::Success) {
+          LOG(ERROR) << __func__
+                     << ": Failed to create GATT characteristic. Error: "
+                     << static_cast<int>(result.Error());
+          characteristics_ok = false;
+          break;
+        }
+
+        characteristic_data.local_characteristic = result.Characteristic();
+
+        ::winrt::guid local_characteristic_guid =
+            characteristic_data.local_characteristic.Uuid();
+        VLOG(1) << __func__ << ": Local GATT characteristic. uuid: "
+                << winrt::to_string(
+                       winrt::to_hstring(local_characteristic_guid));
+
+        // Setup gatt local characteristic events.
+        if (is_read_supported) {
+          characteristic_data.read_revoker.emplace(
+              characteristic_data.local_characteristic.ReadRequested(
+                  winrt::auto_revoke,
+                  {this, &BleGattServer::Characteristic_ReadRequestedAsync}));
+        }
+
+        if (is_write_supported) {
+          characteristic_data.write_revoker.emplace(
+              characteristic_data.local_characteristic.WriteRequested(
+                  winrt::auto_revoke,
+                  {this, &BleGattServer::Characteristic_WriteRequestedAsync}));
+        }
+
+        if (is_indicate_supported) {
+          characteristic_data.subscribed_clients_changed_revoker.emplace(
+              characteristic_data.local_characteristic
+                  .SubscribedClientsChanged(
+                      winrt::auto_revoke,
+                      {this,
+                       &BleGattServer::
+                           Characteristic_SubscribedClientsChanged}));
+        }
+      }
+
+      if (characteristics_ok) {
+        GattLocalCharacteristic weave_tx = nullptr;
+        GattLocalCharacteristic weave_rx = nullptr;
+        if (active_weave_server != nullptr) {
+          if (std::optional<WeaveGattCharacteristics> weave_chars =
+                  CreateWeaveCharacteristicsOnProvider(
+                      gatt_service_provider_)) {
+            weave_tx = std::move(weave_chars->tx);
+            weave_rx = std::move(weave_chars->rx);
+            active_weave_server->AttachExternalCharacteristics(weave_tx,
+                                                               weave_rx);
+          }
+        }
+
+        is_gatt_server_inited_ = true;
+        weave_host_->OnProviderInitialized(gatt_service_provider_,
+                                           service_uuid_, std::move(weave_tx),
+                                           std::move(weave_rx));
+
+        LOG(INFO) << __func__ << ": GATT service is initalized.";
+        init_ok = true;
+      }
     }
-
-    gatt_service_provider_ = service_provider_result.ServiceProvider();
-
-    service_provider_advertisement_changed_revoker_.emplace(
-        gatt_service_provider_.AdvertisementStatusChanged(
-            winrt::auto_revoke,
-            {this,
-             &BleGattServer::ServiceProvider_AdvertisementStatusChanged}));
-    LOG(INFO) << __func__ << ": GATT service created.";
-
-    // Create GATT characteristics.
-    for (auto& characteristic_data : gatt_characteristic_datas_) {
-      bool is_read_supported = false;
-      bool is_write_supported = false;
-      bool is_indicate_supported = false;
-      bool is_notify_supported = false;
-      GattLocalCharacteristicParameters gatt_characteristic_parameters;
-
-      // Set GATT properties.
-      GattCharacteristicProperties properties =
-          GattCharacteristicProperties::None;
-      if ((characteristic_data.gatt_characteristic.property &
-           Property::kRead) != Property::kNone) {
-        properties |= GattCharacteristicProperties::Read;
-        is_read_supported = true;
-      }
-      if ((characteristic_data.gatt_characteristic.property &
-           Property::kWrite) != Property::kNone) {
-        properties |= GattCharacteristicProperties::Write;
-        is_write_supported = true;
-      }
-      if ((characteristic_data.gatt_characteristic.property &
-           Property::kIndicate) != Property::kNone) {
-        properties |= GattCharacteristicProperties::Indicate;
-        is_indicate_supported = true;
-      }
-      if ((characteristic_data.gatt_characteristic.property &
-           Property::kNotify) != Property::kNone) {
-        properties |= GattCharacteristicProperties::Notify;
-        is_notify_supported = true;
-      }
-
-      VLOG(1) << __func__
-              << ": GATT characteristic properties: read=" << is_read_supported
-              << ",write=" << is_write_supported
-              << ",indicate=" << is_indicate_supported
-              << ",notify=" << is_notify_supported;
-
-      gatt_characteristic_parameters.CharacteristicProperties(properties);
-      gatt_characteristic_parameters.WriteProtectionLevel(
-          GattProtectionLevel::Plain);
-
-      winrt::guid characteristic_uuid = nearby_uuid_to_winrt_guid(
-          characteristic_data.gatt_characteristic.uuid);
-
-      VLOG(1) << __func__ << ": Create characteristic characteristic_uuid="
-              << winrt::to_string(winrt::to_hstring(characteristic_uuid));
-
-      GattLocalCharacteristicResult result =
-          gatt_service_provider_.Service()
-              .CreateCharacteristicAsync(characteristic_uuid,
-                                         gatt_characteristic_parameters)
-              .get();
-
-      if (result.Error() != BluetoothError::Success) {
-        LOG(ERROR) << __func__
-                   << ": Failed to create GATT characteristic. Error: "
-                   << static_cast<int>(result.Error());
-        return false;
-      }
-
-      characteristic_data.local_characteristic = result.Characteristic();
-
-      ::winrt::guid local_characteristic_guid =
-          characteristic_data.local_characteristic.Uuid();
-      VLOG(1) << __func__ << ": Local GATT characteristic. uuid: "
-              << winrt::to_string(winrt::to_hstring(local_characteristic_guid));
-
-      // Setup gatt local characteristic events.
-      if (is_read_supported) {
-        characteristic_data.read_revoker.emplace(
-            characteristic_data.local_characteristic.ReadRequested(
-                winrt::auto_revoke,
-                {this, &BleGattServer::Characteristic_ReadRequestedAsync}));
-      }
-
-      if (is_write_supported) {
-        characteristic_data.write_revoker.emplace(
-            characteristic_data.local_characteristic.WriteRequested(
-                winrt::auto_revoke,
-                {this, &BleGattServer::Characteristic_WriteRequestedAsync}));
-      }
-
-      if (is_indicate_supported) {
-        characteristic_data.subscribed_clients_changed_revoker.emplace(
-            characteristic_data.local_characteristic.SubscribedClientsChanged(
-                winrt::auto_revoke,
-                {this,
-                 &BleGattServer::Characteristic_SubscribedClientsChanged}));
-      }
-    }
-
-    is_gatt_server_inited_ = true;
-
-    LOG(INFO) << __func__ << ": GATT service is initalized.";
-    return true;
   } catch (std::exception exception) {
     LOG(ERROR) << __func__ << ": Exception: " << exception.what();
   } catch (const winrt::hresult_error& error) {
@@ -396,17 +723,30 @@ bool BleGattServer::InitializeGattServer() {
     LOG(ERROR) << __func__ << ": Unknown exception.";
   }
 
-  // Clean up.
-  if (gatt_service_provider_ != nullptr) {
-    gatt_service_provider_ = nullptr;
+  if (init_ok) {
+    return true;
   }
 
+  // Clean up on any failure path after SuspendStandalone().
+  service_provider_advertisement_changed_revoker_.reset();
+  for (auto& characteristic_data : gatt_characteristic_datas_) {
+    characteristic_data.read_revoker.reset();
+    characteristic_data.write_revoker.reset();
+    characteristic_data.subscribed_clients_changed_revoker.reset();
+    characteristic_data.local_characteristic = nullptr;
+  }
+  gatt_service_provider_ = nullptr;
   is_gatt_server_inited_ = false;
+  weave_host_->OnProviderCleared();
+  if (active_weave_server != nullptr) {
+    active_weave_server->ResumeStandaloneIfActive();
+  }
   return false;
 }
 
 bool BleGattServer::StartAdvertisement(const ByteArray& service_data,
                                        bool is_connectable) {
+  absl::MutexLock provider_lock(weave_host_->provider_op_mutex());
   absl::MutexLock lock(mutex_);
 
   try {
@@ -414,7 +754,7 @@ bool BleGattServer::StartAdvertisement(const ByteArray& service_data,
             << absl::BytesToHexString(service_data.AsStringView())
             << ", is_connectable=" << is_connectable;
 
-    if (is_advertising_) {
+    if (weave_host_->IsAdvertising()) {
       LOG(ERROR) << ": GATT server is already in advertising.";
       return false;
     }
@@ -429,15 +769,25 @@ bool BleGattServer::StartAdvertisement(const ByteArray& service_data,
       return false;
     }
 
-    if (gatt_service_provider_.AdvertisementStatus() ==
-        GattServiceProviderAdvertisementStatus::Started) {
-      LOG(WARNING) << __func__ << ": GATT server is already in advertising.";
-      return false;
+    GattServiceProviderAdvertisementStatus adv_status =
+        gatt_service_provider_.AdvertisementStatus();
+    if (adv_status == GattServiceProviderAdvertisementStatus::Started ||
+        adv_status == GattServiceProviderAdvertisementStatus::
+                          StartedWithoutAllAdvertisementData) {
+      if (weave_host_->HasWeaveCharacteristics()) {
+        // Stop connectable-only Weave advertising so we can restart with the
+        // new discoverable service data.
+        gatt_service_provider_.StopAdvertising();
+      } else {
+        LOG(WARNING) << __func__ << ": GATT server is already in advertising.";
+        return false;
+      }
     }
 
     // Start the GATT server advertising
+    bool weave_active = weave_host_->HasActiveWeaveServer(service_uuid_);
     GattServiceProviderAdvertisingParameters advertisement_parameters;
-    advertisement_parameters.IsConnectable(is_connectable);
+    advertisement_parameters.IsConnectable(is_connectable || weave_active);
     advertisement_parameters.IsDiscoverable(true);
 
     DataWriter data_writer;
@@ -467,7 +817,7 @@ bool BleGattServer::StartAdvertisement(const ByteArray& service_data,
       }
     }
 
-    is_advertising_ = true;
+    weave_host_->OnAdvertisingStarted(service_data);
     LOG(INFO) << __func__ << ": GATT server started.";
 
     return true;
@@ -480,32 +830,33 @@ bool BleGattServer::StartAdvertisement(const ByteArray& service_data,
     LOG(ERROR) << __func__ << ": Unknown exception.";
   }
 
-  is_advertising_ = false;
+  weave_host_->OnAdvertisingStopped();
   LOG(ERROR) << __func__ << ": Failed to advertise GATT server.";
   return false;
 }
 
 bool BleGattServer::StopAdvertisement() {
+  absl::MutexLock provider_lock(weave_host_->provider_op_mutex());
   absl::MutexLock lock(mutex_);
 
   try {
     LOG(INFO) << __func__ << ": stop advertisement.";
 
-    if (!is_advertising_) {
+    if (!weave_host_->IsAdvertising()) {
       LOG(WARNING) << __func__ << ": no GATT advertisement.";
       return true;
     }
 
     if (gatt_service_provider_ == nullptr) {
       LOG(WARNING) << __func__ << ": no GATT server is running.";
-      is_advertising_ = false;
+      weave_host_->OnAdvertisingStopped();
       return true;
     }
 
     if (gatt_service_provider_.AdvertisementStatus() ==
         GattServiceProviderAdvertisementStatus::Stopped) {
       LOG(WARNING) << __func__ << ": no GATT advertisement is running.";
-      is_advertising_ = false;
+      weave_host_->OnAdvertisingStopped();
       return true;
     }
 
@@ -515,7 +866,14 @@ bool BleGattServer::StopAdvertisement() {
     // cannot back to stopped. Based on the observation, the advertisement
     // status is stopped after the stop advertising is called.
 
-    is_advertising_ = false;
+    weave_host_->OnAdvertisingStopped();
+
+    // If Weave is still active on this provider, keep the GATT service
+    // connectable without advertising service data.
+    if (weave_host_->ShouldKeepConnectableForWeave()) {
+      EnsureConnectableOnlyAdvertising(gatt_service_provider_);
+    }
+
     LOG(INFO) << __func__ << ": GATT server stopped.";
     return true;
   } catch (std::exception exception) {

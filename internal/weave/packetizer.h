@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_NEARBY_INTERNAL_WEAVE_PACKETIZER_H_
 #define THIRD_PARTY_NEARBY_INTERNAL_WEAVE_PACKETIZER_H_
 
+#include <cstddef>
 #include <string>
 
 #include "absl/base/thread_annotations.h"
@@ -29,12 +30,18 @@ namespace weave {
 // Joins Weave packets to create messages.
 class Packetizer {
  public:
+  static constexpr size_t kDefaultMaxMessageSize = 4 * 1024 * 1024;
+
+  explicit Packetizer(size_t max_message_size = kDefaultMaxMessageSize)
+      : max_message_size_(max_message_size) {}
+
   // Adds a Packet to an ongoing message, returning absl::OkStatus() on success.
   //
   // Returns absl::InvalidArgumentError if the packet being added is
   // not marked as the first packet (if no prior packets have been joined) or if
   // the packet being joined is marked as the first packet, but there is already
-  // a message being reconstructed.
+  // a message being reconstructed. Returns absl::ResourceExhaustedError if
+  // adding the packet would exceed `max_message_size_`.
   absl::Status AddPacket(Packet packet) ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Should be called after each call to AddPacket() to get the message if
@@ -47,6 +54,7 @@ class Packetizer {
   void Reset() ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
+  const size_t max_message_size_;
   absl::Mutex mutex_;
   std::string pending_payloads_ ABSL_GUARDED_BY(mutex_);
   bool is_message_complete_ ABSL_GUARDED_BY(mutex_) = false;

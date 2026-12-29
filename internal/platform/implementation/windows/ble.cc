@@ -48,6 +48,7 @@
 #include "internal/platform/implementation/windows/ble_gatt_server.h"
 #include "internal/platform/implementation/windows/ble_server_socket.h"
 #include "internal/platform/implementation/windows/ble_socket.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/utils.h"
 #include "internal/platform/logging.h"
@@ -296,6 +297,34 @@ void BleMedium::AdvertisementWatcher::Stop() {
                << winrt::to_string(ex.message());
   } catch (...) {
     LOG(ERROR) << __func__ << ": Unknown exception on BLE scan stop.";
+  }
+}
+
+std::shared_ptr<BleWeaveServer>
+BleMedium::WeaveServerSlot::SetGattWeaveHostAndGetWeaveServer(
+    std::weak_ptr<BleGattServer::WeaveHost> gatt_host) {
+  absl::MutexLock lock(mutex_);
+  gatt_weave_host_ = std::move(gatt_host);
+  return weave_server_;
+}
+
+BleMedium::WeaveServerSlot::SwapResult
+BleMedium::WeaveServerSlot::SwapWeaveServerAndGetGattHost(
+    std::shared_ptr<BleWeaveServer> next_server) {
+  absl::MutexLock lock(mutex_);
+  std::shared_ptr<BleWeaveServer> previous = std::move(weave_server_);
+  weave_server_ = std::move(next_server);
+  return SwapResult{
+      .previous_server = std::move(previous),
+      .gatt_host = gatt_weave_host_.lock(),
+  };
+}
+
+void BleMedium::WeaveServerSlot::ClearIfEqual(
+    const std::shared_ptr<BleWeaveServer>& expected) {
+  absl::MutexLock lock(mutex_);
+  if (weave_server_ == expected) {
+    weave_server_.reset();
   }
 }
 
@@ -558,7 +587,11 @@ std::unique_ptr<api::ble::GattServer> BleMedium::StartGattServer(
 
   auto gatt_server =
       std::make_unique<BleGattServer>(adapter_, std::move(callback));
-
+  if (std::shared_ptr<BleWeaveServer> active_weave =
+          weave_server_slot_->SetGattWeaveHostAndGetWeaveServer(
+              gatt_server->GetWeaveHost())) {
+    gatt_server->GetWeaveHost()->AttachWeaveServer(std::move(active_weave));
+  }
   ble_gatt_server_ = gatt_server.get();
   ble_gatt_server_->SetCloseNotifier([this]() {
     // In avoid to create a new thread to close the gatt server, we don't
@@ -631,14 +664,67 @@ bool BleMedium::StopScanning() {
 
 std::unique_ptr<api::ble::BleServerSocket> BleMedium::OpenServerSocket(
     const std::string& service_id) {
-  VLOG(1) << "OpenServerSocket is called";
+  VLOG(1) << __func__ << ": OpenServerSocket for service_id=" << service_id;
 
-  auto server_socket = std::make_unique<windows::BleServerSocket>(adapter_);
-
-  if (!server_socket->Bind()) {
-    LOG(ERROR) << __func__ << ": Failed to bing socket.";
+  if (adapter_ == nullptr || !adapter_->IsEnabled() ||
+      !adapter_->IsLowEnergySupported() ||
+      !adapter_->IsPeripheralRoleSupported()) {
+    LOG(WARNING) << __func__
+                 << ": Cannot open BLE Weave server socket: BLE peripheral "
+                    "role is unavailable.";
     return nullptr;
   }
+
+  std::unique_ptr<windows::BleServerSocket> server_socket =
+      std::make_unique<windows::BleServerSocket>(adapter_);
+  std::weak_ptr<windows::BleServerSocket::AcceptQueue> weak_queue =
+      server_socket->GetAcceptQueue();
+
+  std::shared_ptr<BleWeaveServer> weave_server = BleWeaveServer::Create(
+      adapter_, service_id,
+      [weak_queue](std::unique_ptr<windows::BleSocket> s) {
+        if (std::shared_ptr<windows::BleServerSocket::AcceptQueue> queue =
+                weak_queue.lock()) {
+          queue->Enqueue(std::move(s));
+        } else if (s != nullptr) {
+          s->Close();
+        }
+      });
+
+  WeaveServerSlot::SwapResult swap_result =
+      weave_server_slot_->SwapWeaveServerAndGetGattHost(weave_server);
+  if (swap_result.previous_server != nullptr) {
+    swap_result.previous_server->Stop();
+  }
+
+  bool hosted_by_gatt_server = false;
+  if (swap_result.gatt_host != nullptr) {
+    hosted_by_gatt_server =
+        swap_result.gatt_host->AttachWeaveServer(weave_server);
+  }
+
+  if (!hosted_by_gatt_server && !weave_server->StartStandalone()) {
+    LOG(ERROR) << __func__
+               << ": Failed to start standalone BLE Weave server for "
+                  "service_id="
+               << service_id;
+    weave_server_slot_->ClearIfEqual(weave_server);
+    weave_server->Stop();
+    return nullptr;
+  }
+
+  std::weak_ptr<WeaveServerSlot> weak_slot = weave_server_slot_;
+  std::weak_ptr<BleWeaveServer> weak_weave_server = weave_server;
+  server_socket->SetCloseNotifier([weak_slot, weak_weave_server]() {
+    std::shared_ptr<BleWeaveServer> locked = weak_weave_server.lock();
+    if (locked == nullptr) {
+      return;
+    }
+    if (std::shared_ptr<WeaveServerSlot> slot = weak_slot.lock()) {
+      slot->ClearIfEqual(locked);
+    }
+    locked->Stop();
+  });
 
   return server_socket;
 }
@@ -660,14 +746,42 @@ std::unique_ptr<api::ble::BleSocket> BleMedium::Connect(
     return nullptr;
   }
 
-  auto ble_socket = std::make_unique<windows::BleSocket>();
+  if (adapter_ == nullptr || !adapter_->IsEnabled() ||
+      !adapter_->IsLowEnergySupported() ||
+      !adapter_->IsCentralRoleSupported()) {
+    LOG(WARNING) << __func__
+                 << ": Cannot connect BLE Weave socket: BLE central role is "
+                    "unavailable.";
+    return nullptr;
+  }
+
+  std::unique_ptr<WinRtWeaveClientConnection> weave_connection =
+      WinRtWeaveClientConnection::Open(remote_peripheral_id, cancellation_flag);
+  if (weave_connection == nullptr) {
+    LOG(WARNING) << __func__
+                 << ": Failed to open BLE Weave GATT connection for service_id="
+                 << service_id;
+    return nullptr;
+  }
+
+  std::unique_ptr<windows::BleSocket> ble_socket =
+      windows::BleSocket::CreateClient(std::move(weave_connection),
+                                       remote_peripheral_id, service_id);
+  if (ble_socket == nullptr) {
+    return nullptr;
+  }
 
   nearby::CancellationFlagListener cancellation_flag_listener(
       cancellation_flag, [socket = ble_socket.get()]() { socket->Close(); });
 
+  if (cancellation_flag->Cancelled()) {
+    ble_socket->Close();
+    return nullptr;
+  }
+
   if (!ble_socket->Connect()) {
     LOG(INFO) << __func__
-              << ": BLE socket connection failed. service_id=" << service_id;
+              << ": BLE Weave handshake failed. service_id=" << service_id;
     return nullptr;
   }
 

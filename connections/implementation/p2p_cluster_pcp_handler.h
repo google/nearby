@@ -335,6 +335,13 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanDiscovery(
       ClientProxy* client, const std::string& service_id);
 
+  // Unified incoming-connection callback for PcpMedium implementations.
+  void OnMediumIncomingConnection(
+      ClientProxy* client, ByteArray remote_endpoint_info,
+      std::unique_ptr<EndpointChannel> channel,
+      location::nearby::proto::connections::Medium medium,
+      NearbyDevice::Type device_type);
+
   // Endpoints injection.
   Status InjectBluetoothEndpoint(ClientProxy* client,
                                  const std::string& service_id,
