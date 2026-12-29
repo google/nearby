@@ -14,6 +14,7 @@
 
 #include "internal/weave/packetizer.h"
 
+#include <string>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -42,7 +43,15 @@ absl::Status Packetizer::AddPacket(Packet packet) {
         "Packet marked as first packet cannot be added if there are existing "
         "packets.");
   }
-  absl::StrAppend(&pending_payloads_, packet.GetPayload());
+  const std::string payload = packet.GetPayload();
+  if (payload.size() > max_message_size_ ||
+      pending_payloads_.size() > max_message_size_ - payload.size()) {
+    pending_payloads_.clear();
+    is_message_complete_ = false;
+    return absl::ResourceExhaustedError(
+        "Reassembled message exceeds maximum allowed size.");
+  }
+  absl::StrAppend(&pending_payloads_, payload);
   if (packet.IsLastPacket()) {
     is_message_complete_ = true;
   }

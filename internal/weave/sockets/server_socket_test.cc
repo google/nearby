@@ -14,6 +14,7 @@
 
 #include "internal/weave/sockets/server_socket.h"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,8 +22,10 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
 #include "internal/platform/logging.h"
+#include "internal/weave/packet.h"
 
 namespace nearby {
 namespace weave {
@@ -144,14 +147,11 @@ class ServerSocketTest : public ::testing::Test {
     EXPECT_EQ(packet->GetControlCommandNumber(),
               Packet::ControlPacketType::kControlConnectionConfirm);
     EXPECT_EQ(packet->GetPacketCounter(), 0);
-    int16_t agreed_protocol_version =
-        ((packet->GetPayload()[0] << 8) | packet->GetPayload()[1]) &
-        (int16_t)0xFFFF;
+    uint16_t agreed_protocol_version =
+        ReadBigEndianUint16(packet->GetPayload(), 0);
     EXPECT_EQ(agreed_protocol_version, kProtocolVersion);
     // Check packet size for the expected size.
-    int packet_size =
-        ((packet->GetPayload()[2] << 8) | packet->GetPayload()[3]) &
-        (int16_t)0xFFFF;
+    uint16_t packet_size = ReadBigEndianUint16(packet->GetPayload(), 2);
     EXPECT_EQ(packet_size, expected_size);
     // Now write a data packet of the expected payload size.
     int expected_payload_size = expected_size - 1;
@@ -194,9 +194,42 @@ TEST_F(ServerSocketTest, TestServerPacketSizeLower) {
              /*expected_size=*/4, "");
 }
 
+TEST_F(ServerSocketTest, TestPacketSizeWithHighLowByte) {
+  // Low byte 0xF4 / 0xFD has sign bit set on signed-char platforms.
+  RunConnect(/*client_max_packet_size=*/244, /*server_max_packet_size=*/509,
+             /*expected_size=*/244, "");
+}
+
 TEST_F(ServerSocketTest, TestClientMaxPacketSizeZero) {
   RunConnect(/*client_max_packet_size=*/0, /*server_max_packet_size=*/2,
              /*expected_size=*/2, "");
+}
+
+TEST_F(ServerSocketTest, TestClientMaxPacketSizeTooSmall) {
+  expect_connected_ = false;
+  connection_.SetMaxPacketSize(kServerMaxPacketSize);
+  ASSERT_OK_AND_ASSIGN(
+      Packet request_packet,
+      Packet::CreateConnectionRequestPacket(
+          kProtocolVersion - 1, kProtocolVersion + 1,
+          /*max_packet_size=*/Packet::kPacketHeaderLength, "12"));
+  socket_.OnReceiveControlPacketProxy(std::move(request_packet));
+  EXPECT_THAT(last_error_, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_TRUE(messages_read_.empty());
+  EXPECT_TRUE(connection_.NoMorePackets());
+}
+
+TEST_F(ServerSocketTest, TestServerMaxPacketSizeTooSmallWhenClientSendsZero) {
+  expect_connected_ = false;
+  connection_.SetMaxPacketSize(Packet::kPacketHeaderLength);
+  ASSERT_OK_AND_ASSIGN(
+      Packet request_packet,
+      Packet::CreateConnectionRequestPacket(
+          kProtocolVersion - 1, kProtocolVersion + 1,
+          /*max_packet_size=*/0, ""));
+  socket_.OnReceiveControlPacketProxy(std::move(request_packet));
+  EXPECT_THAT(last_error_, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_TRUE(connection_.NoMorePackets());
 }
 
 TEST_F(ServerSocketTest, TestConnectInitialData) {
