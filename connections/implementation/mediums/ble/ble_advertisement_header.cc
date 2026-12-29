@@ -40,6 +40,7 @@ BleAdvertisementHeader::BleAdvertisementHeader(
     const ByteArray& service_id_bloom_filter,
     const ByteArray& advertisement_hash, int psm) {
   if (version != Version::kV2 || num_slots < 0 ||
+      num_slots > kNumSlotsBitmask || psm < 0 || psm > 0xFFFF ||
       service_id_bloom_filter.size() != kServiceIdBloomFilterByteLength ||
       advertisement_hash.size() != kAdvertisementHashByteLength) {
     return;
@@ -57,25 +58,28 @@ BleAdvertisementHeader::BleAdvertisementHeader(
     const ByteArray& ble_advertisement_header_bytes) {
   ByteArray advertisement_header_bytes =
       Base64Utils::Decode(ble_advertisement_header_bytes.AsStringView());
-  if (advertisement_header_bytes.Empty()) {
+  const bool from_base64 = !advertisement_header_bytes.Empty();
+  if (!from_base64) {
     // The BLE advertisement header is not encoded in base64, but still try to
     // parse it as raw bytes.
     if (ble_advertisement_header_bytes.size() ==
             kMinAdvertisementHeaderLength ||
         ble_advertisement_header_bytes.size() ==
-            kMinAdvertisementHeaderLength + 2) {
+            kMinAdvertisementHeaderLength + kPsmValueByteLength) {
       advertisement_header_bytes = ble_advertisement_header_bytes;
     } else {
       VLOG(1) << "Cannot deserialize BLEAdvertisementHeader. "
                  "Invalid advertising data.";
       return;
     }
-  }
-
-  if (advertisement_header_bytes.size() < kMinAdvertisementHeaderLength) {
-    LOG(INFO) << "Cannot deserialize BleAdvertisementHeader: expecting min "
-              << kMinAdvertisementHeaderLength << "raw bytes, got "
-              << advertisement_header_bytes.size();
+  } else if (advertisement_header_bytes.size() !=
+                 kMinAdvertisementHeaderLength &&
+             advertisement_header_bytes.size() !=
+                 kMinAdvertisementHeaderLength + kPsmValueByteLength) {
+    LOG(INFO) << "Cannot deserialize BleAdvertisementHeader: expecting "
+              << kMinAdvertisementHeaderLength << " or "
+              << (kMinAdvertisementHeaderLength + kPsmValueByteLength)
+              << " decoded bytes, got " << advertisement_header_bytes.size();
     return;
   }
 
@@ -98,8 +102,19 @@ BleAdvertisementHeader::BleAdvertisementHeader(
   // The next 1 bit is supposed to be the extended advertisement flag.
   support_extended_advertisement_ =
       ((*version_and_num_slots_byte & kExtendedAdvertismentBitMask) >> 4) == 1;
-  // The lower 4 bits are supposed to be the number of slots.
-  num_slots_ = static_cast<int>(*version_and_num_slots_byte & kNumSlotsBitmask);
+  if (from_base64) {
+    // GMSCore Base64 headers encode bit 3 as is_second_profile and bits 2..0 as
+    // a 3-bit slot count.
+    is_second_profile_ =
+        (*version_and_num_slots_byte & kSecondProfileBitmask) != 0;
+    num_slots_ =
+        static_cast<int>(*version_and_num_slots_byte & kGmsNumSlotsBitmask);
+  } else {
+    // Raw public C++ headers use the lower 4 bits as the number of slots.
+    is_second_profile_ = false;
+    num_slots_ =
+        static_cast<int>(*version_and_num_slots_byte & kNumSlotsBitmask);
+  }
   if (num_slots_ < 0) {
     version_ = Version::kUndefined;
     return;
@@ -114,9 +129,9 @@ BleAdvertisementHeader::BleAdvertisementHeader(
   advertisement_hash_ = stream_reader.ReadBytes(kAdvertisementHashByteLength)
                             .value_or(ByteArray());
 
-  // The next 2 bytes are PSM value.
+  // The next 2 bytes are PSM value (unsigned 16-bit big-endian).
   if (stream_reader.IsAvailable(kPsmValueByteLength)) {
-    psm_ = stream_reader.ReadInt16().value_or(0);
+    psm_ = static_cast<int>(stream_reader.ReadUint16().value_or(0));
   }
 }
 
@@ -156,6 +171,7 @@ bool BleAdvertisementHeader::operator==(
   return GetVersion() == rhs.GetVersion() &&
          IsSupportExtendedAdvertisement() ==
              rhs.IsSupportExtendedAdvertisement() &&
+         IsSecondProfile() == rhs.IsSecondProfile() &&
          GetNumSlots() == rhs.GetNumSlots() &&
          GetServiceIdBloomFilter() == rhs.GetServiceIdBloomFilter() &&
          GetAdvertisementHash() == rhs.GetAdvertisementHash() &&

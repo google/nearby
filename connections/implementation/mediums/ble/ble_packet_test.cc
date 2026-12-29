@@ -212,6 +212,66 @@ TEST(BlePacketTest, IsControlPacketBytes) {
   EXPECT_FALSE(BlePacket::IsControlPacketBytes(ByteArray("invalid", 7)));
 }
 
+TEST(BlePacketTest, B13ControlFramesPreserveEmbeddedNullInServiceIdHash) {
+  ByteArray hash_with_null("\x01\x00\x03", 3);
+
+  ASSERT_OK_AND_ASSIGN(
+      BlePacket intro,
+      BlePacket::CreateControlIntroductionPacket(hash_with_null));
+  EXPECT_TRUE(intro.IsValid());
+  EXPECT_EQ(intro.GetServiceIdHash(), hash_with_null);
+
+  BlePacket intro_roundtrip{ByteArray(intro)};
+  EXPECT_TRUE(intro_roundtrip.IsValid());
+  EXPECT_EQ(intro_roundtrip.GetServiceIdHash(), hash_with_null);
+
+  ASSERT_OK_AND_ASSIGN(
+      BlePacket disconnect,
+      BlePacket::CreateControlDisconnectionPacket(hash_with_null));
+  EXPECT_TRUE(disconnect.IsValid());
+  EXPECT_EQ(disconnect.GetServiceIdHash(), hash_with_null);
+
+  ASSERT_OK_AND_ASSIGN(
+      BlePacket ack,
+      BlePacket::CreateControlPacketAcknowledgementPacket(hash_with_null, 42));
+  EXPECT_TRUE(ack.IsValid());
+  EXPECT_EQ(ack.GetServiceIdHash(), hash_with_null);
+}
+
+TEST(BlePacketTest, B13ControlPacketAcknowledgementRejectsInvalidReceivedSize) {
+  ByteArray service_id_hash{std::string(kServiceIDHash)};
+  EXPECT_FALSE(
+      BlePacket::CreateControlPacketAcknowledgementPacket(service_id_hash, 0)
+          .ok());
+  EXPECT_FALSE(
+      BlePacket::CreateControlPacketAcknowledgementPacket(service_id_hash, -10)
+          .ok());
+  EXPECT_FALSE(BlePacket::CreateControlPacketAcknowledgementPacket(
+                   service_id_hash, (1024 * 1024) + 1)
+                   .ok());
+}
+
+TEST(BlePacketTest, B13ParseControlPacketRejectsWrongHashLengthAndInvalidAck) {
+  SocketControlFrame bad_intro_frame;
+  bad_intro_frame.set_type(SocketControlFrame::INTRODUCTION);
+  bad_intro_frame.mutable_introduction()->set_socket_version(SocketVersion::V2);
+  bad_intro_frame.mutable_introduction()->set_service_id_hash("\x01\x02", 2);
+  std::string raw_intro =
+      std::string("\x00\x00\x00", 3) + bad_intro_frame.SerializeAsString();
+  BlePacket parsed_intro{ByteArray(raw_intro)};
+  EXPECT_FALSE(parsed_intro.IsValid());
+
+  SocketControlFrame bad_ack_frame;
+  bad_ack_frame.set_type(SocketControlFrame::PACKET_ACKNOWLEDGEMENT);
+  bad_ack_frame.mutable_packet_acknowledgement()->set_service_id_hash(
+      kServiceIDHash.data(), kServiceIDHash.size());
+  bad_ack_frame.mutable_packet_acknowledgement()->set_received_size(0);
+  std::string raw_ack =
+      std::string("\x00\x00\x00", 3) + bad_ack_frame.SerializeAsString();
+  BlePacket parsed_ack{ByteArray(raw_ack)};
+  EXPECT_FALSE(parsed_ack.IsValid());
+}
+
 }  // namespace
 }  // namespace mediums
 }  // namespace connections

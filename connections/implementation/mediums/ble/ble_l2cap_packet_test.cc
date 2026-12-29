@@ -566,6 +566,33 @@ TEST(BleL2capPacketTest, CreateFromStreamUnsupportedCommand) {
   ASSERT_FALSE(ble_l2cap_packet.ok());
 }
 
+TEST(BleL2capPacketTest, B13CreateFromBytesRejectsTrailingBytes) {
+  std::string ready_with_trailing = absl::StrCat(
+      BleL2capPacket::ByteArrayForDataConnectionReady().AsStringView(), "\xff");
+  EXPECT_FALSE(
+      BleL2capPacket::CreateFromBytes(ByteArray(ready_with_trailing)).ok());
+
+  ASSERT_OK_AND_ASSIGN(
+      ByteArray req,
+      BleL2capPacket::ByteArrayForRequestAdvertisement(std::string(kServiceID)));
+  std::string req_with_trailing = absl::StrCat(req.AsStringView(), "\x01");
+  EXPECT_FALSE(
+      BleL2capPacket::CreateFromBytes(ByteArray(req_with_trailing)).ok());
+
+  ByteArray adv(kCorrectData.data(), kCorrectData.size());
+  ASSERT_OK_AND_ASSIGN(ByteArray resp,
+                       BleL2capPacket::ByteArrayForResponseAdvertisement(adv));
+  std::string resp_with_trailing = absl::StrCat(resp.AsStringView(), "\x01");
+  EXPECT_FALSE(
+      BleL2capPacket::CreateFromBytes(ByteArray(resp_with_trailing)).ok());
+}
+
+TEST(BleL2capPacketTest,
+     B13ByteArrayForResponseAdvertisementRejectsOversizedAdvertisement) {
+  EXPECT_FALSE(
+      BleL2capPacket::ByteArrayForResponseAdvertisement(ByteArray(513)).ok());
+}
+
 }  // namespace
 }  // namespace mediums
 }  // namespace connections

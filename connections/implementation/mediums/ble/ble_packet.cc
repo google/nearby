@@ -49,7 +49,8 @@ absl::StatusOr<BlePacket> BlePacket::CreateControlIntroductionPacket(
 
   frame.set_type(SocketControlFrame::INTRODUCTION);
   auto* introduction_frame = frame.mutable_introduction();
-  introduction_frame->set_service_id_hash(service_id_hash.data());
+  introduction_frame->set_service_id_hash(service_id_hash.data(),
+                                          service_id_hash.size());
   introduction_frame->set_socket_version(SocketVersion::V2);
 
   ByteArray frame_bytes(frame.ByteSizeLong());
@@ -66,7 +67,8 @@ absl::StatusOr<BlePacket> BlePacket::CreateControlDisconnectionPacket(
 
   frame.set_type(SocketControlFrame::DISCONNECTION);
   auto* disconnection_frame = frame.mutable_disconnection();
-  disconnection_frame->set_service_id_hash(service_id_hash.data());
+  disconnection_frame->set_service_id_hash(service_id_hash.data(),
+                                           service_id_hash.size());
 
   ByteArray frame_bytes(frame.ByteSizeLong());
   frame.SerializeToArray(frame_bytes.data(), frame_bytes.size());
@@ -78,11 +80,16 @@ absl::StatusOr<BlePacket> BlePacket::CreateControlPacketAcknowledgementPacket(
   if (service_id_hash.size() != kServiceIdHashLength) {
     return absl::InvalidArgumentError("service_id_hash is incorrect.");
   }
+  if (received_size <= 0 || received_size > kMaxFrameSize) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("received_size out of range: ", received_size));
+  }
   SocketControlFrame frame;
 
   frame.set_type(SocketControlFrame::PACKET_ACKNOWLEDGEMENT);
   auto* packet_acknowledgement_frame = frame.mutable_packet_acknowledgement();
-  packet_acknowledgement_frame->set_service_id_hash(service_id_hash.data());
+  packet_acknowledgement_frame->set_service_id_hash(service_id_hash.data(),
+                                                    service_id_hash.size());
   packet_acknowledgement_frame->set_received_size(received_size);
 
   ByteArray frame_bytes(frame.ByteSizeLong());
@@ -212,7 +219,9 @@ void BlePacket::ParseControlPacketData(absl::string_view data) {
         packet_type_ = BlePacketType::kInvalid;
         return;
       }
-      if (!socket_control_frame.introduction().has_service_id_hash()) {
+      if (!socket_control_frame.introduction().has_service_id_hash() ||
+          socket_control_frame.introduction().service_id_hash().size() !=
+              kServiceIdHashLength) {
         packet_type_ = BlePacketType::kInvalid;
         return;
       }
@@ -224,7 +233,9 @@ void BlePacket::ParseControlPacketData(absl::string_view data) {
         packet_type_ = BlePacketType::kInvalid;
         return;
       }
-      if (!socket_control_frame.disconnection().has_service_id_hash()) {
+      if (!socket_control_frame.disconnection().has_service_id_hash() ||
+          socket_control_frame.disconnection().service_id_hash().size() !=
+              kServiceIdHashLength) {
         packet_type_ = BlePacketType::kInvalid;
         return;
       }
@@ -237,17 +248,23 @@ void BlePacket::ParseControlPacketData(absl::string_view data) {
         return;
       }
       if (!socket_control_frame.packet_acknowledgement()
-               .has_service_id_hash()) {
+               .has_service_id_hash() ||
+          socket_control_frame.packet_acknowledgement()
+                  .service_id_hash()
+                  .size() != kServiceIdHashLength ||
+          !socket_control_frame.packet_acknowledgement().has_received_size()) {
+        packet_type_ = BlePacketType::kInvalid;
+        return;
+      }
+      packet_acknowledgement_received_size_ =
+          socket_control_frame.packet_acknowledgement().received_size();
+      if (packet_acknowledgement_received_size_ <= 0 ||
+          packet_acknowledgement_received_size_ > kMaxFrameSize) {
         packet_type_ = BlePacketType::kInvalid;
         return;
       }
       service_id_hash_ = ByteArray(
           socket_control_frame.packet_acknowledgement().service_id_hash());
-      packet_acknowledgement_received_size_ = 0;
-      if (socket_control_frame.packet_acknowledgement().has_received_size()) {
-        packet_acknowledgement_received_size_ =
-            socket_control_frame.packet_acknowledgement().received_size();
-      }
       break;
     default: {
       packet_type_ = BlePacketType::kInvalid;

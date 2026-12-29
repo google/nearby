@@ -40,8 +40,11 @@ constexpr int kAdvertisementHashLength =
     BleAdvertisementHeader::kAdvertisementHashByteLength;
 
 constexpr int kTypeBitmask = 0x0F0;
+constexpr int kReservedHeaderBitmask = 0x008;
 constexpr int kVersionBitmask = 0x007;
+constexpr int kReservedHashCountBitmask = 0x0F8;
 constexpr int kHashCountBitmask = 0x007;
+constexpr int kMaxParsedHashCount = 6;
 
 bool IsSupportedVersion(int version) { return version == kVersion; }
 
@@ -99,11 +102,15 @@ InstantOnLostAdvertisement::CreateFromBytes(absl::string_view bytes) {
   }
 
   // 1. Parse header.
-  uint8_t header = bytes[0];
+  uint8_t header = static_cast<uint8_t>(bytes[0]);
   int type = (header & kTypeBitmask) >> 4;
   if (type != kAdvertisementType) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Failed to parse due to header type %d.", type));
+  }
+  if ((header & kReservedHeaderBitmask) != 0) {
+    return absl::InvalidArgumentError(
+        "Failed to parse due to non-zero reserved header bit.");
   }
 
   // 2. Parse version.
@@ -114,8 +121,14 @@ InstantOnLostAdvertisement::CreateFromBytes(absl::string_view bytes) {
   }
 
   // 3. Parse hash counts.
-  uint8_t count = (bytes[1] & kHashCountBitmask);
-  if (count * kAdvertisementHashLength + 2 != bytes.length()) {
+  uint8_t count_byte = static_cast<uint8_t>(bytes[1]);
+  if ((count_byte & kReservedHashCountBitmask) != 0) {
+    return absl::InvalidArgumentError(
+        "Failed to parse due to non-zero reserved hash count bits.");
+  }
+  uint8_t count = (count_byte & kHashCountBitmask);
+  if (count == 0 || count > kMaxParsedHashCount ||
+      count * kAdvertisementHashLength + 2 != bytes.length()) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Failed to parse due to incorrect count %d.", count));
   }

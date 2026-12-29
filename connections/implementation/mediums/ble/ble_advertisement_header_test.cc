@@ -200,6 +200,52 @@ TEST(BleAdvertisementHeaderTest, Hash) {
   }));
 }
 
+TEST(BleAdvertisementHeaderTest,
+     B13Base64SecondaryProfileHeaderParsesThreeBitSlotsAndUnsignedPsm) {
+  // GMSCore Base64 header: version=2 (0x40), extended=0, is_second_profile=1
+  // (0x08), num_slots=1 (0x01) -> byte 0 = 0x49; PSM = 0x8001 (32769).
+  std::string raw;
+  raw.push_back(static_cast<char>(0x49));
+  raw.append(kServiceIDBloomFilter.data(), kServiceIDBloomFilter.size());
+  raw.append(kAdvertisementHash.data(), kAdvertisementHash.size());
+  raw.push_back(static_cast<char>(0x80));
+  raw.push_back(static_cast<char>(0x01));
+
+  std::string encoded = Base64Utils::Encode(ByteArray(raw));
+  BleAdvertisementHeader parsed{ByteArray(encoded)};
+
+  EXPECT_TRUE(parsed.IsValid());
+  EXPECT_EQ(parsed.GetVersion(), kVersion);
+  EXPECT_FALSE(parsed.IsSupportExtendedAdvertisement());
+  EXPECT_TRUE(parsed.IsSecondProfile());
+  EXPECT_EQ(parsed.GetNumSlots(), 1);
+  EXPECT_EQ(parsed.GetPsm(), 0x8001);
+
+  // Raw C++ 4-bit header preserves 9 slots with IsSecondProfile() == false.
+  BleAdvertisementHeader raw_parsed{ByteArray(raw)};
+  EXPECT_TRUE(raw_parsed.IsValid());
+  EXPECT_FALSE(raw_parsed.IsSecondProfile());
+  EXPECT_EQ(raw_parsed.GetNumSlots(), 9);
+  EXPECT_EQ(raw_parsed.GetPsm(), 0x8001);
+}
+
+TEST(BleAdvertisementHeaderTest, B13ConstructorRejectsOutOfRangeSlotsAndPsm) {
+  ByteArray bloom{std::string(kServiceIDBloomFilter)};
+  ByteArray hash{std::string(kAdvertisementHash)};
+
+  BleAdvertisementHeader too_many_slots(kVersion, false, /*num_slots=*/16,
+                                        bloom, hash, kPsmValue);
+  EXPECT_FALSE(too_many_slots.IsValid());
+
+  BleAdvertisementHeader negative_psm(kVersion, false, kNumSlots, bloom, hash,
+                                      /*psm=*/-1);
+  EXPECT_FALSE(negative_psm.IsValid());
+
+  BleAdvertisementHeader huge_psm(kVersion, false, kNumSlots, bloom, hash,
+                                  /*psm=*/0x10000);
+  EXPECT_FALSE(huge_psm.IsValid());
+}
+
 }  // namespace
 }  // namespace mediums
 }  // namespace connections

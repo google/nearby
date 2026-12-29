@@ -35,6 +35,7 @@ namespace mediums {
 class BlePacket {
  public:
   static constexpr int kServiceIdHashLength = 3;
+  static constexpr int kMaxFrameSize = 1024 * 1024;
 
   // Creates an Introduction frame for Control packet with the given
   // 'service_id_hash'. The size of 'service_id_hash' must equal to
@@ -92,6 +93,7 @@ class BlePacket {
         return "PACKET_ACKNOWLEDGEMENT";
       case ::location::nearby::mediums::SocketControlFrame::
           UNKNOWN_CONTROL_FRAME_TYPE:
+      default:
         return "UNKNOWN_FRAME_TYPE";
     }
   }

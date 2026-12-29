@@ -161,6 +161,13 @@ absl::StatusOr<BleL2capPacket> BleL2capPacket::CreateFromBytes(
       command_data == Command::kResponseServiceIdNotFound ||
       command_data == Command::kResponseDataConnectionReady ||
       command_data == Command::kResponseDataConnectionFailure) {
+    if (stream_reader.IsAvailable(1)) {
+      LOG(INFO) << "Cannot deserialize BleL2capPacket: unexpected trailing "
+                   "bytes for command "
+                << static_cast<int>(command_data);
+      return absl::InvalidArgumentError(
+          "Cannot deserialize BleL2capPacket: unexpected trailing bytes.");
+    }
     return BleL2capPacket(command_data, nullptr, nullptr);
   }
 
@@ -194,6 +201,12 @@ absl::StatusOr<BleL2capPacket> BleL2capPacket::CreateFromBytes(
       return absl::InvalidArgumentError(
           "Cannot deserialize BleL2capPacket: service id hash not available.");
     }
+    if (stream_reader.IsAvailable(1)) {
+      LOG(INFO) << "Cannot deserialize BleL2capPacket: unexpected trailing "
+                   "bytes after service id hash.";
+      return absl::InvalidArgumentError(
+          "Cannot deserialize BleL2capPacket: unexpected trailing bytes.");
+    }
     return BleL2capPacket(command_data, &service_id_hash_data.value(), nullptr);
   } else if (command_data == Command::kResponseAdvertisement) {
     if (data_length < BleAdvertisement::kMinAdvertisementLength ||
@@ -210,6 +223,12 @@ absl::StatusOr<BleL2capPacket> BleL2capPacket::CreateFromBytes(
           << "Cannot deserialize BleL2capPacket: advertisement not available.";
       return absl::InvalidArgumentError(
           "Cannot deserialize BleL2capPacket: advertisement not available.");
+    }
+    if (stream_reader.IsAvailable(1)) {
+      LOG(INFO) << "Cannot deserialize BleL2capPacket: unexpected trailing "
+                   "bytes after advertisement.";
+      return absl::InvalidArgumentError(
+          "Cannot deserialize BleL2capPacket: unexpected trailing bytes.");
     }
     return BleL2capPacket(command_data, nullptr, &advertisement_data.value());
   } else {
@@ -233,9 +252,10 @@ absl::StatusOr<ByteArray> BleL2capPacket::ByteArrayForRequestAdvertisement(
 
 absl::StatusOr<ByteArray> BleL2capPacket::ByteArrayForResponseAdvertisement(
     const ByteArray& advertisement) {
-  if (advertisement.size() < BleAdvertisement::kMinAdvertisementLength) {
+  if (advertisement.size() < BleAdvertisement::kMinAdvertisementLength ||
+      advertisement.size() > BleAdvertisement::kMaxAdvertisementLength) {
     return absl::InvalidArgumentError(
-        "Cannot deserialize BleL2capPacket: advertisement size is too small.");
+        "Cannot serialize BleL2capPacket: advertisement size is out of range.");
   }
   return ByteArrayForCommand(BleL2capPacket::Command::kResponseAdvertisement,
                              &advertisement);

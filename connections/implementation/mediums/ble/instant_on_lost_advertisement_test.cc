@@ -98,6 +98,36 @@ TEST(InstantOnLostAdvertisementTest,
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(InstantOnLostAdvertisementTest,
+     B13CreateFromBytesRejectsReservedBitsAndInvalidHashCount) {
+  absl::StatusOr<InstantOnLostAdvertisement> advertisement =
+      InstantOnLostAdvertisement::CreateFromHashes({"\x01\x02\x03\x04"});
+  ASSERT_OK(advertisement);
+
+  // Reserved bit 3 set in byte 0.
+  std::string reserved_header = advertisement->ToBytes();
+  reserved_header[0] |= 0x08;
+  EXPECT_THAT(InstantOnLostAdvertisement::CreateFromBytes(reserved_header),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Reserved upper bits set in byte 1.
+  std::string reserved_count = advertisement->ToBytes();
+  reserved_count[1] |= 0x08;
+  EXPECT_THAT(InstantOnLostAdvertisement::CreateFromBytes(reserved_count),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Zero hash count.
+  EXPECT_THAT(InstantOnLostAdvertisement::CreateFromBytes(
+                  absl::string_view("\x11\x00", 2)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Hash count 7 exceeds max parsed hash count (6).
+  std::string seven_hashes("\x11\x07", 2);
+  seven_hashes.append(28, '\x42');
+  EXPECT_THAT(InstantOnLostAdvertisement::CreateFromBytes(seven_hashes),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace mediums
 }  // namespace connections

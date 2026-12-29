@@ -60,9 +60,9 @@ class BleAdvertisementHeader {
   template <typename H>
   friend H AbslHashValue(H h, const BleAdvertisementHeader& b) {
     return H::combine(std::move(h), b.version_,
-                      b.support_extended_advertisement_, b.num_slots_,
-                      b.service_id_bloom_filter_, b.advertisement_hash_,
-                      b.psm_);
+                      b.support_extended_advertisement_, b.is_second_profile_,
+                      b.num_slots_, b.service_id_bloom_filter_,
+                      b.advertisement_hash_, b.psm_);
   }
 
   BleAdvertisementHeader() = default;
@@ -85,6 +85,7 @@ class BleAdvertisementHeader {
   bool IsSupportExtendedAdvertisement() const {
     return support_extended_advertisement_;
   }
+  bool IsSecondProfile() const { return is_second_profile_; }
   int GetNumSlots() const { return num_slots_; }
   ByteArray GetServiceIdBloomFilter() const { return service_id_bloom_filter_; }
   ByteArray GetAdvertisementHash() const { return advertisement_hash_; }
@@ -98,10 +99,13 @@ class BleAdvertisementHeader {
       kAdvertisementHashByteLength;
   static constexpr int kVersionBitmask = 0x0E0;
   static constexpr int kExtendedAdvertismentBitMask = 0x010;
+  static constexpr int kSecondProfileBitmask = 0x008;
+  static constexpr int kGmsNumSlotsBitmask = 0x007;
   static constexpr int kNumSlotsBitmask = 0x00F;
 
   Version version_ = Version::kUndefined;
   bool support_extended_advertisement_ = false;
+  bool is_second_profile_ = false;
   int num_slots_ = 0;
   ByteArray service_id_bloom_filter_;
   ByteArray advertisement_hash_;
