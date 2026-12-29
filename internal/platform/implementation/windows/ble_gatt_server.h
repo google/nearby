@@ -32,6 +32,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/bluetooth_adapter.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/utils.h"
 #include "internal/platform/uuid.h"
@@ -45,10 +46,80 @@ namespace windows {
 
 class BleGattServer : public api::ble::GattServer {
  public:
+  // Shared coordination handle allowing `BleMedium::OpenServerSocket` to
+  // attach a `BleWeaveServer` to this GATT server's `0xFEF3` provider without
+  // holding a raw pointer to `BleGattServer` or blocking under `BleMedium`
+  // locks.
+  class WeaveHost {
+   public:
+    explicit WeaveHost(std::shared_ptr<BleWeaveServer> initial_weave_server);
+
+    WeaveHost(const WeaveHost&) = delete;
+    WeaveHost& operator=(const WeaveHost&) = delete;
+
+    // Mutex serializing provider advertising and Weave characteristic
+    // lifecycle mutations between `BleGattServer` and `AttachWeaveServer`.
+    // Lock order: `provider_op_mutex_` -> `BleGattServer::mutex_` -> `mutex_`.
+    absl::Mutex* provider_op_mutex() { return &provider_op_mutex_; }
+
+    // Attaches `weave_server` to the shared `0xFEF3` GATT service provider if
+    // initialized. Returns true when Weave characteristics are hosted by this
+    // GATT server; returns false if the GATT server is stopped or not yet
+    // initialized (in which case it will take over hosting when initialized).
+    bool AttachWeaveServer(std::shared_ptr<BleWeaveServer> weave_server)
+        ABSL_LOCKS_EXCLUDED(provider_op_mutex_, mutex_);
+
+    std::shared_ptr<BleWeaveServer> GetActiveWeaveServer(
+        const Uuid& service_uuid) const ABSL_LOCKS_EXCLUDED(mutex_);
+    bool HasActiveWeaveServer(const Uuid& service_uuid) const
+        ABSL_LOCKS_EXCLUDED(mutex_);
+    bool HasWeaveCharacteristics() const ABSL_LOCKS_EXCLUDED(mutex_);
+    bool ShouldKeepConnectableForWeave() const ABSL_LOCKS_EXCLUDED(mutex_);
+    bool IsAdvertising() const ABSL_LOCKS_EXCLUDED(mutex_);
+
+    void OnProviderInitialized(
+        ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+            GattServiceProvider provider,
+        const Uuid& service_uuid,
+        ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+            GattLocalCharacteristic weave_tx,
+        ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+            GattLocalCharacteristic weave_rx) ABSL_LOCKS_EXCLUDED(mutex_);
+    void OnProviderCleared() ABSL_LOCKS_EXCLUDED(mutex_);
+    void OnAdvertisingStarted(const ByteArray& service_data)
+        ABSL_LOCKS_EXCLUDED(mutex_);
+    void OnAdvertisingStopped() ABSL_LOCKS_EXCLUDED(mutex_);
+    std::shared_ptr<BleWeaveServer> DetachAndMarkStopped()
+        ABSL_LOCKS_EXCLUDED(mutex_);
+
+   private:
+    absl::Mutex provider_op_mutex_;
+    mutable absl::Mutex mutex_;
+    bool stopped_ ABSL_GUARDED_BY(mutex_) = false;
+    bool is_gatt_server_inited_ ABSL_GUARDED_BY(mutex_) = false;
+    bool is_advertising_ ABSL_GUARDED_BY(mutex_) = false;
+    bool weave_characteristics_created_ ABSL_GUARDED_BY(mutex_) = false;
+    Uuid service_uuid_ ABSL_GUARDED_BY(mutex_);
+    ByteArray last_service_data_ ABSL_GUARDED_BY(mutex_);
+    ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+        GattServiceProvider gatt_service_provider_ ABSL_GUARDED_BY(mutex_) =
+            nullptr;
+    ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+        GattLocalCharacteristic weave_tx_characteristic_
+            ABSL_GUARDED_BY(mutex_) = nullptr;
+    ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::
+        GattLocalCharacteristic weave_rx_characteristic_
+            ABSL_GUARDED_BY(mutex_) = nullptr;
+    std::shared_ptr<BleWeaveServer> weave_server_ ABSL_GUARDED_BY(mutex_);
+  };
+
   // Make sure the adapter parameter is not null.
   BleGattServer(api::BluetoothAdapter* adapter,
-                api::ble::ServerGattConnectionCallback callback);
-  ~BleGattServer() override = default;
+                api::ble::ServerGattConnectionCallback callback,
+                std::shared_ptr<BleWeaveServer> weave_server = nullptr);
+  ~BleGattServer() override;
+
+  std::shared_ptr<WeaveHost> GetWeaveHost() const { return weave_host_; }
   std::optional<api::ble::GattCharacteristic> CreateCharacteristic(
       const Uuid& service_uuid, const Uuid& characteristic_uuid,
       api::ble::GattCharacteristic::Permission permission,
@@ -165,8 +236,8 @@ class BleGattServer : public api::ble::GattServer {
   std::list<GattCharacteristicData> gatt_characteristic_datas_
       ABSL_GUARDED_BY(mutex_);
 
-  bool is_advertising_ ABSL_GUARDED_BY(mutex_) = false;
   bool is_gatt_server_inited_ ABSL_GUARDED_BY(mutex_) = false;
+  std::shared_ptr<WeaveHost> weave_host_;
 
   std::optional<SafeAutoRevoker<
       ::winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::

@@ -2485,6 +2485,20 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(
   return {Error(ble_result.error().operation_result_code().value())};
 }
 
+void P2pClusterPcpHandler::OnMediumIncomingConnection(
+    ClientProxy* client, ByteArray remote_endpoint_info,
+    std::unique_ptr<EndpointChannel> channel, Medium medium,
+    NearbyDevice::Type device_type) {
+  RunOnPcpHandlerThread(
+      "p2p-on-incoming-connection",
+      [this, client, remote_endpoint_info = std::move(remote_endpoint_info),
+       channel = std::move(channel), medium, device_type]() mutable {
+        NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+        OnIncomingConnection(client, remote_endpoint_info, std::move(channel),
+                             medium, device_type);
+      });
+}
+
 void P2pClusterPcpHandler::AwdlConnectionAcceptedHandler(
     ClientProxy* client, NearbyDevice::Type device_type,
     const std::string& service_id, std::unique_ptr<EndpointChannel> channel) {

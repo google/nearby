@@ -20,6 +20,7 @@
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "internal/platform/byte_array.h"
 #include "internal/weave/packet.h"
 
 namespace nearby {
@@ -114,6 +115,35 @@ TEST(PacketizerTest, TestAddTwoFirstPacketsFails) {
   EXPECT_OK(packetizer.AddPacket(std::move(packet)));
   EXPECT_THAT(packetizer.AddPacket(std::move(copy)),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PacketizerTest, TestAddPacketExceedsMaxMessageSize) {
+  Packetizer packetizer(/*max_message_size=*/8);
+
+  Packet packet1 = Packet::CreateDataPacket(
+      /*is_first_packet=*/true, /*is_last_packet=*/false, ByteArray("hello"));
+  Packet packet2 = Packet::CreateDataPacket(
+      /*is_first_packet=*/false, /*is_last_packet=*/true, ByteArray("world"));
+  EXPECT_OK(packetizer.AddPacket(std::move(packet1)));
+  EXPECT_THAT(packetizer.AddPacket(std::move(packet2)),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+
+  // Subsequent messages within the limit can still be reassembled.
+  Packet valid = Packet::CreateDataPacket(
+      /*is_first_packet=*/true, /*is_last_packet=*/true, ByteArray("12345678"));
+  EXPECT_OK(packetizer.AddPacket(std::move(valid)));
+  absl::StatusOr<ByteArray> message = packetizer.TakeMessage();
+  ASSERT_OK(message);
+  EXPECT_EQ(message->string_data(), "12345678");
+}
+
+TEST(PacketizerTest, TestSinglePacketExceedsMaxMessageSize) {
+  Packetizer packetizer(/*max_message_size=*/4);
+
+  Packet oversized = Packet::CreateDataPacket(
+      /*is_first_packet=*/true, /*is_last_packet=*/true, ByteArray("12345"));
+  EXPECT_THAT(packetizer.AddPacket(std::move(oversized)),
+              StatusIs(absl::StatusCode::kResourceExhausted));
 }
 
 }  // namespace

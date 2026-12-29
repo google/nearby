@@ -32,9 +32,6 @@ namespace nearby_sharing_feature {
 // Time to delay the endpoint loss in milliseconds.
 constexpr auto kDelayEndpointLossMs =
     flags::Flag<int64_t>(kConfigPackage, "45632386", 500);
-// Enable/disable the use of BLE as a connection medium.
-constexpr auto kEnableBleForTransfer =
-    flags::Flag<bool>(kConfigPackage, "45427466", false);
 // Enable/disable certificates dump
 constexpr auto kEnableCertificatesDump =
     flags::Flag<bool>(kConfigPackage, "45409184", false);
@@ -93,7 +90,6 @@ constexpr auto kEnableNativeNotifications =
 
 inline absl::btree_map<int, const flags::Flag<bool>&> GetBoolFlags() {
   return {
-      {45427466, kEnableBleForTransfer},
       {45409184, kEnableCertificatesDump},
       {45418905, kEnableMediumWebRtc},
       {45418906, kEnableMediumWifiLan},

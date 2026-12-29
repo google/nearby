@@ -155,7 +155,7 @@ void BaseSocket::OnWriteRequestWriteComplete(absl::Status status) {
                 control_request_queue_.pop_front();
               } else if (current_message_ != nullptr) {
                 LOG(INFO) << "OnWriteResult current is not null";
-                if (current_message_->IsFinished()) {
+                if (!status.ok() || current_message_->IsFinished()) {
                   LOG(INFO) << "OnWriteResult current finished";
                   current_message_->SetWriteStatus(status);
                   if (!message_request_queue_.empty() &&
@@ -212,6 +212,7 @@ void BaseSocket::DisconnectQuietly() {
                           {
                             absl::MutexLock lock(mutex_);
                             was_connected =
+                                state_ == SocketConnectionState::kConnected ||
                                 state_ == SocketConnectionState::kDisconnecting;
                           }
 
@@ -242,6 +243,9 @@ void BaseSocket::OnReceiveDataPacket(Packet packet) {
     return;
   }
   absl::StatusOr<ByteArray> message = packetizer_.TakeMessage();
+  if (absl::IsUnavailable(message.status())) {
+    return;
+  }
   if (!message.ok()) {
     DisconnectInternal(message.status());
     return;
@@ -255,7 +259,7 @@ nearby::Future<absl::Status> BaseSocket::Write(ByteArray message) {
 
   RunOnSocketThread(
       "TryWriteMessage",
-      [&, request = std::move(request)]()
+      [this, request = std::move(request)]()
           ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor_) mutable {
             {
               absl::MutexLock lock(mutex_);
@@ -271,7 +275,7 @@ void BaseSocket::WriteControlPacket(Packet packet) {
       ControlPacketWriteRequest(std::move(packet));
   RunOnSocketThread(
       "TryWriteNextControl",
-      [&, request = std::move(request)]()
+      [this, request = std::move(request)]()
           ABSL_EXCLUSIVE_LOCKS_REQUIRED(executor_) mutable {
             {
               absl::MutexLock lock(mutex_);

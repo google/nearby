@@ -654,7 +654,7 @@ TEST_P(NearbyConnectionsManagerImplTestConnectionMediums,
   should_use_wifilan_ = is_wifilan_enabled && is_lan_connected;
 
   MediumSelection expected_mediums(/*bluetooth=*/true,
-                                   /*ble=*/false,
+                                   /*ble=*/true,
                                    /*web_rtc=*/should_use_web_rtc_,
                                    /*wifi_lan=*/should_use_wifilan_,
                                    /*wifi_hotspot*/ true);

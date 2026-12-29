@@ -15,39 +15,79 @@
 #ifndef THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_IMPLEMENTATION_WINDOWS_BLE_SERVER_SOCKET_H_
 #define THIRD_PARTY_NEARBY_INTERNAL_PLATFORM_IMPLEMENTATION_WINDOWS_BLE_SERVER_SOCKET_H_
 
+#include <cstddef>
 #include <deque>
 #include <memory>
-#include <utility>
 
+#include "absl/base/thread_annotations.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/synchronization/notification.h"
+#include "internal/platform/exception.h"
 #include "internal/platform/implementation/ble.h"
+#include "internal/platform/implementation/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/ble_socket.h"
-#include "internal/platform/implementation/windows/bluetooth_adapter.h"
 
 namespace nearby {
 namespace windows {
 
 class BleServerSocket : public api::ble::BleServerSocket {
  public:
-  explicit BleServerSocket(api::BluetoothAdapter* adapter);
-  ~BleServerSocket() override = default;
+  // Default maximum number of accepted sockets queued awaiting `Accept()`.
+  static constexpr size_t kDefaultMaxPendingSockets = 16;
+
+  // Shared accept queue so asynchronous Weave callbacks can safely enqueue
+  // sockets via std::weak_ptr without risking use-after-free on teardown.
+  class AcceptQueue {
+   public:
+    explicit AcceptQueue(
+        size_t max_pending_sockets = kDefaultMaxPendingSockets);
+
+    AcceptQueue(const AcceptQueue&) = delete;
+    AcceptQueue& operator=(const AcceptQueue&) = delete;
+
+    // Enqueues `socket` for `Accept()`, or closes it if the queue is closed or
+    // already at `max_pending_sockets_`.
+    void Enqueue(std::unique_ptr<BleSocket> socket) ABSL_LOCKS_EXCLUDED(mutex_);
+
+    // Blocks until a socket is available or the queue is closed. Returns
+    // nullptr once closed.
+    std::unique_ptr<BleSocket> Accept() ABSL_LOCKS_EXCLUDED(mutex_);
+
+    // Marks the queue closed, wakes blocked `Accept()` callers, and closes all
+    // pending sockets. Returns true on the first transition to closed.
+    bool Close() ABSL_LOCKS_EXCLUDED(mutex_);
+
+   private:
+    const size_t max_pending_sockets_;
+    absl::Mutex mutex_;
+    absl::CondVar cond_;
+    bool closed_ ABSL_GUARDED_BY(mutex_) = false;
+    std::deque<std::unique_ptr<BleSocket>> pending_sockets_
+        ABSL_GUARDED_BY(mutex_);
+  };
+
+  explicit BleServerSocket(
+      api::BluetoothAdapter* adapter,
+      size_t max_pending_sockets = kDefaultMaxPendingSockets);
+  ~BleServerSocket() override;
+
+  BleServerSocket(const BleServerSocket&) = delete;
+  BleServerSocket& operator=(const BleServerSocket&) = delete;
 
   std::unique_ptr<::nearby::api::ble::BleSocket> Accept() override;
-
   Exception Close() override;
 
-  // Create GATT service and send/receive characteristic.
-  bool Bind();
+  // Returns the shared accept queue for delivering accepted sockets.
+  std::shared_ptr<AcceptQueue> GetAcceptQueue() const { return accept_queue_; }
+
+  void SetCloseNotifier(absl::AnyInvocable<void()> notifier)
+      ABSL_LOCKS_EXCLUDED(close_notifier_mutex_);
 
  private:
-  BluetoothAdapter* adapter_ = nullptr;
-
-  // Accept notification.
-  absl::Mutex mutex_;
-  absl::CondVar cond_;
-  bool closed_ = false;
-  std::deque<BleSocket> pending_sockets_ ABSL_GUARDED_BY(mutex_);
+  std::shared_ptr<AcceptQueue> accept_queue_;
+  absl::Mutex close_notifier_mutex_;
+  absl::AnyInvocable<void()> close_notifier_
+      ABSL_GUARDED_BY(close_notifier_mutex_);
 };
 
 }  // namespace windows

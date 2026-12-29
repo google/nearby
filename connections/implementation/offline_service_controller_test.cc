@@ -44,7 +44,6 @@
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/output_stream.h"
 #include "internal/platform/pipe.h"
-#include "proto/connections_enums.proto.h"
 
 namespace nearby {
 namespace connections {

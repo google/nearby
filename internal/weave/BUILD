@@ -36,6 +36,7 @@ cc_library(
     ],
     visibility = [
         ":__subpackages__",
+        "//internal/platform/implementation/windows:__pkg__",
     ],
     deps = [
         "//internal/platform:base",
@@ -86,6 +87,7 @@ cc_test(
     ],
     deps = [
         ":weave",
+        "//internal/platform:base",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "@abseil-cpp//absl/status",
         "@com_github_protobuf_matchers//protobuf-matchers",

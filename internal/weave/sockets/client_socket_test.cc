@@ -15,6 +15,7 @@
 #include "internal/weave/sockets/client_socket.h"
 
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -23,11 +24,13 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/logging.h"
+#include "internal/weave/packet.h"
 #include "internal/weave/sockets/initial_data_provider.h"
 
 namespace nearby {
@@ -143,16 +146,13 @@ class ClientSocketTest : public ::testing::Test {
     EXPECT_EQ(packet->GetControlCommandNumber(),
               Packet::ControlPacketType::kControlConnectionRequest);
     EXPECT_EQ(packet->GetPacketCounter(), 0);
-    int16_t min_protocol_version =
-        ((packet->GetPayload()[0] << 8) | packet->GetPayload()[1]) &
-        (int16_t)0xFFFF;
-    int16_t max_protocol_version =
-        ((packet->GetPayload()[2] << 8) | packet->GetPayload()[3]) &
-        (int16_t)0xFFFF;
+    uint16_t min_protocol_version =
+        ReadBigEndianUint16(packet->GetPayload(), 0);
+    uint16_t max_protocol_version =
+        ReadBigEndianUint16(packet->GetPayload(), 2);
     EXPECT_EQ(min_protocol_version, kProtocolVersion);
     EXPECT_EQ(max_protocol_version, kProtocolVersion);
-    int pkt_size = ((packet->GetPayload()[4] << 8) | packet->GetPayload()[5]) &
-                   (int16_t)0xFFFF;
+    uint16_t pkt_size = ReadBigEndianUint16(packet->GetPayload(), 4);
     EXPECT_EQ(pkt_size, client_size);
     EXPECT_EQ(packet->GetPayload().size(), 6);
     socket_.OnReceiveControlPacketProxy(
@@ -189,6 +189,42 @@ TEST_F(ClientSocketTest, TestClientServerPacketSizeSame) {
 
 TEST_F(ClientSocketTest, TestClientServerPacketSizeLower) {
   RunConnect(kClientMaxPacketSize, kServerMaxPacketSize, "");
+}
+
+TEST_F(ClientSocketTest, TestPacketSizeWithHighLowByte) {
+  // Low byte 0xF4 / 0xFD has sign bit set on signed-char platforms.
+  RunConnect(/*client_size=*/509, /*server_size=*/244, "");
+}
+
+TEST_F(ClientSocketTest, TestInvalidConfirmedMaxPacketSizeZero) {
+  socket_.Connect();
+  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_FALSE(connection_.NoMorePackets());
+  connection_.PollWrittenPacket();
+  ASSERT_OK_AND_ASSIGN(
+      Packet confirm_packet,
+      Packet::CreateConnectionConfirmPacket(kProtocolVersion,
+                                            /*selected_packet_size=*/0, ""));
+  socket_.OnReceiveControlPacketProxy(std::move(confirm_packet));
+  expect_connected_ = false;
+  EXPECT_THAT(last_error_,
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ClientSocketTest, TestInvalidConfirmedMaxPacketSizeEqualsHeaderLength) {
+  socket_.Connect();
+  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_FALSE(connection_.NoMorePackets());
+  connection_.PollWrittenPacket();
+  ASSERT_OK_AND_ASSIGN(
+      Packet confirm_packet,
+      Packet::CreateConnectionConfirmPacket(
+          kProtocolVersion,
+          /*selected_packet_size=*/Packet::kPacketHeaderLength, ""));
+  socket_.OnReceiveControlPacketProxy(std::move(confirm_packet));
+  expect_connected_ = false;
+  EXPECT_THAT(last_error_,
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(ClientSocketTest, TestClientServerPacketSizeHigher) {
