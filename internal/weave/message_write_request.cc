@@ -43,9 +43,9 @@ absl::StatusOr<Packet> MessageWriteRequest::NextPacket(int max_packet_size) {
     return absl::OutOfRangeError(
         "Message is finished sending, no more packets.");
   }
-  if (max_packet_size <= 0) {
+  if (max_packet_size <= Packet::kPacketHeaderLength) {
     return absl::InvalidArgumentError(
-        "max_packet_size must be greater than 0.");
+        "max_packet_size must be greater than packet header length.");
   }
   bool is_first = !IsStarted();
   int next_packet_len = std::min(max_packet_size - Packet::kPacketHeaderLength,

@@ -143,18 +143,14 @@ class ClientSocketTest : public ::testing::Test {
     EXPECT_EQ(packet->GetControlCommandNumber(),
               Packet::ControlPacketType::kControlConnectionRequest);
     EXPECT_EQ(packet->GetPacketCounter(), 0);
-    int16_t min_protocol_version =
-        ((packet->GetPayload()[0] << 8) | packet->GetPayload()[1]) &
-        (int16_t)0xFFFF;
-    int16_t max_protocol_version =
-        ((packet->GetPayload()[2] << 8) | packet->GetPayload()[3]) &
-        (int16_t)0xFFFF;
+    const std::string payload = packet->GetPayload();
+    uint16_t min_protocol_version = ReadBigEndianUint16(payload, 0);
+    uint16_t max_protocol_version = ReadBigEndianUint16(payload, 2);
     EXPECT_EQ(min_protocol_version, kProtocolVersion);
     EXPECT_EQ(max_protocol_version, kProtocolVersion);
-    int pkt_size = ((packet->GetPayload()[4] << 8) | packet->GetPayload()[5]) &
-                   (int16_t)0xFFFF;
+    uint16_t pkt_size = ReadBigEndianUint16(payload, 4);
     EXPECT_EQ(pkt_size, client_size);
-    EXPECT_EQ(packet->GetPayload().size(), 6);
+    EXPECT_EQ(payload.size(), 6);
     socket_.OnReceiveControlPacketProxy(
         Packet::CreateConnectionConfirmPacket(kProtocolVersion, server_size,
                                               initial_data)
@@ -305,6 +301,8 @@ TEST_F(ClientSocketTest, TestUnexpectedControlPacketConnected) {
   RunConnect(2, 2, "");
   socket_.OnReceiveControlPacketProxy(
       Packet::CreateConnectionRequestPacket(0, 0, 0, "").value());
+  absl::SleepFor(absl::Milliseconds(10));
+  expect_connected_ = false;
   EXPECT_EQ(last_error_.code(), absl::StatusCode::kInternal);
 }
 
@@ -362,6 +360,31 @@ TEST_F(ClientSocketTest, TestSocketWithRandomDataProvider) {
   EXPECT_NE(packet.GetPayload().substr(5), "\x00\x00\x00\x00\x00");
   // we never sent back a connection confirm so we are still disconnected.
   expect_connected_ = false;
+}
+
+TEST_F(ClientSocketTest, B12HighBitLowByteMtu247NegotiatesCorrectly) {
+  RunConnect(247, 247, "");
+}
+
+TEST_F(ClientSocketTest, B12RejectsPacketSizeOne) {
+  connection_.SetMaxPacketSize(20);
+  socket_.Connect();
+  absl::SleepFor(absl::Milliseconds(10));
+  (void)connection_.PollWrittenPacket();
+  socket_.OnReceiveControlPacketProxy(
+      Packet::CreateConnectionConfirmPacket(kProtocolVersion, 1, "").value());
+  absl::SleepFor(absl::Milliseconds(10));
+  expect_connected_ = false;
+  EXPECT_EQ(last_error_.code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST_F(ClientSocketTest, B12UnexpectedControlPacketWhileConnectedDisconnects) {
+  RunConnect(2, 2, "");
+  socket_.OnReceiveControlPacketProxy(
+      Packet::CreateConnectionRequestPacket(0, 0, 0, "").value());
+  absl::SleepFor(absl::Milliseconds(10));
+  expect_connected_ = false;
+  EXPECT_EQ(last_error_.code(), absl::StatusCode::kInternal);
 }
 
 }  // namespace

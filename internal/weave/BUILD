@@ -86,8 +86,10 @@ cc_test(
     ],
     deps = [
         ":weave",
+        "//internal/platform:base",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
     ],
@@ -136,6 +138,7 @@ cc_test(
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/synchronization",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",

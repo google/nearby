@@ -144,14 +144,11 @@ class ServerSocketTest : public ::testing::Test {
     EXPECT_EQ(packet->GetControlCommandNumber(),
               Packet::ControlPacketType::kControlConnectionConfirm);
     EXPECT_EQ(packet->GetPacketCounter(), 0);
-    int16_t agreed_protocol_version =
-        ((packet->GetPayload()[0] << 8) | packet->GetPayload()[1]) &
-        (int16_t)0xFFFF;
+    const std::string payload = packet->GetPayload();
+    uint16_t agreed_protocol_version = ReadBigEndianUint16(payload, 0);
     EXPECT_EQ(agreed_protocol_version, kProtocolVersion);
     // Check packet size for the expected size.
-    int packet_size =
-        ((packet->GetPayload()[2] << 8) | packet->GetPayload()[3]) &
-        (int16_t)0xFFFF;
+    uint16_t packet_size = ReadBigEndianUint16(payload, 2);
     EXPECT_EQ(packet_size, expected_size);
     // Now write a data packet of the expected payload size.
     int expected_payload_size = expected_size - 1;
@@ -233,6 +230,8 @@ TEST_F(ServerSocketTest, TestUnexpectedControlPacketConnected) {
              /*expected_size=*/2, "");
   socket_.OnReceiveControlPacketProxy(
       Packet::CreateConnectionRequestPacket(0, 0, 0, "").value());
+  absl::SleepFor(absl::Milliseconds(10));
+  expect_connected_ = false;
   EXPECT_THAT(last_error_, StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -309,6 +308,32 @@ TEST_F(ServerSocketTest, TestUnsupportProtocolVersionTooHigh) {
 TEST_F(ServerSocketTest, TestInitiateConnect) {
   expect_connected_ = false;
   socket_.Connect();
+}
+
+TEST_F(ServerSocketTest, B12HighBitLowByteMtu247NegotiatesCorrectly) {
+  RunConnect(/*client_max_packet_size=*/247, /*server_max_packet_size=*/247,
+             /*expected_size=*/247, "");
+}
+
+TEST_F(ServerSocketTest, B12RejectsPacketSizeOne) {
+  expect_connected_ = false;
+  connection_.SetMaxPacketSize(20);
+  socket_.OnReceiveControlPacketProxy(
+      Packet::CreateConnectionRequestPacket(kProtocolVersion, kProtocolVersion,
+                                            /*max_packet_size=*/1, "")
+          .value());
+  absl::SleepFor(absl::Milliseconds(10));
+  EXPECT_THAT(last_error_, StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ServerSocketTest, B12UnexpectedControlPacketWhileConnectedDisconnects) {
+  RunConnect(/*client_max_packet_size=*/2, /*server_max_packet_size=*/2,
+             /*expected_size=*/2, "");
+  socket_.OnReceiveControlPacketProxy(
+      Packet::CreateConnectionRequestPacket(0, 0, 0, "").value());
+  absl::SleepFor(absl::Milliseconds(10));
+  expect_connected_ = false;
+  EXPECT_THAT(last_error_, StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

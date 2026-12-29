@@ -147,6 +147,58 @@ TEST(PacketTest, CreateLastPacketTest) {
   EXPECT_EQ(packet.GetPayload(), "sample");
 }
 
+TEST(PacketTest, B12SetPacketCounterClearsPreviousCounterBits) {
+  Packet packet = Packet::CreateDataPacket(false, false, ByteArray("sample"));
+  ASSERT_OK(packet.SetPacketCounter(1));
+  EXPECT_EQ(packet.GetPacketCounter(), 1);
+  ASSERT_OK(packet.SetPacketCounter(2));
+  EXPECT_EQ(packet.GetPacketCounter(), 2);
+  ASSERT_OK(packet.SetPacketCounter(0));
+  EXPECT_EQ(packet.GetPacketCounter(), 0);
+}
+
+TEST(PacketTest, B12FromBytesRejectsReservedDataBits) {
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x01", 1))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x02", 1))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x03", 1))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PacketTest, B12FromBytesRejectsInvalidControlCommandAndReservedBits) {
+  // Command 0b11 is invalid.
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x83", 1))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  // Control bits 3..2 (0x0C) are reserved and must be zero.
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x84", 1))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x88", 1))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PacketTest, B12FromBytesRejectsInvalidControlPayloadSizes) {
+  // Error control packet must have 0 payload bytes.
+  EXPECT_THAT(Packet::FromBytes(ByteArray(std::string("\x82\x00", 2))),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  // ConnectionRequest max payload is 6 + 13 = 19 bytes (total 20).
+  std::string oversized_request(1 + 20, '\x00');
+  oversized_request[0] = static_cast<char>(0x80);
+  EXPECT_THAT(Packet::FromBytes(ByteArray(oversized_request)),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  // ConnectionConfirm max payload is 4 + 15 = 19 bytes (total 20).
+  std::string oversized_confirm(1 + 20, '\x00');
+  oversized_confirm[0] = static_cast<char>(0x81);
+  EXPECT_THAT(Packet::FromBytes(ByteArray(oversized_confirm)),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PacketTest, B12ControlPacketTypeToStringHandlesUnknownValue) {
+  EXPECT_EQ(
+      Packet::ControlPacketTypeToString(static_cast<Packet::ControlPacketType>(3)),
+      "[Unknown]");
+}
+
 }  // namespace
 
 }  // namespace weave

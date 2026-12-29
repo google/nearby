@@ -20,6 +20,8 @@
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "internal/platform/byte_array.h"
 #include "internal/weave/packet.h"
 
 namespace nearby {
@@ -114,6 +116,47 @@ TEST(PacketizerTest, TestAddTwoFirstPacketsFails) {
   EXPECT_OK(packetizer.AddPacket(std::move(packet)));
   EXPECT_THAT(packetizer.AddPacket(std::move(copy)),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PacketizerTest, TestEmptyFirstPacketThenContinuationSucceeds) {
+  Packetizer packetizer;
+  Packet first = Packet::CreateDataPacket(
+      /*is_first_packet=*/true, /*is_last_packet=*/false, ByteArray(""));
+  Packet last = Packet::CreateDataPacket(
+      /*is_first_packet=*/false, /*is_last_packet=*/true, ByteArray("ok"));
+  EXPECT_OK(packetizer.AddPacket(std::move(first)));
+  EXPECT_OK(packetizer.AddPacket(std::move(last)));
+  absl::StatusOr<ByteArray> message = packetizer.TakeMessage();
+  ASSERT_OK(message);
+  EXPECT_EQ(message->string_data(), "ok");
+}
+
+TEST(PacketizerTest, TestTooManyConsecutiveEmptyNonLastPacketsFails) {
+  Packetizer packetizer;
+  for (int i = 0; i < 32; ++i) {
+    Packet empty = Packet::CreateDataPacket(
+        /*is_first_packet=*/i == 0, /*is_last_packet=*/false, ByteArray(""));
+    EXPECT_OK(packetizer.AddPacket(std::move(empty)));
+  }
+  Packet flood = Packet::CreateDataPacket(
+      /*is_first_packet=*/false, /*is_last_packet=*/false, ByteArray(""));
+  EXPECT_THAT(packetizer.AddPacket(std::move(flood)),
+              StatusIs(absl::StatusCode::kResourceExhausted));
+}
+
+TEST(PacketizerTest, B12ReassembledMessageExceedingOneMiBFails) {
+  Packetizer packetizer;
+  std::string chunk(65536, 'a');
+  for (int i = 0; i < 16; ++i) {
+    Packet pkt = Packet::CreateDataPacket(
+        /*is_first_packet=*/i == 0, /*is_last_packet=*/false, ByteArray(chunk));
+    ASSERT_OK(packetizer.AddPacket(std::move(pkt)));
+  }
+  // One more byte crosses the 1 MiB limit.
+  Packet overflow = Packet::CreateDataPacket(
+      /*is_first_packet=*/false, /*is_last_packet=*/true, ByteArray("b"));
+  EXPECT_THAT(packetizer.AddPacket(std::move(overflow)),
+              StatusIs(absl::StatusCode::kResourceExhausted));
 }
 
 }  // namespace

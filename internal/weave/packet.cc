@@ -31,15 +31,61 @@ namespace nearby {
 namespace weave {
 
 namespace {
-constexpr char kControlType = 0b10000000;
-constexpr char kDataType = 0b00000000;
-constexpr char kMaskPacketCounter = 0b01110000;
-constexpr char kMaskControlCommandNumber = 0b00001111;
+constexpr uint8_t kControlType = 0b10000000;
+constexpr uint8_t kDataType = 0b00000000;
+constexpr uint8_t kMaskPacketCounter = 0b01110000;
+constexpr uint8_t kMaskControlCommandNumber = 0b00001111;
+constexpr uint8_t kMaskDataReservedBits = 0b00000011;
 constexpr int kConnectionRequestExtraDataSize = 13;
 constexpr int kConnectionConfirmExtraDataSize = 15;
 constexpr int kConnectionConfirmPacketHeaderLength = 4;
 constexpr int kConnectionRequestPacketHeaderLength = 6;
+constexpr int kConnectionRequestMaxPayloadLength =
+    kConnectionRequestPacketHeaderLength + kConnectionRequestExtraDataSize;
+constexpr int kConnectionConfirmMaxPayloadLength =
+    kConnectionConfirmPacketHeaderLength + kConnectionConfirmExtraDataSize;
 }  // namespace
+
+absl::StatusOr<Packet> Packet::FromBytes(ByteArray bytes) {
+  if (bytes.Empty()) {
+    return absl::InvalidArgumentError(
+        "Need at least one byte in this packet");
+  }
+  const uint8_t header = static_cast<uint8_t>(bytes.data()[0]);
+  const size_t payload_size = bytes.size() - kPacketHeaderLength;
+  if ((header & kControlType) == 0) {
+    if ((header & kMaskDataReservedBits) != 0) {
+      return absl::InvalidArgumentError(
+          "Data packet has non-zero reserved header bits.");
+    }
+    return Packet(std::move(bytes));
+  }
+  const uint8_t command = header & kMaskControlCommandNumber;
+  switch (static_cast<ControlPacketType>(command)) {
+    case ControlPacketType::kControlConnectionRequest:
+      if (payload_size > kConnectionRequestMaxPayloadLength) {
+        return absl::InvalidArgumentError(
+            "Connection request payload exceeds maximum 19 bytes.");
+      }
+      break;
+    case ControlPacketType::kControlConnectionConfirm:
+      if (payload_size > kConnectionConfirmMaxPayloadLength) {
+        return absl::InvalidArgumentError(
+            "Connection confirm payload exceeds maximum 19 bytes.");
+      }
+      break;
+    case ControlPacketType::kControlError:
+      if (payload_size != 0) {
+        return absl::InvalidArgumentError(
+            "Error control packet must have an empty payload.");
+      }
+      break;
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Unknown control command number: %u", command));
+  }
+  return Packet(std::move(bytes));
+}
 
 Packet Packet::CreateDataPacket(bool is_first_packet, bool is_last_packet,
                                 ByteArray payload) {
@@ -154,7 +200,10 @@ absl::Status Packet::SetPacketCounter(int packetCounter) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Packet counter %d out of range", packetCounter));
   }
-  bytes_[0] |= ((packetCounter << 4) & kMaskPacketCounter);
+  uint8_t header = static_cast<uint8_t>(bytes_[0]);
+  header = (header & static_cast<uint8_t>(~kMaskPacketCounter)) |
+           (static_cast<uint8_t>(packetCounter << 4) & kMaskPacketCounter);
+  bytes_[0] = static_cast<char>(header);
   return absl::OkStatus();
 }
 
@@ -171,6 +220,8 @@ std::string Packet::ControlPacketTypeToString(ControlPacketType type) {
       return "[ConnectionConfirm]";
     case ControlPacketType::kControlError:
       return "[Error]";
+    default:
+      return "[Unknown]";
   }
 }
 

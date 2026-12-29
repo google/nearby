@@ -58,11 +58,14 @@ void ClientSocket::Connect() {
   }
 
   state_ = State::kStateClientConnectionRequest;
-  WriteControlPacket(
-      Packet::CreateConnectionRequestPacket(kProtocolVersion, kProtocolVersion,
-                                            GetConnection().GetMaxPacketSize(),
-                                            initial_data_provider_->Provide())
-          .value());
+  absl::StatusOr<Packet> packet = Packet::CreateConnectionRequestPacket(
+      kProtocolVersion, kProtocolVersion, GetConnection().GetMaxPacketSize(),
+      initial_data_provider_->Provide());
+  if (!packet.ok()) {
+    DisconnectInternal(packet.status());
+    return;
+  }
+  WriteControlPacket(std::move(*packet));
 
   // We are now waiting for server confirmation, which we should receive in
   // OnReceiveControlPacket().
@@ -82,7 +85,7 @@ void ClientSocket::OnReceiveControlPacket(Packet packet) {
   }
 
   if (state_ != State::kStateServerConfirm) {
-    GetSocketCallback().on_error_cb(absl::InternalError(
+    DisconnectInternal(absl::InternalError(
         absl::StrCat("unexpected control packet: ", packet.ToString())));
     return;
   }
@@ -93,22 +96,25 @@ void ClientSocket::OnReceiveControlPacket(Packet packet) {
                      packet.ToString())));
     return;
   }
-  if (packet.GetPayload().size() < kConnectionConfirmPacketMinLength) {
+  const std::string payload = packet.GetPayload();
+  if (payload.size() < kConnectionConfirmPacketMinLength) {
     DisconnectInternal(
         absl::InvalidArgumentError("packet of insufficient length received."));
     return;
   }
-  int protocol_version =
-      ((packet.GetPayload()[0] << 8) | packet.GetPayload()[1]) &
-      (int16_t)0xFFFF;
+  uint16_t protocol_version = ReadBigEndianUint16(payload, 0);
   if (protocol_version != kProtocolVersion) {
     DisconnectInternal(absl::InternalError(
         absl::StrCat("unexpected protocol version ", protocol_version)));
     return;
   }
-  int max_packet_size =
-      ((packet.GetPayload()[2] << 8) | packet.GetPayload()[3]) &
-      (int16_t)0xFFFF;
+  uint16_t max_packet_size = ReadBigEndianUint16(payload, 2);
+  if (max_packet_size <= Packet::kPacketHeaderLength) {
+    DisconnectInternal(absl::InvalidArgumentError(
+        absl::StrCat("server confirmed invalid max packet size ",
+                     max_packet_size)));
+    return;
+  }
   if (max_packet_size > GetConnection().GetMaxPacketSize()) {
     DisconnectInternal(absl::InternalError(
         absl::StrCat("server confirmed max packet size ", max_packet_size,
@@ -119,9 +125,9 @@ void ClientSocket::OnReceiveControlPacket(Packet packet) {
   state_ = State::kStateHandshakeCompleted;
   OnConnected(max_packet_size);
 
-  if (packet.GetPayload().size() > kConnectionConfirmPacketMinLength) {
+  if (payload.size() > kConnectionConfirmPacketMinLength) {
     std::string remaining_data =
-        packet.GetPayload().substr(kConnectionConfirmPacketMinLength);
+        payload.substr(kConnectionConfirmPacketMinLength);
     GetSocketCallback().on_receive_cb(remaining_data);
   }
 }

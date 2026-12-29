@@ -100,6 +100,12 @@ TEST(MessageWriteRequestTest, TestInvalidPacketSize) {
               testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(MessageWriteRequestTest, B12InvalidPacketSizeOne) {
+  MessageWriteRequest request = MessageWriteRequest(kShortMessage);
+  EXPECT_THAT(request.NextPacket(Packet::kPacketHeaderLength),
+              testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace weave
 }  // namespace nearby

@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_NEARBY_INTERNAL_WEAVE_PACKET_H_
 #define THIRD_PARTY_NEARBY_INTERNAL_WEAVE_PACKET_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -95,13 +96,7 @@ class Packet {
 
   // NOTE: The below Packet builders will take ownership of the bytes passed
   // into them.
-  static absl::StatusOr<Packet> FromBytes(ByteArray bytes) {
-    if (bytes.Empty()) {
-      return absl::InvalidArgumentError(
-          "Need at least one byte in this packet");
-    }
-    return Packet(std::move(bytes));
-  }
+  static absl::StatusOr<Packet> FromBytes(ByteArray bytes);
   static Packet CreateDataPacket(bool is_first_packet, bool is_last_packet,
                                  ByteArray payload);
   static absl::StatusOr<Packet> CreateConnectionRequestPacket(
@@ -150,6 +145,13 @@ class Packet {
   // Raw binary packet data.
   std::string bytes_;
 };
+
+// Reads an unsigned 16-bit big-endian integer from `bytes` at `offset`.
+// Caller must ensure `offset + 2 <= bytes.size()`.
+inline uint16_t ReadBigEndianUint16(absl::string_view bytes, size_t offset) {
+  return (static_cast<uint16_t>(static_cast<uint8_t>(bytes[offset])) << 8) |
+         static_cast<uint16_t>(static_cast<uint8_t>(bytes[offset + 1]));
+}
 
 }  // namespace weave
 }  // namespace nearby

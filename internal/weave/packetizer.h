@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_NEARBY_INTERNAL_WEAVE_PACKETIZER_H_
 #define THIRD_PARTY_NEARBY_INTERNAL_WEAVE_PACKETIZER_H_
 
+#include <cstddef>
 #include <string>
 
 #include "absl/base/thread_annotations.h"
@@ -29,6 +30,12 @@ namespace weave {
 // Joins Weave packets to create messages.
 class Packetizer {
  public:
+  // Maximum reassembled message size (1 MiB, matching nearby-rs and Java Weave).
+  static constexpr size_t kDefaultMaxMessageSize = 1024 * 1024;
+
+  explicit Packetizer(size_t max_message_size = kDefaultMaxMessageSize)
+      : max_message_size_(max_message_size) {}
+
   // Adds a Packet to an ongoing message, returning absl::OkStatus() on success.
   //
   // Returns absl::InvalidArgumentError if the packet being added is
@@ -47,9 +54,14 @@ class Packetizer {
   void Reset() ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
+  static constexpr int kMaxConsecutiveEmptyPackets = 32;
+
+  const size_t max_message_size_;
   absl::Mutex mutex_;
   std::string pending_payloads_ ABSL_GUARDED_BY(mutex_);
+  bool in_progress_ ABSL_GUARDED_BY(mutex_) = false;
   bool is_message_complete_ ABSL_GUARDED_BY(mutex_) = false;
+  int consecutive_empty_packets_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 }  // namespace weave
 }  // namespace nearby

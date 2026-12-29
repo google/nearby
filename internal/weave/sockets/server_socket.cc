@@ -33,32 +33,23 @@ namespace {
 constexpr int kMinimumConnectionRequestLength = 6;
 constexpr int kProtocolVersion = 1;
 
-// Constants for selecting min/max protocol version and max packet size.
-constexpr int kMinProtocolMsbIndex = 0;
-constexpr int kMinProtocolLsbIndex = 1;
-constexpr int kMaxProtocolMsbIndex = 2;
-constexpr int kMaxProtocolLsbIndex = 3;
-constexpr int kMaxPacketSizeMsbIndex = 4;
-constexpr int kMaxPacketSizeLsbIndex = 5;
+// Offsets for min/max protocol version and max packet size in payload.
+constexpr int kMinProtocolVersionOffset = 0;
+constexpr int kMaxProtocolVersionOffset = 2;
+constexpr int kMaxPacketSizeOffset = 4;
 
-int16_t ExtractMinProtocolVersionFromConnRequest(
+uint16_t ExtractMinProtocolVersionFromConnRequest(
     absl::string_view packet_bytes) {
-  return ((packet_bytes[kMinProtocolMsbIndex] << 8) |
-          packet_bytes[kMinProtocolLsbIndex]) &
-         0xFFFF;
+  return ReadBigEndianUint16(packet_bytes, kMinProtocolVersionOffset);
 }
 
-int16_t ExtractMaxProtocolVersionFromConnRequest(
+uint16_t ExtractMaxProtocolVersionFromConnRequest(
     absl::string_view packet_bytes) {
-  return ((packet_bytes[kMaxProtocolMsbIndex] << 8) |
-          packet_bytes[kMaxProtocolLsbIndex]) &
-         0xFFFF;
+  return ReadBigEndianUint16(packet_bytes, kMaxProtocolVersionOffset);
 }
 
 uint16_t ExtractMaxPacketSizeFromConnRequest(absl::string_view packet_bytes) {
-  return ((packet_bytes[kMaxPacketSizeMsbIndex] << 8) |
-          packet_bytes[kMaxPacketSizeLsbIndex]) &
-         0xFFFF;
+  return ReadBigEndianUint16(packet_bytes, kMaxPacketSizeOffset);
 }
 }  // namespace
 
@@ -90,7 +81,7 @@ void ServerSocket::OnReceiveControlPacket(Packet packet) {
                   "incorrectly received control packet of type "
                << Packet::ControlPacketTypeToString(
                       packet.GetControlCommandNumber());
-    GetSocketCallback().on_error_cb(
+    DisconnectInternal(
         absl::InvalidArgumentError("Unexpected control packet"));
     return;
   }
@@ -106,13 +97,13 @@ void ServerSocket::OnReceiveControlPacket(Packet packet) {
   }
   std::string packet_payload = packet.GetPayload();
   if (packet_payload.size() < kMinimumConnectionRequestLength) {
-    GetSocketCallback().on_error_cb(absl::InvalidArgumentError(
+    DisconnectInternal(absl::InvalidArgumentError(
         "Insufficient length connection request packet received."));
     return;
   }
-  int min_protocol_version =
+  uint16_t min_protocol_version =
       ExtractMinProtocolVersionFromConnRequest(packet_payload);
-  int max_protocol_version =
+  uint16_t max_protocol_version =
       ExtractMaxProtocolVersionFromConnRequest(packet_payload);
   if (min_protocol_version > kProtocolVersion ||
       max_protocol_version < kProtocolVersion) {
@@ -129,6 +120,11 @@ void ServerSocket::OnReceiveControlPacket(Packet packet) {
   } else {
     max_packet_size_ =
         std::min(GetConnection().GetMaxPacketSize(), client_max_packet_size);
+  }
+  if (max_packet_size_ <= Packet::kPacketHeaderLength) {
+    DisconnectInternal(
+        absl::InvalidArgumentError("Invalid negotiated max packet size."));
+    return;
   }
   if (packet_payload.size() > kMinimumConnectionRequestLength) {
     std::string remaining_data =
