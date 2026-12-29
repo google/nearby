@@ -26,7 +26,9 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "internal/platform/cancellation_flag.h"
 #include "internal/platform/implementation/ble.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/uuid.h"
@@ -95,6 +97,50 @@ TEST_F(BleMediumTest, StartScanningAdapterNoAdapterOnForge) {
                                               std::move(callback)));
 
   EXPECT_EQ(GetWatchersCount(), 0);
+}
+
+TEST_F(BleMediumTest, ConnectNullCancellationFlagReturnsNull) {
+  EXPECT_EQ(
+      ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                           /*remote_peripheral_id=*/1,
+                           /*cancellation_flag=*/nullptr),
+      nullptr);
+}
+
+TEST_F(BleMediumTest, ConnectCancelledFlagReturnsNull) {
+  CancellationFlag cancellation_flag(/*cancelled=*/true);
+  EXPECT_EQ(ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                                 /*remote_peripheral_id=*/1,
+                                 &cancellation_flag),
+            nullptr);
+}
+
+TEST_F(BleMediumTest, ConnectAdapterDisabledReturnsNull) {
+  EXPECT_CALL(bluetooth_adapter_, IsEnabled()).WillOnce(Return(false));
+  CancellationFlag cancellation_flag;
+  EXPECT_EQ(ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                                 /*remote_peripheral_id=*/1,
+                                 &cancellation_flag),
+            nullptr);
+}
+
+TEST_F(BleMediumTest, ConnectNoAdapterOnForgeReturnsNull) {
+  EXPECT_CALL(bluetooth_adapter_, IsEnabled()).WillOnce(Return(true));
+  CancellationFlag cancellation_flag;
+  EXPECT_EQ(ble_medium_->Connect("service_id", api::ble::TxPowerLevel::kHigh,
+                                 /*remote_peripheral_id=*/1,
+                                 &cancellation_flag),
+            nullptr);
+}
+
+TEST(BleWeaveConnectionTest, ClampWeavePacketSize) {
+  EXPECT_EQ(ClampWeavePacketSize(-1), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(0), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(19), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(kWeaveMinPacketSize), kWeaveMinPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(244), 244);
+  EXPECT_EQ(ClampWeavePacketSize(kWeaveMaxPacketSize), kWeaveMaxPacketSize);
+  EXPECT_EQ(ClampWeavePacketSize(1024), kWeaveMaxPacketSize);
 }
 
 TEST(BleMedium, DISABLED_StartAdvertising) {

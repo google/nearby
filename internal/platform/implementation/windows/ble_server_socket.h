@@ -47,7 +47,8 @@ class BleServerSocket : public api::ble::BleServerSocket {
   absl::Mutex mutex_;
   absl::CondVar cond_;
   bool closed_ = false;
-  std::deque<BleSocket> pending_sockets_ ABSL_GUARDED_BY(mutex_);
+  std::deque<std::unique_ptr<BleSocket>> pending_sockets_
+      ABSL_GUARDED_BY(mutex_);
 };
 
 }  // namespace windows

@@ -48,6 +48,7 @@
 #include "internal/platform/implementation/windows/ble_gatt_server.h"
 #include "internal/platform/implementation/windows/ble_server_socket.h"
 #include "internal/platform/implementation/windows/ble_socket.h"
+#include "internal/platform/implementation/windows/ble_weave_connection.h"
 #include "internal/platform/implementation/windows/bluetooth_adapter.h"
 #include "internal/platform/implementation/windows/utils.h"
 #include "internal/platform/logging.h"
@@ -660,14 +661,42 @@ std::unique_ptr<api::ble::BleSocket> BleMedium::Connect(
     return nullptr;
   }
 
-  auto ble_socket = std::make_unique<windows::BleSocket>();
+  if (adapter_ == nullptr || !adapter_->IsEnabled() ||
+      !adapter_->IsLowEnergySupported() ||
+      !adapter_->IsCentralRoleSupported()) {
+    LOG(WARNING) << __func__
+                 << ": Cannot connect BLE Weave socket: BLE central role is "
+                    "unavailable.";
+    return nullptr;
+  }
+
+  std::unique_ptr<WinRtWeaveClientConnection> weave_connection =
+      WinRtWeaveClientConnection::Open(remote_peripheral_id, cancellation_flag);
+  if (weave_connection == nullptr) {
+    LOG(WARNING) << __func__
+                 << ": Failed to open BLE Weave GATT connection for service_id="
+                 << service_id;
+    return nullptr;
+  }
+
+  std::unique_ptr<windows::BleSocket> ble_socket =
+      windows::BleSocket::CreateClient(std::move(weave_connection),
+                                       remote_peripheral_id, service_id);
+  if (ble_socket == nullptr) {
+    return nullptr;
+  }
 
   nearby::CancellationFlagListener cancellation_flag_listener(
       cancellation_flag, [socket = ble_socket.get()]() { socket->Close(); });
 
+  if (cancellation_flag->Cancelled()) {
+    ble_socket->Close();
+    return nullptr;
+  }
+
   if (!ble_socket->Connect()) {
     LOG(INFO) << __func__
-              << ": BLE socket connection failed. service_id=" << service_id;
+              << ": BLE Weave handshake failed. service_id=" << service_id;
     return nullptr;
   }
 
