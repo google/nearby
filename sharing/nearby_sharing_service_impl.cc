@@ -588,6 +588,9 @@ void NearbySharingServiceImpl::RegisterSendSurface(
         if (state == SendSurfaceState::kForeground) {
           share_foreground_send_surface_start_timestamp_ =
               context_->GetClock()->Now();
+          if (foreground_send_surface_map_.size() == 1) {
+            transfer_position_ = 0;
+          }
         }
 
         VLOG(1) << "A SendSurface has been registered for state: "
@@ -804,8 +807,15 @@ void NearbySharingServiceImpl::SendAttachments(
           std::move(status_codes_callback)(StatusCodes::kInvalidArgument);
           return;
         }
+        ++transfer_position_;
+        TransferAnalyticsCounts analytics_counts;
+        analytics_counts.transfer_position = transfer_position_;
+        analytics_counts.concurrent_connections =
+            outgoing_targets_manager_.GetActiveTransferSessionCount() +
+            (session->IsActive() && session->is_transfer_session() ? 0 : 1);
         StatusCodes status_code = StatusCodes::kOk;
-        if (session->InitiateSendAttachments(std::move(attachment_container))) {
+        if (session->InitiateSendAttachments(std::move(attachment_container),
+                                             analytics_counts)) {
           status_code = ConnectOutgoingSessionOnServiceThread(*session);
         }
         std::move(status_codes_callback)(status_code);
@@ -1170,6 +1180,7 @@ NearbySharingServiceImpl::InternalUnregisterSendSurface(
   }
   if (foreground_send_surface_map_.empty()) {
     share_foreground_send_surface_start_timestamp_ = absl::InfinitePast();
+    transfer_position_ = 0;
     if (background_send_surface_map_.empty()) {
       LOG(INFO) << __func__ << ": Last send surface has been unregistered";
       // Clear outgoing_share_targets, outgoing_share_sessions and

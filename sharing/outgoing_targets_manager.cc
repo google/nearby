@@ -50,7 +50,7 @@ OutgoingTargetsManager::OutgoingTargetsManager(
     Clock* absl_nonnull clock,
     SingleThreadExecutor* absl_nonnull service_thread,
     NearbyConnectionsManager* absl_nonnull connections_manager,
-    analytics::AnalyticsRecorder* analytics_recorder,
+    analytics::AnalyticsRecorder* absl_nonnull analytics_recorder,
     absl::AnyInvocable<void(const ShareTarget&)>
         share_target_discovered_callback,
     absl::AnyInvocable<void(const ShareTarget&)> share_target_updated_callback,
@@ -355,6 +355,16 @@ std::vector<std::string> OutgoingTargetsManager::GetBindingIds(
     return {certificate->binding_id()};
   }
   return {};
+}
+
+int OutgoingTargetsManager::GetActiveTransferSessionCount() const {
+  int count = 0;
+  for (const auto& [target_id, session] : outgoing_share_session_map_) {
+    if (session.IsActive() && session.is_transfer_session()) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 }  // namespace nearby::sharing

@@ -159,9 +159,11 @@ void OutgoingShareSession::InvokeTransferUpdateCallback(
 }
 
 bool OutgoingShareSession::InitiateSendAttachments(
-    std::unique_ptr<AttachmentContainer> attachment_container) {
+    std::unique_ptr<AttachmentContainer> attachment_container,
+    TransferAnalyticsCounts analytics_counts) {
   NEARBY_DCHECK_ON_EXECUTOR(service_thread());
   SetAttachmentContainer(std::move(*attachment_container));
+  analytics_counts_ = analytics_counts;
   is_transfer_session_ = true;
   is_connecting_ = true;
 
@@ -169,10 +171,9 @@ bool OutgoingShareSession::InitiateSendAttachments(
   set_session_id(analytics_recorder().GenerateNextId());
 
   // Log analytics event of sending start.
-  analytics_recorder().NewSendStart(session_id(),
-                                    /*transfer_position=*/1,
-                                    /*concurrent_connections=*/1,
-                                    share_target(), os_type());
+  analytics_recorder().NewSendStart(
+      session_id(), analytics_counts_.transfer_position,
+      analytics_counts_.concurrent_connections, share_target(), os_type());
   text_payloads_.clear();
   wifi_credentials_payloads_.clear();
   file_payloads_.clear();
@@ -386,9 +387,8 @@ void OutgoingShareSession::SendPayloads(
 
   // Log analytics event of sending attachment start.
   analytics_recorder().NewSendAttachmentsStart(
-      session_id(), attachment_container(),
-      /*transfer_position=*/1,
-      /*concurrent_connections=*/1, advanced_protection_enabled_);
+      session_id(), attachment_container(), analytics_counts_.transfer_position,
+      analytics_counts_.concurrent_connections, advanced_protection_enabled_);
   VLOG(1) << "The connection was accepted. Payloads are now being sent.";
   InitializePayloadTracker(std::move(payload_transder_update_callback));
   SendNextPayload();
@@ -425,8 +425,8 @@ void OutgoingShareSession::SendAttachmentsCompleted(
   analytics_recorder().NewSendAttachmentsEnd(
       session_id(), sent_bytes, share_target(),
       ConvertToTransmissionStatus(metadata.status()),
-      /*transfer_position=*/1,
-      /*concurrent_connections=*/1, duration_millis,
+      analytics_counts_.transfer_position,
+      analytics_counts_.concurrent_connections, duration_millis,
       ConvertToConnectionLayerStatus(connection_layer_status_), os_type());
 }
 
@@ -447,9 +447,8 @@ bool OutgoingShareSession::SendIntroduction(
   WriteFrame(frame);
   // Log analytics event of sending introduction.
   analytics_recorder().NewSendIntroduction(
-      session_id(), share_target(),
-      /*transfer_position=*/1,
-      /*concurrent_connections=*/1, os_type(),
+      session_id(), share_target(), analytics_counts_.transfer_position,
+      analytics_counts_.concurrent_connections, os_type(),
       IntroductionUseCaseToLoggingUseCase(introduction_frame->use_case()),
       nearby::sharing::cpp::common::GetPowerStatus());
   VLOG(1) << "Successfully wrote the introduction frame";
@@ -603,9 +602,8 @@ bool OutgoingShareSession::OnConnectResult(NearbyConnection* connection,
   if (connection == nullptr) {
     analytics_recorder().NewEstablishConnection(
         session_id(), EstablishConnectionStatus::CONNECTION_STATUS_FAILURE,
-        share_target(),
-        /*transfer_position=*/1,
-        /*concurrent_connections=*/1,
+        share_target(), analytics_counts_.transfer_position,
+        analytics_counts_.concurrent_connections,
         absl::ToInt64Milliseconds(clock().Now() - connection_start_time_),
         os_type());
     LOG(WARNING) << "Failed to initiate connection to share target "
@@ -626,9 +624,8 @@ bool OutgoingShareSession::OnConnectResult(NearbyConnection* connection,
   // Log analytics event of establishing connection.
   analytics_recorder().NewEstablishConnection(
       session_id(), EstablishConnectionStatus::CONNECTION_STATUS_SUCCESS,
-      share_target(),
-      /*transfer_position=*/1,
-      /*concurrent_connections=*/1,
+      share_target(), analytics_counts_.transfer_position,
+      analytics_counts_.concurrent_connections,
       absl::ToInt64Milliseconds((clock().Now() - connection_start_time_)),
       os_type());
   return true;

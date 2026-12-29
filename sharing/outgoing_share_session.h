@@ -43,6 +43,12 @@
 
 namespace nearby::sharing {
 
+// Analytics counts captured when an outgoing transfer starts.
+struct TransferAnalyticsCounts {
+  int transfer_position = 1;
+  int concurrent_connections = 1;
+};
+
 // Class that represents a single outgoing share session.
 // This class is thread-compatible.
 class OutgoingShareSession : public ShareSession {
@@ -70,7 +76,8 @@ class OutgoingShareSession : public ShareSession {
   // Returns true if the attachments are valid and payloads are created
   // successfully.
   bool InitiateSendAttachments(
-      std::unique_ptr<AttachmentContainer> attachment_container);
+      std::unique_ptr<AttachmentContainer> attachment_container,
+      TransferAnalyticsCounts analytics_counts = {});
 
   // Returns true if the introduction frame is written successfully.
   // `timeout_callback` is called if accept is not received from both sender and
@@ -211,6 +218,7 @@ class OutgoingShareSession : public ShareSession {
   // Timeout waiting for remote disconnect in order to complete transfer.
   std::unique_ptr<ThreadTimer> disconnection_timeout_;
   bool advanced_protection_enabled_ = false;
+  TransferAnalyticsCounts analytics_counts_;
   bool is_connecting_ = false;
   // Session can be for transfer or pairing.
   bool is_transfer_session_ = false;

@@ -1216,7 +1216,6 @@ TEST_F(OutgoingShareSessionTest, StartPeerBindingFailure) {
   EXPECT_THAT(binding_response.status(), Eq(BindingResponse::FAILURE));
   EXPECT_THAT(binding_response.cert_ids(), IsEmpty());
 }
-
 TEST_F(OutgoingShareSessionTest,
        SendAttachmentsCompletedBeforeConnectLogsZeroDuration) {
   session_.set_session_id(1234);
@@ -1233,6 +1232,155 @@ TEST_F(OutgoingShareSessionTest,
           .set_status(TransferMetadata::Status::kFailed)
           .build();
   SendAttachmentsCompleted(failed_metadata);
+}
+
+TEST_F(OutgoingShareSessionTest,
+       InitiateSendAttachmentsPropagatesTransferAnalyticsCountsToEvents) {
+  TransferAnalyticsCounts analytics_counts;
+  analytics_counts.transfer_position = 2;
+  analytics_counts.concurrent_connections = 3;
+  auto container =
+      AttachmentContainer::Builder(std::vector<TextAttachment>{text1_},
+                                   std::vector<FileAttachment>{},
+                                   std::vector<WifiCredentialsAttachment>{})
+          .Build();
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::SEND_START),
+          ProtoField<"send_start", "transfer_position">(2),
+          ProtoField<"send_start", "concurrent_connections">(3)))));
+  EXPECT_CALL(mock_event_logger_,
+              Log(Matcher<const SharingLog&>(
+                  AllOf(HasCategory(EventCategory::SENDING_EVENT),
+                        HasEventType(EventType::DESCRIBE_ATTACHMENTS)))));
+  bool initiated = false;
+  RunOnServiceThread([&]() {
+    initiated = session_.InitiateSendAttachments(std::move(container),
+                                                 analytics_counts);
+  });
+  EXPECT_THAT(initiated, IsTrue());
+  session_.set_session_id(1234);
+
+  std::vector<uint8_t> endpoint_info = {1, 2, 3, 4};
+  NearbyConnectionImpl connection(device_info_);
+  connections_manager_.set_nearby_connection(&connection);
+  EXPECT_CALL(transfer_metadata_callback_,
+              Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
+                            Not(IsFinalStatus()))));
+  RunOnServiceThread([&]() {
+    session_.Connect(
+        endpoint_info, nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
+        /*disable_wifi_hotspot=*/false,
+        [](absl::string_view, NearbyConnection*, Status) {});
+  });
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::ESTABLISH_CONNECTION),
+          ProtoField<"establish_connection", "session_id">(1234),
+          ProtoField<"establish_connection", "transfer_position">(2),
+          ProtoField<"establish_connection", "concurrent_connections">(3)))));
+  bool connected = false;
+  RunOnServiceThread([&]() {
+    connected = session_.OnConnectResult(&connection, Status::kSuccess);
+  });
+  EXPECT_THAT(connected, IsTrue());
+
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::SEND_INTRODUCTION),
+          ProtoField<"send_introduction", "session_id">(1234),
+          ProtoField<"send_introduction", "transfer_position">(2),
+          ProtoField<"send_introduction", "concurrent_connections">(3)))));
+  bool intro_sent = false;
+  RunOnServiceThread([&]() { intro_sent = session_.SendIntroduction([]() {}); });
+  EXPECT_THAT(intro_sent, IsTrue());
+
+  connections_manager_.set_send_payload_callback(
+      [](std::unique_ptr<Payload>,
+         std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>) {});
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::SEND_ATTACHMENTS_START),
+          ProtoField<"send_attachments_start", "session_id">(1234),
+          ProtoField<"send_attachments_start", "transfer_position">(2),
+          ProtoField<"send_attachments_start", "concurrent_connections">(3)))));
+  SendPayloads([](bool is_timeout, std::optional<V1Frame> frame) {}, []() {});
+
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::SEND_ATTACHMENTS_END),
+          ProtoField<"send_attachments_end", "session_id">(1234),
+          ProtoField<"send_attachments_end", "transfer_position">(2),
+          ProtoField<"send_attachments_end", "concurrent_connections">(3)))));
+  SendAttachmentsCompleted(
+      TransferMetadataBuilder()
+          .set_status(TransferMetadata::Status::kComplete)
+          .build());
+}
+
+TEST_F(
+    OutgoingShareSessionTest,
+    InitiateSendAttachmentsPropagatesTransferAnalyticsCountsToConnectFailure) {
+  TransferAnalyticsCounts analytics_counts;
+  analytics_counts.transfer_position = 2;
+  analytics_counts.concurrent_connections = 3;
+  auto container =
+      AttachmentContainer::Builder(std::vector<TextAttachment>{text1_},
+                                   std::vector<FileAttachment>{},
+                                   std::vector<WifiCredentialsAttachment>{})
+          .Build();
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::SEND_START),
+          ProtoField<"send_start", "transfer_position">(2),
+          ProtoField<"send_start", "concurrent_connections">(3)))));
+  EXPECT_CALL(mock_event_logger_,
+              Log(Matcher<const SharingLog&>(
+                  AllOf(HasCategory(EventCategory::SENDING_EVENT),
+                        HasEventType(EventType::DESCRIBE_ATTACHMENTS)))));
+  bool initiated = false;
+  RunOnServiceThread([&]() {
+    initiated = session_.InitiateSendAttachments(std::move(container),
+                                                 analytics_counts);
+  });
+  ASSERT_THAT(initiated, IsTrue());
+  session_.set_session_id(1234);
+
+  std::vector<uint8_t> endpoint_info = {1, 2, 3, 4};
+  EXPECT_CALL(transfer_metadata_callback_,
+              Call(_, AllOf(HasStatus(TransferMetadata::Status::kConnecting),
+                            Not(IsFinalStatus()))));
+  Connect(endpoint_info, nearby::sharing::proto::DataUsage::ONLINE_DATA_USAGE,
+          /*disable_wifi_hotspot=*/false,
+          [](absl::string_view, NearbyConnection*, Status) {});
+
+  EXPECT_CALL(
+      mock_event_logger_,
+      Log(Matcher<const SharingLog&>(AllOf(
+          HasCategory(EventCategory::SENDING_EVENT),
+          HasEventType(EventType::ESTABLISH_CONNECTION),
+          ProtoField<"establish_connection", "session_id">(1234),
+          ProtoField<"establish_connection", "status">(
+              EstablishConnectionStatus::CONNECTION_STATUS_FAILURE),
+          ProtoField<"establish_connection", "transfer_position">(2),
+          ProtoField<"establish_connection", "concurrent_connections">(3)))));
+  EXPECT_CALL(transfer_metadata_callback_,
+              Call(_, AllOf(HasStatus(TransferMetadata::Status::kTimedOut),
+                            IsFinalStatus())));
+  EXPECT_THAT(OnConnectResult(/*connection=*/nullptr, Status::kTimeout),
+              IsFalse());
 }
 
 }  // namespace

@@ -98,6 +98,10 @@ class OutgoingTargetsManager {
 
   std::vector<std::string> GetBindingIds(int64_t share_target_id);
 
+  // Returns the number of active outgoing transfer sessions (excluding pairing
+  // sessions).
+  int GetActiveTransferSessionCount() const;
+
  private:
   // If an existing target matching either endpoint_id or share_target.device_id
   // is found, the existing share target id is returned.
