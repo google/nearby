@@ -634,9 +634,9 @@ TEST_P(P2pClusterPcpHandlerTestWithParam, CanUpdateAdvertisingOptions) {
             mediums_a.GetBluetoothClassic().TurnOffDiscoverability());
   if (enabled.bluetooth) {
     EXPECT_TRUE(mediums_a.GetBle().IsAdvertisingForLegacyDevice(service_id_));
+    // Turn discoverability back on
+    mediums_a.GetBluetoothClassic().TurnOnDiscoverability(service_id_);
   }
-  // Turn discoverability back on
-  mediums_a.GetBluetoothClassic().TurnOnDiscoverability(service_id_);
   AdvertisingOptions new_options{
       {
           Strategy::kP2pCluster,
@@ -2984,6 +2984,89 @@ TEST_F(P2pClusterPcpHandlerTest,
                               no_medium_options),
             Status{Status::kError});
   EXPECT_FALSE(recorder_b.WasLost(kEndpointId));
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       UpdateAdvertisingOptionsFailsWhenNotAdvertisingOrServiceIdMismatch) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  TestPeer peer_a;
+  AdvertisingOptions options{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.wifi_lan = true}},
+  };
+  EXPECT_EQ(peer_a.handler.UpdateAdvertisingOptions(&client_a_, service_id_,
+                                                    options),
+            Status{Status::kOutOfOrderApiCall});
+
+  ASSERT_EQ(peer_a.handler.StartAdvertising(
+                &client_a_, service_id_, options,
+                {.endpoint_info = ByteArray("endpoint_info")}),
+            Status{Status::kSuccess});
+  absl::Cleanup stop_a = [&peer_a, this]() {
+    peer_a.handler.StopAdvertising(&client_a_);
+  };
+
+  EXPECT_EQ(peer_a.handler.UpdateAdvertisingOptions(
+                &client_a_, "different_service_id", options),
+            Status{Status::kOutOfOrderApiCall});
+}
+
+TEST_F(P2pClusterPcpHandlerTest,
+       UpdateAdvertisingOptionsReturnsMediumSpecificErrorStatusAndPrecedence) {
+  env_.Start();
+  absl::Cleanup stop_env = [this]() { env_.Stop(); };
+
+  TestPeer peer_a;
+  // Endpoint info > 17 bytes causes fast BLE advertisement creation to fail.
+  ByteArray long_endpoint_info("endpoint_info_exceeding_fast_ble_limit");
+  AdvertisingOptions wifi_lan_only{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.wifi_lan = true}},
+  };
+  ASSERT_EQ(peer_a.handler.StartAdvertising(
+                &client_a_, service_id_, wifi_lan_only,
+                {.endpoint_info = long_endpoint_info}),
+            Status{Status::kSuccess});
+  absl::Cleanup stop_a = [&peer_a, this]() {
+    peer_a.handler.StopAdvertising(&client_a_);
+  };
+
+  // BLE-only failure returns Status::kBleError.
+  AdvertisingOptions add_fast_ble{
+      {Strategy::kP2pCluster,
+       BooleanMediumSelector{.ble = true, .wifi_lan = true}},
+  };
+  add_fast_ble.fast_advertisement_service_uuid = "\xf3\xfe";
+  EXPECT_EQ(peer_a.handler.UpdateAdvertisingOptions(&client_a_, service_id_,
+                                                    add_fast_ble),
+            Status{Status::kBleError});
+
+  // Bluetooth Classic failure returns Status::kBluetoothError.
+  ASSERT_TRUE(peer_a.mediums.GetBluetoothClassic()
+                  .TurnOnDiscoverability("existing_device")
+                  .has_value());
+  absl::Cleanup turn_off_bt = [&peer_a]() {
+    peer_a.mediums.GetBluetoothClassic().TurnOffDiscoverability();
+  };
+  AdvertisingOptions add_bt{
+      {Strategy::kP2pCluster,
+       BooleanMediumSelector{.bluetooth = true, .wifi_lan = true}},
+  };
+  EXPECT_EQ(
+      peer_a.handler.UpdateAdvertisingOptions(&client_a_, service_id_, add_bt),
+      Status{Status::kBluetoothError});
+
+  // Combined Bluetooth Classic + BLE failure preserves Status::kBluetoothError
+  // over Status::kBleError.
+  AdvertisingOptions add_bt_and_fast_ble{
+      {Strategy::kP2pCluster, BooleanMediumSelector{.bluetooth = true,
+                                                    .ble = true,
+                                                    .wifi_lan = true}},
+  };
+  add_bt_and_fast_ble.fast_advertisement_service_uuid = "\xf3\xfe";
+  EXPECT_EQ(peer_a.handler.UpdateAdvertisingOptions(&client_a_, service_id_,
+                                                    add_bt_and_fast_ble),
+            Status{Status::kBluetoothError});
 }
 
 }  // namespace

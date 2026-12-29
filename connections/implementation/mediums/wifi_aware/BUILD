@@ -35,6 +35,7 @@ cc_library(
     hdrs = ["wifi_aware_interface.h"],
     visibility = ["//visibility:private"],
     deps = [
+        "//connections:core_types",
         "//connections/implementation:bwu_handler",
         "//connections/implementation:endpoint_channel",
         "//connections/implementation:pcp_medium",

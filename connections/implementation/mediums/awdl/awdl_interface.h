@@ -22,6 +22,7 @@
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/pcp_medium.h"
+#include "connections/status.h"
 #include "internal/platform/awdl.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -51,6 +52,8 @@ class AwdlInterface : public PcpMedium {
   location::nearby::proto::connections::Medium GetMedium() const override {
     return location::nearby::proto::connections::Medium::AWDL;
   }
+
+  Status GetErrorStatus() const override { return {Status::kWifiLanError}; }
 
   virtual bool IsAvailable() const = 0;
 

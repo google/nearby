@@ -43,6 +43,7 @@
 #include "connections/implementation/pcp_medium.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/power_level.h"
+#include "connections/status.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/borrowable.h"
@@ -95,6 +96,10 @@ class Ble final : public PcpMedium {
   location::nearby::proto::connections::Medium GetMedium() const override {
     return location::nearby::proto::connections::Medium::BLE;
   }
+
+  Status GetErrorStatus() const override { return {Status::kBleError}; }
+
+  bool SupportsLowPowerAdvertising() const override { return true; }
 
   // Returns true, if BLE communications are supported by a platform.
   bool IsAvailable() const ABSL_LOCKS_EXCLUDED(mutex_);

@@ -410,7 +410,6 @@ cc_library(
         "//internal/platform:thread_timer",
         "//internal/platform:types",
         "//internal/platform/implementation:comm",
-        "//internal/platform/implementation:platform",
         "//internal/platform/implementation:types",
         "//internal/platform/implementation:wifi_utils",
         "//proto:connections_enums_cc_proto",

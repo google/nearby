@@ -23,6 +23,7 @@
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/pcp_medium.h"
+#include "connections/status.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -47,6 +48,8 @@ class WifiAwareInterface : public PcpMedium {
   location::nearby::proto::connections::Medium GetMedium() const override {
     return location::nearby::proto::connections::Medium::WIFI_AWARE_R4;
   }
+
+  Status GetErrorStatus() const override { return {Status::kWifiAwareError}; }
 
   virtual bool IsAvailable() const = 0;
 

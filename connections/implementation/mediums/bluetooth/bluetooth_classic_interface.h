@@ -24,6 +24,7 @@
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/pcp_medium.h"
+#include "connections/status.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
 #include "internal/platform/cancellation_flag.h"
@@ -63,6 +64,8 @@ class BluetoothClassicInterface : public PcpMedium {
   location::nearby::proto::connections::Medium GetMedium() const override {
     return location::nearby::proto::connections::Medium::BLUETOOTH;
   }
+
+  Status GetErrorStatus() const override { return {Status::kBluetoothError}; }
 
   virtual bool IsAvailable() const = 0;
 

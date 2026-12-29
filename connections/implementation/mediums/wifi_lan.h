@@ -29,6 +29,7 @@
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/pcp_medium.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/status.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
@@ -55,6 +56,8 @@ class WifiLan : public PcpMedium {
   location::nearby::proto::connections::Medium GetMedium() const override {
     return location::nearby::proto::connections::Medium::WIFI_LAN;
   }
+
+  Status GetErrorStatus() const override { return {Status::kWifiLanError}; }
 
   // Returns true, if WifiLan communications are supported by a platform.
   bool IsAvailable() const ABSL_LOCKS_EXCLUDED(mutex_);

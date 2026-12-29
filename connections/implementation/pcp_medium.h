@@ -31,9 +31,16 @@ class PcpMedium {
 
   virtual location::nearby::proto::connections::Medium GetMedium() const = 0;
 
+  // Returns the medium-specific Status code to report on PCP operation errors.
+  virtual Status GetErrorStatus() const { return {Status::kError}; }
+
   // Returns whether this medium is enabled for PCP operations (advertising,
   // discovery, and listening) according to feature flags.
   virtual bool IsPcpEnabled() const { return true; }
+
+  // Returns whether this medium supports advertising when `low_power` is set
+  // in AdvertisingOptions.
+  virtual bool SupportsLowPowerAdvertising() const { return false; }
 
   // Starts listening for incoming connections and advertising on this medium
   // for `client`. `client` must remain alive until StopPcpAdvertising()
