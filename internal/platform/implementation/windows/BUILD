@@ -286,25 +286,57 @@ cc_library(
 )
 
 cc_library(
+    name = "ble_socket",
+    srcs = [
+        "ble_socket.cc",
+    ],
+    hdrs = [
+        "ble_socket.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//connections/implementation/flags:connections_flags",
+        "//connections/implementation/mediums:utils",
+        "//connections/implementation/mediums/ble:ble_packet",
+        "//internal/flags:nearby_flags",
+        "//internal/platform:base",
+        "//internal/platform:logging",
+        "//internal/platform:types",
+        "//internal/platform/implementation:comm",
+        "//internal/weave",
+        "//internal/weave/sockets",
+        "//proto/mediums:ble_frames_cc_proto",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/memory",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+cc_library(
     name = "ble",
     srcs = [
         "ble.cc",
         "ble_gatt_client.cc",
         "ble_gatt_server.cc",
         "ble_server_socket.cc",
-        "ble_socket.cc",
     ],
     hdrs = [
         "ble.h",
         "ble_gatt_client.h",
         "ble_gatt_server.h",
         "ble_server_socket.h",
-        "ble_socket.h",
     ],
     copts = ["-D_WIN32_WINNT=_WIN32_WINNT_WIN10 -DWINVER=_WIN32_WINNT_WIN10"],
     tags = ["windows"],
     visibility = ["//visibility:private"],
     deps = [
+        ":ble_socket",
         ":bluetooth_adapter",
         ":utils",
         "//connections/implementation/mediums:utils",
@@ -849,6 +881,7 @@ cc_test(
         ":wifi_direct",
         ":wifi_hotspot",
         ":wifi_medium",
+        ":windows",  # build_cleaner: keep
         "//internal/base:file_path",
         "//internal/base:files",
         "//internal/flags:nearby_flags",
@@ -869,6 +902,34 @@ cc_test(
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "ble_socket_test",
+    size = "small",
+    timeout = "short",
+    srcs = [
+        "ble_socket_test.cc",
+    ],
+    deps = [
+        ":ble_socket",
+        "//connections/implementation/flags:connections_flags",
+        "//connections/implementation/mediums:utils",
+        "//connections/implementation/mediums/ble:ble_packet",
+        "//internal/flags:nearby_flags",
+        "//internal/platform:base",
+        "//internal/platform:types",
+        "//internal/platform/implementation:platform_impl",  # build_cleaner: keep
+        "//internal/weave",
+        "//proto/mediums:ble_frames_cc_proto",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@com_github_protobuf_matchers//protobuf-matchers",
+        "@googletest//:gtest_main",
     ],
 )
 

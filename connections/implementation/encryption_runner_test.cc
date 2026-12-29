@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "securegcm/ukey2_handshake.h"
 #include "gtest/gtest.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/string_view.h"
@@ -35,7 +36,6 @@
 #include "internal/platform/output_stream.h"
 #include "internal/platform/pipe.h"
 #include "proto/connections_enums.pb.h"
-#include "third_party/ukey2/src/main/cpp/include/securegcm/ukey2_handshake.h"
 
 namespace nearby::connections {
 namespace {

@@ -660,18 +660,10 @@ std::unique_ptr<api::ble::BleSocket> BleMedium::Connect(
     return nullptr;
   }
 
-  auto ble_socket = std::make_unique<windows::BleSocket>();
-
-  nearby::CancellationFlagListener cancellation_flag_listener(
-      cancellation_flag, [socket = ble_socket.get()]() { socket->Close(); });
-
-  if (!ble_socket->Connect()) {
-    LOG(INFO) << __func__
-              << ": BLE socket connection failed. service_id=" << service_id;
-    return nullptr;
-  }
-
-  return ble_socket;
+  LOG(INFO) << __func__
+            << ": BLE socket connection not implemented. service_id="
+            << service_id;
+  return nullptr;
 }
 
 bool BleMedium::IsExtendedAdvertisementsAvailable() {

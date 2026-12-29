@@ -42,11 +42,11 @@ std::unique_ptr<api::ble::BleSocket> BleServerSocket::Accept() {
   }
   if (closed_) return nullptr;
 
-  BleSocket ble_socket = pending_sockets_.front();
+  std::unique_ptr<BleSocket> ble_socket = std::move(pending_sockets_.front());
   pending_sockets_.pop_front();
 
   LOG(INFO) << __func__ << ": Accepted a remote connection.";
-  return std::make_unique<BleSocket>(ble_socket);
+  return ble_socket;
 }
 
 Exception BleServerSocket::Close() {

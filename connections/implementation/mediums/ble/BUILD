@@ -53,12 +53,33 @@ cc_library(
 )
 
 cc_library(
+    name = "ble_packet",
+    srcs = ["ble_packet.cc"],
+    hdrs = ["ble_packet.h"],
+    visibility = [
+        "//connections/implementation:__subpackages__",
+        "//internal/platform/implementation/windows:__pkg__",
+    ],
+    deps = [
+        "//internal/platform:base",
+        "//internal/platform:logging",
+        "//internal/platform:util",
+        "//proto/mediums:ble_frames_cc_proto",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "ble_socket",
     srcs = ["ble_socket.cc"],
     hdrs = ["ble_socket.h"],
     visibility = ["//connections/implementation:__subpackages__"],
     deps = [
         ":ble",
+        ":ble_packet",
         "//connections/implementation/flags:connections_flags",
         "//internal/flags:nearby_flags",
         "//internal/platform:base",
@@ -79,6 +100,7 @@ cc_test(
     srcs = ["ble_socket_test.cc"],
     deps = [
         ":ble",
+        ":ble_packet",
         ":ble_socket",
         "//connections/implementation/flags:connections_flags",
         "//internal/flags:nearby_flags",
@@ -101,7 +123,6 @@ cc_library(
         "advertisement_read_result.cc",
         "ble_advertisement.cc",
         "ble_l2cap_packet.cc",
-        "ble_packet.cc",
         "ble_utils.cc",
         "discovered_peripheral_tracker.cc",
         "instant_on_lost_advertisement.cc",
@@ -111,7 +132,6 @@ cc_library(
         "advertisement_read_result.h",
         "ble_advertisement.h",
         "ble_l2cap_packet.h",
-        "ble_packet.h",
         "ble_utils.h",
         "discovered_peripheral_callback.h",
         "discovered_peripheral_tracker.h",
@@ -124,6 +144,7 @@ cc_library(
     ],
     deps = [
         ":ble_advertisement_header",
+        ":ble_packet",
         ":bloom_filter",
         "//connections/implementation:ble_advertisement",
         "//connections/implementation:types",
@@ -173,6 +194,7 @@ cc_test(
     deps = [
         ":ble",
         ":ble_advertisement_header",
+        ":ble_packet",
         ":bloom_filter",
         "//connections/implementation:types",
         "//connections/implementation/mediums:utils",

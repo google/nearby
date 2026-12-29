@@ -26,7 +26,9 @@ cc_library(
         "initial_data_provider.h",
         "server_socket.h",
     ],
-    visibility = ["//visibility:private"],
+    visibility = [
+        "//internal/platform/implementation/windows:__pkg__",
+    ],
     deps = [
         "//internal/platform:logging",
         "//internal/platform:types",
@@ -49,6 +51,8 @@ cc_test(
         "//internal/platform:base",
         "//internal/platform:logging",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
+        "//internal/weave",
+        "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
