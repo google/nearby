@@ -64,10 +64,10 @@ typedef void (^GNCStopAdvertisingCompletionHandler)(NSError *_Nullable error);
 /**
  * Initializes the GATT server.
  *
- * @param peripheralManager The peripheral manager to use.
+ * @param peripheralManager The shared peripheral manager to use.
  * @param queue The queue to use for delegate callbacks and internal operations.
  */
-- (instancetype)initWithPeripheralManager:(nullable id<GNCPeripheralManager>)peripheralManager
+- (instancetype)initWithPeripheralManager:(id<GNCPeripheralManager>)peripheralManager
                                     queue:(nullable dispatch_queue_t)queue;
 
 - (instancetype)init NS_UNAVAILABLE;

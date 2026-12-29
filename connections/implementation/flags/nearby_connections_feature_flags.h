@@ -31,8 +31,7 @@ namespace nearby_connections_feature {
 // The timeout in millis to report peripheral device lost.
 constexpr auto kBlePeripheralLostTimeoutMillis =
     flags::Flag<int64_t>(kConfigPackage, "45411439", 12000);
-// Synchronize GNCNWFrameworkSocket close with active read and write
-// operations.
+// Synchronize GNCNWFrameworkSocket close with active read and write operations.
 constexpr auto kCloseNwFrameworkSocketSafely =
     flags::Flag<bool>(kConfigPackage, "45868912", false);
 // Restricts outgoing connection attempt deduplication to UPGRADE attempts so
@@ -79,10 +78,6 @@ constexpr auto kEnableNearbyConnectionsPreferences =
 // Enable/Disable safe-to-disconnect feature.
 constexpr auto kEnableSafeToDisconnect =
     flags::Flag<bool>(kConfigPackage, "45425789", false);
-// Enable/Disable usage of shared CBPeripheralManager for GATT and L2CAP
-// servers.
-constexpr auto kEnableSharedPeripheralManager =
-    flags::Flag<bool>(kConfigPackage, "45770787", false);
 // Enable/Disable single copy read/write for input/output buffers.
 constexpr auto kEnableSingleCopy =
     flags::Flag<bool>(kConfigPackage, "45782646", true);
@@ -122,8 +117,8 @@ constexpr auto kFixStaleAndListenOnlyConnectionRequests =
 // unavailable in UpdateAdvertisingOptionsImpl (b/574971059).
 constexpr auto kFixWifiLanServiceInfoSerialization =
     flags::Flag<bool>(kConfigPackage, "45871083", true);
-// Guard GNCNWFrameworkSocket read condition wait with a boolean predicate and
-// treat zero-byte complete reads as clean EOF.
+// Guard GNCNWFrameworkSocket read NSCondition waits with a completion
+// predicate.
 constexpr auto kGuardNwFrameworkSocketReadCondition =
     flags::Flag<bool>(kConfigPackage, "45868922", false);
 // Default max transmit packet size for medium.

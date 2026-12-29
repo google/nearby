@@ -207,7 +207,7 @@ static NSError *AlreadyScanningError() {
     _centralManager = centralManager;
     _centralManager.centralDelegate = self;
     _peripheralManager = peripheralManager;
-    if (GNCFeatureFlags.sharedPeripheralManagerEnabled && _peripheralManager) {
+    if (_peripheralManager) {
       _multiplexer = [[GNCPeripheralManagerMultiplexer alloc] initWithCallbackQueue:_queue];
       _peripheralManager.peripheralDelegate = _multiplexer;
     }
@@ -279,15 +279,9 @@ static NSError *AlreadyScanningError() {
            completionHandler:(nullable GNCStartAdvertisingCompletionHandler)completionHandler {
   dispatch_async(_queue, ^{
     if (!_server) {
-      if (GNCFeatureFlags.sharedPeripheralManagerEnabled) {
-        _server = [[GNCBLEGATTServer alloc] initWithPeripheralManager:_peripheralManager
-                                                                queue:_queue];
-        [_multiplexer addListener:_server];
-      } else {
-        // In legacy mode, we pass nil (or a separate manager) and do NOT add to multiplexer.
-        // GNCBLEGATTServer will create its own internal manager.
-        _server = [[GNCBLEGATTServer alloc] initWithPeripheralManager:nil queue:nil];
-      }
+      _server = [[GNCBLEGATTServer alloc] initWithPeripheralManager:_peripheralManager
+                                                              queue:_queue];
+      [_multiplexer addListener:_server];
     }
     [_server startAdvertisingData:serviceData completionHandler:completionHandler];
   });
@@ -361,13 +355,9 @@ static NSError *AlreadyScanningError() {
     (nullable GNCGATTServerCompletionHandler)completionHandler {
   dispatch_async(_queue, ^{
     if (!_server) {
-      if (GNCFeatureFlags.sharedPeripheralManagerEnabled) {
-        _server = [[GNCBLEGATTServer alloc] initWithPeripheralManager:_peripheralManager
-                                                                queue:_queue];
-        [_multiplexer addListener:_server];
-      } else {
-        _server = [[GNCBLEGATTServer alloc] initWithPeripheralManager:nil queue:nil];
-      }
+      _server = [[GNCBLEGATTServer alloc] initWithPeripheralManager:_peripheralManager
+                                                              queue:_queue];
+      [_multiplexer addListener:_server];
     }
     if (completionHandler) {
       completionHandler(_server, nil);
@@ -469,21 +459,12 @@ static NSError *AlreadyScanningError() {
                                            (nullable id<GNCPeripheralManager>)peripheralManager {
   dispatch_async(_queue, ^{
     if (!_l2capServer) {
-      if (GNCFeatureFlags.sharedPeripheralManagerEnabled) {
-        _l2capServer = [[GNCBLEL2CAPServer alloc]
-            initWithPeripheralManager:peripheralManager ?: _peripheralManager
-                                queue:peripheralManager ? dispatch_get_main_queue() : _queue];
-        // Only add to multiplexer if we are using the internal shared manager.
-        // If a specific manager was passed in (e.g. for testing?), we might still need logic here.
-        // But typically `peripheralManager` is nil in prod.
-        if (peripheralManager == nil || peripheralManager == _peripheralManager) {
-          [_multiplexer addListener:_l2capServer];
-        }
-      } else {
-        // Legacy mode
-        _l2capServer = [[GNCBLEL2CAPServer alloc]
-            initWithPeripheralManager:peripheralManager  // Likely nil, so Server creates new one
-                                queue:peripheralManager ? dispatch_get_main_queue() : nil];
+      _l2capServer = [[GNCBLEL2CAPServer alloc]
+          initWithPeripheralManager:peripheralManager ?: _peripheralManager
+                              queue:peripheralManager ? dispatch_get_main_queue() : _queue];
+      // Only add to multiplexer if we are using the internal shared manager.
+      if (peripheralManager == nil || peripheralManager == _peripheralManager) {
+        [_multiplexer addListener:_l2capServer];
       }
     }
     [_l2capServer

@@ -59,7 +59,7 @@ static const int kMaxAdvertisementLengthOnIOS = 23;
   NSDictionary<NSString *, id> *_advertisementData;
 }
 
-- (instancetype)initWithPeripheralManager:(nullable id<GNCPeripheralManager>)peripheralManager
+- (instancetype)initWithPeripheralManager:(id<GNCPeripheralManager>)peripheralManager
                                     queue:(nullable dispatch_queue_t)queue {
   self = [super init];
   if (self) {
@@ -69,27 +69,13 @@ static const int kMaxAdvertisementLengthOnIOS = 23;
     _characteristicValues = [[NSMutableDictionary alloc] init];
     _advertisementData = nil;
 
-    if (GNCFeatureFlags.sharedPeripheralManagerEnabled) {
-      if (!peripheralManager) {
-        // In shared mode, the peripheral manager must be injected.
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Peripheral manager cannot be nil when shared manager is enabled."];
-      }
-      _peripheralManager = peripheralManager;
-      // In shared mode, do NOT set the delegate. The Multiplexer handles callbacks.
-    } else {
-      // Legacy mode: Create a new manager if one isn't provided.
-      if (!peripheralManager) {
-        peripheralManager = [[CBPeripheralManager alloc]
-            initWithDelegate:nil
-                       queue:_queue
-                     options:@{CBPeripheralManagerOptionShowPowerAlertKey : @NO}];
-      }
-      _peripheralManager = peripheralManager;
-      // In legacy mode, we own the manager (or use the injected one as if we own it) and set the
-      // delegate.
-      _peripheralManager.peripheralDelegate = self;
+    if (!peripheralManager) {
+      // The shared peripheral manager must be injected.
+      [NSException raise:NSInvalidArgumentException
+                  format:@"Peripheral manager cannot be nil."];
     }
+    _peripheralManager = peripheralManager;
+    // Do NOT set the delegate. The Multiplexer handles callbacks.
   }
   return self;
 }

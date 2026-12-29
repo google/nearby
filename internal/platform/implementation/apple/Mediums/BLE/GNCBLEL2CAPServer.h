@@ -52,11 +52,10 @@ typedef void (^GNCOpenL2CAPServerChannelOpendCompletionHandler)(GNCBLEL2CAPStrea
 /**
  * Initializes the L2CAP server.
  *
- * @param peripheralManager The peripheral manager to use. If @c nil, a default peripheral manager
- * will be used.
+ * @param peripheralManager The shared peripheral manager to use.
  * @param queue The queue to use. If @c nil, then by default it will be DISPATCH_QUEUE_SERIAL.
  */
-- (instancetype)initWithPeripheralManager:(nullable id<GNCPeripheralManager>)peripheralManager
+- (instancetype)initWithPeripheralManager:(id<GNCPeripheralManager>)peripheralManager
                                     queue:(nullable dispatch_queue_t)queue;
 
 - (instancetype)init NS_UNAVAILABLE;

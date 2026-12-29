@@ -17,7 +17,6 @@
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <Foundation/Foundation.h>
 
-#import "internal/platform/implementation/apple/Flags/GNCFeatureFlags.h"
 #import "internal/platform/implementation/apple/Log/GNCLogger.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEError.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEL2CAPStream.h"
@@ -44,26 +43,18 @@ static char *const kGNCBLEL2CAPServerQueueLabel = "com.google.nearby.GNCBLEL2CAP
   BOOL _alreadyStartedWhenPeripheralPoweredOff;
 }
 
-- (instancetype)initWithPeripheralManager:(nullable id<GNCPeripheralManager>)peripheralManager
+- (instancetype)initWithPeripheralManager:(id<GNCPeripheralManager>)peripheralManager
                                     queue:(nullable dispatch_queue_t)queue {
   self = [super init];
   if (self) {
     _queue = queue ?: dispatch_queue_create(kGNCBLEL2CAPServerQueueLabel, DISPATCH_QUEUE_SERIAL);
-    if (GNCFeatureFlags.sharedPeripheralManagerEnabled) {
-      if (!peripheralManager) {
-        // In shared mode, the peripheral manager must be injected.
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Peripheral manager cannot be nil when shared manager is enabled."];
-      }
-      _peripheralManager = peripheralManager;
-      // In shared mode, do NOT set the delegate. The Multiplexer handles callbacks.
-    } else {
-      if (peripheralManager) {
-        _peripheralManager = peripheralManager;
-        // Set for @c GNCPeripheralManager to be able to forward callbacks.
-        _peripheralManager.peripheralDelegate = self;
-      }
+    if (!peripheralManager) {
+      // The shared peripheral manager must be injected.
+      [NSException raise:NSInvalidArgumentException
+                  format:@"Peripheral manager cannot be nil."];
     }
+    _peripheralManager = peripheralManager;
+    // Do NOT set the delegate. The Multiplexer handles callbacks.
   }
   return self;
 }
@@ -75,36 +66,18 @@ static char *const kGNCBLEL2CAPServerQueueLabel = "com.google.nearby.GNCBLEL2CAP
                                         channelOpenedCompletionHandler {
   _psmPublishedCompletionHandler = [psmPublishedCompletionHandler copy];
   _channelOpenedCompletionHandler = [channelOpenedCompletionHandler copy];
-  if (GNCFeatureFlags.sharedPeripheralManagerEnabled) {
-    if (!_queue) {
-      if (_psmPublishedCompletionHandler) {
-        _psmPublishedCompletionHandler(0,
-                                       [NSError errorWithDomain:GNCBLEErrorDomain
-                                                           code:GNCBLEErrorL2CAPListeningOnQueueNil
-                                                       userInfo:nil]);
-      }
-      return;
+  if (!_queue) {
+    if (_psmPublishedCompletionHandler) {
+      _psmPublishedCompletionHandler(0,
+                                     [NSError errorWithDomain:GNCBLEErrorDomain
+                                                         code:GNCBLEErrorL2CAPListeningOnQueueNil
+                                                     userInfo:nil]);
     }
-    if (!_peripheralManager) {
-      GNCLoggerError(@"[NEARBY] Peripheral manager must not be nil.");
-      return;
-    }
-  } else {
-    if (!_queue) {
-      _psmPublishedCompletionHandler(0, [NSError errorWithDomain:GNCBLEErrorDomain
-                                                            code:GNCBLEErrorL2CAPListeningOnQueueNil
-                                                        userInfo:nil]);
-      return;
-    }
-    if (!_peripheralManager) {
-      // Lazy initialization to avoid system dialog on app startup before pairing.
-      _peripheralManager = [[CBPeripheralManager alloc] initWithDelegate:nil
-                                                                   queue:_queue
-                                                                 options:nil];
-
-      // Set for @c GNCPeripheralManager to be able to forward callbacks.
-      _peripheralManager.peripheralDelegate = self;
-    }
+    return;
+  }
+  if (!_peripheralManager) {
+    GNCLoggerError(@"[NEARBY] Peripheral manager must not be nil.");
+    return;
   }
 
   if (_PSM > 0) {
@@ -246,8 +219,6 @@ static char *const kGNCBLEL2CAPServerQueueLabel = "com.google.nearby.GNCBLEL2CAP
   if (_PSM > 0) {
     [_peripheralManager unpublishL2CAPChannel:_PSM];
   }
-  _peripheralManager.peripheralDelegate = nil;
-  _peripheralManager = nil;
 }
 
 - (void)closeL2CAPChannel {
