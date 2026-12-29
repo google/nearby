@@ -25,6 +25,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/implementation/bwu_handler.h"
@@ -154,6 +155,13 @@ class BwuManager : public EndpointManager::FrameProcessor {
     kSwitched,
   };
 
+  // Controls whether RunUpgradeFailedProtocol() reverts the endpoint's stored
+  // BWU medium after reporting UPGRADE_FAILURE.
+  enum class BwuMediumCleanup {
+    kRevert,
+    kPreserve,
+  };
+
   struct InProgressUpgrade {
     ClientProxy* client = nullptr;
     // True from replacing the channel with the paused upgraded channel in
@@ -197,6 +205,12 @@ class BwuManager : public EndpointManager::FrameProcessor {
     // Set while a bandwidth upgrade is in progress for this endpoint.
     std::optional<InProgressUpgrade> in_progress_upgrade;
     RetryState retry;
+    // True once InitiateBwuForEndpoint() has been called for this endpoint so
+    // BANDWIDTH_UPGRADE_RETRY does not start upgrades before a manual trigger.
+    bool tried_upgrade = false;
+    // True if a WIFI_LAN retry arrived while another upgrade or role switch was
+    // active, so WIFI_LAN is attempted once that operation settles.
+    bool pending_wifi_lan_retry = false;
   };
 
   static constexpr absl::Duration kReadClientIntroductionFrameTimeout =
@@ -287,14 +301,35 @@ class BwuManager : public EndpointManager::FrameProcessor {
   BwuHandler* GetHandlerForMedium(Medium medium) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
 
+  // Processes an incoming BANDWIDTH_UPGRADE_RETRY frame indicating WIFI_LAN
+  // became available on `endpoint_id`.
+  void OnBandwidthUpgradeRetryFrame(ClientProxy* client,
+                                    const std::string& endpoint_id)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+  // Returns true if replacing `existing_bwu_medium` for an endpoint is safe
+  // (either no BWU medium is set, multiple BWU mediums are enabled, or only one
+  // endpoint is connected).
+  bool CanReplaceExistingBwuMedium(Medium existing_bwu_medium) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+  // Reverts any existing BWU medium and initiates a WIFI_LAN upgrade for
+  // `endpoint_id` when WIFI_LAN is available and safe to switch to.
+  void StartWifiLanRetryUpgrade(ClientProxy* client,
+                                const std::string& endpoint_id,
+                                EndpointChannel* channel, Medium current_medium)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+
   void RunUpgradeProtocol(ClientProxy* client, const std::string& endpoint_id,
                           std::unique_ptr<EndpointChannel> new_channel,
                           bool enable_encryption)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
+  // Reports UPGRADE_FAILURE for `upgrade_path_info` to `endpoint_id`. Pass
+  // `kPreserve` when rejecting an incompatible path so an already active BWU
+  // medium is not torn down.
   void RunUpgradeFailedProtocol(
       ClientProxy* client, const std::string& endpoint_id,
       const location::nearby::connections::BandwidthUpgradeNegotiationFrame::
-          UpgradePathInfo& upgrade_path_info)
+          UpgradePathInfo& upgrade_path_info,
+      BwuMediumCleanup cleanup = BwuMediumCleanup::kRevert)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
   void ProcessBwuPathAvailableEvent(
       ClientProxy* client, const std::string& endpoint_id,
@@ -387,11 +422,16 @@ class BwuManager : public EndpointManager::FrameProcessor {
       ABSL_GUARDED_BY(serial_executor_);
   // Client IDs currently being torn down by CancelUpgradesForClient() (set on
   // Pass 1, erased on Pass 2 on `serial_executor_`), preventing trailing
-  // `bwu-init`, `bwu-on-incoming-frame`, or `bwu-on-endpoint-disconnect` tasks
-  // from re-enqueueing multi-hop retry chains or dereferencing a torn-down
-  // client.
+  // `bwu-init`, `bwu-on-incoming-frame`, `bwu-on-retry-frame`, or
+  // `bwu-on-endpoint-disconnect` tasks from re-enqueueing multi-hop retry
+  // chains or dereferencing a torn-down client.
   absl::flat_hash_set<int64_t> cancelled_client_ids_
       ABSL_GUARDED_BY(serial_executor_);
+  // Deduplicates queued `bwu-on-retry-frame` tasks per endpoint across reader
+  // threads before they execute on `serial_executor_`.
+  absl::Mutex retry_enqueue_mutex_;
+  absl::flat_hash_set<std::string> queued_wifi_lan_retries_
+      ABSL_GUARDED_BY(retry_enqueue_mutex_);
 
   // Whether the dynamic role switch feature is enabled.
   bool is_dynamic_role_switch_enabled_ = NearbyFlags::GetInstance().GetBoolFlag(

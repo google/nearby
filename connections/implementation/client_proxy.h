@@ -213,6 +213,10 @@ class ClientProxy final {
   // Returns all mediums eligible for upgrade.
   BooleanMediumSelector GetUpgradeMediums(const std::string& endpoint_id) const
       ABSL_LOCKS_EXCLUDED(mutex_);
+  // Updates mediums eligible for upgrade for this endpoint.
+  void SetUpgradeMediums(absl::string_view endpoint_id,
+                         const BooleanMediumSelector& upgrade_mediums)
+      ABSL_LOCKS_EXCLUDED(mutex_);
   // Returns if this endpoint support 5G for WIFI.
   bool Is5GHzSupported(const std::string& endpoint_id) const
       ABSL_LOCKS_EXCLUDED(mutex_);
