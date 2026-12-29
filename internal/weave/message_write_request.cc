@@ -34,18 +34,18 @@ bool MessageWriteRequest::IsFinished() const {
 }
 
 // max_packet_size is determined and checked at the socket level, so we only
-// need to make sure we're getting a valid packet size > 0. We will take
-// max_packet_size - 1 (due to the header) bytes from the message if available,
-// otherwise taking the remaining bytes in the message and completing the
-// request.
+// need to make sure we're getting a valid packet size >
+// Packet::kPacketHeaderLength. We will take max_packet_size - 1 (due to the
+// header) bytes from the message if available, otherwise taking the remaining
+// bytes in the message and completing the request.
 absl::StatusOr<Packet> MessageWriteRequest::NextPacket(int max_packet_size) {
   if (IsFinished()) {
     return absl::OutOfRangeError(
         "Message is finished sending, no more packets.");
   }
-  if (max_packet_size <= 0) {
+  if (max_packet_size <= Packet::kPacketHeaderLength) {
     return absl::InvalidArgumentError(
-        "max_packet_size must be greater than 0.");
+        "max_packet_size must be greater than packet header length.");
   }
   bool is_first = !IsStarted();
   int next_packet_len = std::min(max_packet_size - Packet::kPacketHeaderLength,
