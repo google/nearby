@@ -121,15 +121,15 @@ class IncomingPayloadManager {
 
   void StartTrackingPayload(
       Payload::Id payload_id,
-      std::unique_ptr<IncomingPendingPayload> pending_payload)
+      std::shared_ptr<IncomingPendingPayload> pending_payload)
       ABSL_LOCKS_EXCLUDED(mutex_);
   void StopTrackingPayload(Payload::Id payload_id) ABSL_LOCKS_EXCLUDED(mutex_);
-  void Remove(
+  std::shared_ptr<IncomingPendingPayload> Remove(
       absl::flat_hash_map<Payload::Id,
                           std::shared_ptr<IncomingPendingPayload>>::iterator it)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  // Creates an incoming payload and returns a handle to it.
+  // Creates an incoming payload and returns a non-null handle to it on success.
   // If `save_path` is empty, the payload will be saved to the default save
   // path set in `SetCustomSavePath()`.
   ErrorOr<std::shared_ptr<IncomingPendingPayload>> CreateIncomingPayload(
