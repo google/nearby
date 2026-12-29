@@ -81,7 +81,6 @@
 #include "internal/platform/pipe.h"
 #include "internal/platform/thread_checker.h"
 #include "proto/connections_enums.pb.h"
-#include "proto/connections_enums.proto.h"
 
 namespace nearby::connections {
 namespace {
@@ -657,24 +656,6 @@ class BasePcpHandlerTest
             .mediums = pcp_handler->GetMediumsFromSelector(new_options.allowed),
         }));
     pcp_handler->UpdateDiscoveryOptions(client, "service", new_options);
-  }
-
-  template <typename VerifyFn>
-  void RunStripAwdlFlagTest(bool enable_awdl, VerifyFn verify_fn) {
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableAwdl,
-        enable_awdl);
-    env_.Start();
-    ClientProxy client;
-    Mediums m;
-    EndpointChannelManager ecm;
-    EndpointManager em(&ecm);
-    BwuManager bwu(m, em, ecm, {}, {});
-    MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
-    verify_fn(&client, &pcp_handler);
-    pcp_handler.DisconnectFromEndpointManager();
-    bwu.Shutdown();
-    env_.Stop();
   }
 
   // Creates a pair of connected mock channels (channel_a <-> channel_b).
@@ -2146,38 +2127,6 @@ TEST_F(BasePcpHandlerTest, StripOutWifiHotspotMedium) {
       ::testing::UnorderedElementsAre(Medium::WIFI_HOTSPOT, Medium::BLUETOOTH));
   bwu.Shutdown();
   env_.Stop();
-}
-
-TEST_F(BasePcpHandlerTest, StartDiscoveryStripsAwdlWhenFlagDisabled) {
-  for (bool enable_awdl : {true, false}) {
-    RunStripAwdlFlagTest(
-        enable_awdl,
-        [this, enable_awdl](ClientProxy* client, MockPcpHandler* pcp_handler) {
-          DiscoveryOptions options{
-              {Strategy::kP2pCluster,
-               BooleanMediumSelector{.bluetooth = true, .awdl = true}},
-          };
-          StartDiscoveryWithOptions(client, pcp_handler, options);
-          EXPECT_EQ(client->GetDiscoveryOptions().allowed.awdl, enable_awdl);
-          EXPECT_TRUE(client->GetDiscoveryOptions().allowed.bluetooth);
-        });
-  }
-}
-
-TEST_F(BasePcpHandlerTest, StartAdvertisingStripsAwdlWhenFlagDisabled) {
-  for (bool enable_awdl : {true, false}) {
-    RunStripAwdlFlagTest(
-        enable_awdl,
-        [this, enable_awdl](ClientProxy* client, MockPcpHandler* pcp_handler) {
-          AdvertisingOptions options{
-              {Strategy::kP2pCluster,
-               BooleanMediumSelector{.bluetooth = true, .awdl = true}},
-          };
-          StartAdvertisingWithOptions(client, pcp_handler, options);
-          EXPECT_EQ(client->GetAdvertisingOptions().allowed.awdl, enable_awdl);
-          EXPECT_TRUE(client->GetAdvertisingOptions().allowed.bluetooth);
-        });
-  }
 }
 
 TEST_F(BasePcpHandlerTest, InjectEndpoint) {

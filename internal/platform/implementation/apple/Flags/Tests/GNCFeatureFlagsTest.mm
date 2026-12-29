@@ -45,8 +45,6 @@
       nearby::connections::config_package_nearby::nearby_connections_feature::kEnableWifiAware,
       false);
   nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableAwdl, false);
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
       nearby::connections::config_package_nearby::nearby_connections_feature::
           kSynchronizeNwFrameworkSocketWriteTimeout,
       false);
@@ -143,18 +141,6 @@
   nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
       nearby::connections::config_package_nearby::nearby_connections_feature::kEnableWifiAware, NO);
   XCTAssertFalse([GNCFeatureFlags wifiAwareEnabled]);
-}
-
-- (void)testAwdlEnabled_WhenFlagIsTrue {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
-  XCTAssertTrue([GNCFeatureFlags awdlEnabled]);
-}
-
-- (void)testAwdlEnabled_WhenFlagIsFalse {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableAwdl, false);
-  XCTAssertFalse([GNCFeatureFlags awdlEnabled]);
 }
 
 - (void)testSynchronizeNWFrameworkSocketWriteTimeoutEnabled_WhenFlagIsTrue {

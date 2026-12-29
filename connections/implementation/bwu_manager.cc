@@ -134,10 +134,7 @@ BwuManager::BwuManager(
         NearbyFlags::GetInstance().GetBoolFlag(
             config_package_nearby::nearby_connections_feature::
                 kEnableWifiHotspotClient);
-    if (NearbyFlags::GetInstance().GetBoolFlag(
-            config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
-      config_.allow_upgrade_to.awdl = true;
-    }
+    config_.allow_upgrade_to.awdl = true;
   }
   if (!handlers.empty()) {
     handlers_ = std::move(handlers);

@@ -185,9 +185,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
   WebRtcState web_rtc_state{WebRtcState::kUnconnectable};
 
   // AWDL
-  if (advertising_options.allowed.awdl &&
-      NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
+  if (advertising_options.allowed.awdl) {
     ErrorOr<Medium> awdl_result =
         StartAwdlAdvertising(client, service_id, local_endpoint_id,
                              local_endpoint_info, web_rtc_state);
@@ -371,11 +369,8 @@ Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
         client->GetAdvertisingServiceId());
   }
 
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
-    awdl_medium_.StopAdvertising(client->GetAdvertisingServiceId());
-    awdl_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
-  }
+  awdl_medium_.StopAdvertising(client->GetAdvertisingServiceId());
+  awdl_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
 
   return {Status::kSuccess};
 }
@@ -1157,9 +1152,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
 
   // Due to singleton, apple only allow start discovery once. So need to keep
   // the start discovery order of awdl before the wifi_lan.
-  if (discovery_options.allowed.awdl &&
-      NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
+  if (discovery_options.allowed.awdl) {
     ErrorOr<Medium> awdl_result = StartAwdlDiscovery(client, service_id);
     Medium awdl_medium = UNKNOWN_MEDIUM;
     if (awdl_result.has_value()) {
@@ -1275,10 +1268,7 @@ Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
               kEnableWifiAware)) {
     wifi_aware_medium_.StopDiscovery(client->GetDiscoveryServiceId());
   }
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl)) {
-    awdl_medium_.StopDiscovery(client->GetDiscoveryServiceId());
-  }
+  awdl_medium_.StopDiscovery(client->GetDiscoveryServiceId());
 
   if (bluetooth_classic_client_id_to_service_id_map_.contains(
           client->GetClientId())) {
@@ -1556,11 +1546,8 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
     mediums_->GetBle().StopAcceptingConnections(std::string(service_id));
   }
   // awdl
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
-      (NeedsToTurnOffAdvertisingMedium(AWDL, old_options,
-                                       advertising_options) ||
-       needs_restart)) {
+  if (NeedsToTurnOffAdvertisingMedium(AWDL, old_options, advertising_options) ||
+      needs_restart) {
     mediums_->GetAwdl().StopAdvertising(std::string(service_id));
     mediums_->GetAwdl().StopAcceptingConnections(std::string(service_id));
   }
@@ -1640,9 +1627,8 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
     }
   }
   // awdl
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
-      new_mediums.awdl && !advertising_options.low_power) {
+  if (awdl_medium_.IsAvailable() && new_mediums.awdl &&
+      !advertising_options.low_power) {
     if (old_mediums.awdl && !needs_restart) {
       restarted_mediums.push_back(AWDL);
       operation_result_with_mediums.push_back(
@@ -1806,10 +1792,8 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
     StartEndpointLostByMediumAlarms(client, BLUETOOTH);
   }
   // awdl
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
-      (NeedsToTurnOffDiscoveryMedium(AWDL, old_options, discovery_options) ||
-       needs_restart)) {
+  if (NeedsToTurnOffDiscoveryMedium(AWDL, old_options, discovery_options) ||
+      needs_restart) {
     mediums_->GetAwdl().StopDiscovery(std::string(service_id));
     StartEndpointLostByMediumAlarms(client, AWDL);
   }
@@ -1880,9 +1864,8 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
     }
   }
   // awdl (note: keep the awdl logic before the wifi lan logic)
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableAwdl) &&
-      new_mediums.awdl && !discovery_options.low_power) {
+  if (awdl_medium_.IsAvailable() && new_mediums.awdl &&
+      !discovery_options.low_power) {
     should_start_discovery = true;
     if (!needs_restart && old_mediums.awdl) {
       restarted_mediums.push_back(AWDL);

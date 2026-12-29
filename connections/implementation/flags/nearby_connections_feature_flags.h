@@ -31,8 +31,7 @@ namespace nearby_connections_feature {
 // The timeout in millis to report peripheral device lost.
 constexpr auto kBlePeripheralLostTimeoutMillis =
     flags::Flag<int64_t>(kConfigPackage, "45411439", 12000);
-// Synchronize GNCNWFrameworkSocket close with active read and write
-// operations.
+// Synchronize GNCNWFrameworkSocket close with active read and write operations.
 constexpr auto kCloseNwFrameworkSocketSafely =
     flags::Flag<bool>(kConfigPackage, "45868912", false);
 // Restricts outgoing connection attempt deduplication to UPGRADE attempts so
@@ -51,9 +50,6 @@ constexpr auto kDeleteIncompleteIncomingFile =
 // under enable_wifi_aware.
 constexpr auto kEnableAwarePcp =
     flags::Flag<bool>(kConfigPackage, "45856767", false);
-// Enable/Disable AWDL in Nearby connections SDK.
-constexpr auto kEnableAwdl =
-    flags::Flag<bool>(kConfigPackage, "45690762", false);
 // Disable/Enable BLE L2CAP in Nearby Connections SDK.
 constexpr auto kEnableBleL2cap =
     flags::Flag<bool>(kConfigPackage, "45685706", false);
@@ -122,8 +118,8 @@ constexpr auto kFixStaleAndListenOnlyConnectionRequests =
 // unavailable in UpdateAdvertisingOptionsImpl (b/574971059).
 constexpr auto kFixWifiLanServiceInfoSerialization =
     flags::Flag<bool>(kConfigPackage, "45871083", true);
-// Guard GNCNWFrameworkSocket read condition wait with a boolean predicate and
-// treat zero-byte complete reads as clean EOF.
+// Guard GNCNWFrameworkSocket read NSCondition waits with a completion
+// predicate.
 constexpr auto kGuardNwFrameworkSocketReadCondition =
     flags::Flag<bool>(kConfigPackage, "45868922", false);
 // Default max transmit packet size for medium.

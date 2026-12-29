@@ -104,8 +104,6 @@ class P2pPointToPointPcpHandlerTest
   void SetUp() override {
     LOG(INFO) << "SetUp: begin";
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kEnableWifiDirect,
         true);
     if (advertising_options_.allowed.ble) {

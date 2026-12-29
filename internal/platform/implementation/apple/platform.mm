@@ -173,7 +173,11 @@ std::unique_ptr<WifiAwareMedium> ImplementationPlatform::CreateWifiAwareMedium()
 #endif
 }
 std::unique_ptr<AwdlMedium> ImplementationPlatform::CreateAwdlMedium() {
+#if TARGET_OS_IOS
   return std::make_unique<apple::AwdlMedium>();
+#else
+  return nullptr;
+#endif
 }
 
 std::unique_ptr<WifiHotspotMedium> ImplementationPlatform::CreateWifiHotspotMedium() {

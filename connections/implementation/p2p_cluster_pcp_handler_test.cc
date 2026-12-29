@@ -111,8 +111,6 @@ class P2pClusterPcpHandlerTest : public testing::Test {
 
   void SetUp() override {
     LOG(INFO) << "SetUp: begin";
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
     SetBleExtendedAdvertisementsAvailable(false);
   }
 
@@ -456,8 +454,6 @@ class P2pClusterPcpHandlerTestWithParam
   void SetUp() override {
     LOG(INFO) << "SetUp: begin";
     env_.SetBleExtendedAdvertisementsAvailable(false);
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kEnableDct, true);
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
@@ -1769,8 +1765,6 @@ class P2pLostHandlerTest : public testing::Test{
  protected:
   void SetUp() override {
     LOG(INFO) << "SetUp: begin";
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
     env_.SetBleExtendedAdvertisementsAvailable(true);
   }
 

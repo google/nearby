@@ -1481,7 +1481,7 @@ TEST(ServiceControllerRouterCheckHpRealtekDeviceTest,
                                  /*web_rtc=*/true, /*wifi_lan=*/true,
                                  /*wifi_aware=*/false,
                                  /*wifi_hotspot=*/true, /*wifi_direct=*/true,
-                                 /*awdl=*/false, /*wifi_aware_r4=*/false));
+                                 /*awdl=*/true, /*wifi_aware_r4=*/false));
 }
 
 }  // namespace
