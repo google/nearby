@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
@@ -39,7 +41,9 @@
 #include "internal/platform/expected.h"
 #include "internal/platform/file.h"
 #include "internal/platform/input_stream.h"
+#include "internal/platform/logging.h"
 #include "internal/platform/pipe.h"
+#include "internal/platform/single_thread_executor.h"
 
 namespace nearby {
 namespace connections {
@@ -558,6 +562,77 @@ TEST_F(InternalPayloadFactoryTest,
 #endif  // !defined(NEARBY_CHROMIUM)
 }
 
+TEST_F(InternalPayloadFactoryTest,
+       CreateIncomingFilePayloadRejectsNegativeTotalSize) {
+  const std::string path = ::testing::TempDir();
+  for (int64_t bad_size :
+       {int64_t{-1}, std::numeric_limits<int64_t>::min()}) {
+    PayloadTransferFrame frame;
+    frame.set_packet_type(PayloadTransferFrame::DATA);
+    auto& header = *frame.mutable_payload_header();
+    header.set_type(PayloadTransferFrame::PayloadHeader::FILE);
+    header.set_id(12346);
+    header.set_total_size(bad_size);
+    const std::string file_name =
+        absl::StrCat("negative_total_size_", bad_size == -1 ? "m1" : "min");
+    header.set_file_name(file_name);
+
+    ErrorOr<std::unique_ptr<IncomingInternalPayload>> result =
+        CreateIncomingInternalPayload(frame, path);
+    EXPECT_TRUE(result.has_error());
+#if !defined(NEARBY_CHROMIUM)
+    EXPECT_FALSE(
+        Files::FileExists(FilePath(path).append(FilePath(file_name))));
+#endif  // !defined(NEARBY_CHROMIUM)
+  }
+}
+
+TEST_F(InternalPayloadFactoryTest,
+       IncomingFilePayloadWithZeroTotalSizeRejectsNonEmptyChunk) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kDeleteIncompleteIncomingFile,
+      true);
+  const std::string path = ::testing::TempDir();
+  PayloadTransferFrame frame;
+  frame.set_packet_type(PayloadTransferFrame::DATA);
+  auto& header = *frame.mutable_payload_header();
+  header.set_type(PayloadTransferFrame::PayloadHeader::FILE);
+  header.set_id(12347);
+  header.set_total_size(0);
+  header.set_file_name("zero_total_size_file");
+
+  ErrorOr<std::unique_ptr<IncomingInternalPayload>> result =
+      CreateIncomingInternalPayload(frame, path);
+  ASSERT_FALSE(result.has_error());
+  EXPECT_TRUE(result.value()->AttachNextChunk("a").Raised(Exception::kIo));
+#if !defined(NEARBY_CHROMIUM)
+  EXPECT_FALSE(
+      Files::FileExists(FilePath(path).append(FilePath(header.file_name()))));
+#endif  // !defined(NEARBY_CHROMIUM)
+}
+
+TEST_F(InternalPayloadFactoryTest,
+       IncomingFilePayloadWithLargeTotalSizeAcceptsChunk) {
+  const std::string path = ::testing::TempDir();
+  PayloadTransferFrame frame;
+  frame.set_packet_type(PayloadTransferFrame::DATA);
+  auto& header = *frame.mutable_payload_header();
+  header.set_type(PayloadTransferFrame::PayloadHeader::FILE);
+  header.set_id(12348);
+  header.set_total_size(int64_t{5} << 30);
+  header.set_file_name("large_total_size_file");
+
+  ErrorOr<std::unique_ptr<IncomingInternalPayload>> result =
+      CreateIncomingInternalPayload(frame, path);
+  ASSERT_FALSE(result.has_error());
+  EXPECT_TRUE(result.value()->AttachNextChunk("hello").Ok());
+  EXPECT_TRUE(result.value()->AttachNextChunk("").Ok());
+#if !defined(NEARBY_CHROMIUM)
+  Files::RemoveFile(FilePath(path).append(FilePath(header.file_name())));
+#endif  // !defined(NEARBY_CHROMIUM)
+}
+
 #if !defined(NEARBY_CHROMIUM)
 TEST_F(InternalPayloadFactoryTest,
        IncomingFilePayloadDeletesFileWhenClosedBeforeCompletion) {
@@ -739,6 +814,150 @@ TEST_F(InternalPayloadFactoryTest, CloseIsIdempotentForOutgoingFilePayload) {
   payload->Close();
   payload->Close();
 }
+
+#if !defined(NEARBY_CHROMIUM)
+constexpr absl::Duration kDefaultTimeout = absl::Seconds(5);
+
+class IncomingFilePayloadConcurrentCloseTest
+    : public InternalPayloadFactoryTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(IncomingFilePayloadConcurrentCloseTest,
+       ConcurrentAttachAndCloseIsSynchronized) {
+  const bool delete_incomplete_file = GetParam();
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kDeleteIncompleteIncomingFile,
+      delete_incomplete_file);
+  constexpr int kIterations = 100;
+  constexpr int kChunksPerIteration = 32;
+  const std::string chunk(64 * 1024, 'a');
+  const std::string temp_dir = ::testing::TempDir();
+  SingleThreadExecutor closer_executor;
+
+  for (int i = 0; i < kIterations; ++i) {
+    const std::string file_name =
+        absl::StrCat("concurrent_close_", delete_incomplete_file ? "del_" : "",
+                     i, ".bin");
+    PayloadTransferFrame frame;
+    frame.set_packet_type(PayloadTransferFrame::DATA);
+    auto& header = *frame.mutable_payload_header();
+    header.set_type(PayloadTransferFrame::PayloadHeader::FILE);
+    header.set_id(20000 + i);
+    header.set_total_size(int64_t{kChunksPerIteration} * chunk.size() * 2);
+    header.set_file_name(file_name);
+
+    ErrorOr<std::unique_ptr<IncomingInternalPayload>> result =
+        CreateIncomingInternalPayload(frame, temp_dir);
+    ASSERT_FALSE(result.has_error());
+    std::unique_ptr<IncomingInternalPayload> payload =
+        std::move(result.value());
+    ASSERT_NE(payload, nullptr);
+
+    // Close released InputFile immediately so only IncomingFileInternalPayload
+    // holds a file handle.
+    Payload released = payload->ReleasePayload();
+    if (released.AsFile() != nullptr) {
+      released.AsFile()->Close();
+    }
+
+    absl::Notification closer_ready;
+    absl::Notification start_close;
+    absl::Notification close_done;
+    CHECK(closer_executor.Execute("close-payload", [&]() {
+      closer_ready.Notify();
+      CHECK(start_close.WaitForNotificationWithTimeout(kDefaultTimeout));
+      payload->Close();
+      close_done.Notify();
+    }));
+    CHECK(closer_ready.WaitForNotificationWithTimeout(kDefaultTimeout));
+
+    start_close.Notify();
+    for (int k = 0; k < kChunksPerIteration; ++k) {
+      if (payload->AttachNextChunk(chunk).Raised()) {
+        break;
+      }
+    }
+    CHECK(close_done.WaitForNotificationWithTimeout(kDefaultTimeout));
+    // Subsequent calls after concurrent Close() must fail cleanly.
+    EXPECT_TRUE(payload->AttachNextChunk(chunk).Raised(Exception::kIo));
+    payload.reset();
+
+    FilePath file_path = FilePath(temp_dir).append(FilePath(file_name));
+    if (delete_incomplete_file) {
+      EXPECT_FALSE(Files::FileExists(file_path));
+    } else {
+      EXPECT_TRUE(Files::FileExists(file_path));
+      Files::RemoveFile(file_path);
+    }
+  }
+  closer_executor.Shutdown();
+}
+
+INSTANTIATE_TEST_SUITE_P(DeleteIncompleteFile,
+                         IncomingFilePayloadConcurrentCloseTest,
+                         ::testing::Bool());
+
+TEST_F(InternalPayloadFactoryTest,
+       IncomingFilePayloadConcurrentCompleteAndClose) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kDeleteIncompleteIncomingFile,
+      true);
+  constexpr int kIterations = 50;
+  const std::string temp_dir = ::testing::TempDir();
+  SingleThreadExecutor closer_executor;
+
+  for (int i = 0; i < kIterations; ++i) {
+    const std::string file_name =
+        absl::StrCat("concurrent_complete_", i, ".bin");
+    PayloadTransferFrame frame;
+    frame.set_packet_type(PayloadTransferFrame::DATA);
+    auto& header = *frame.mutable_payload_header();
+    header.set_type(PayloadTransferFrame::PayloadHeader::FILE);
+    header.set_id(21000 + i);
+    header.set_total_size(5);
+    header.set_file_name(file_name);
+
+    ErrorOr<std::unique_ptr<IncomingInternalPayload>> result =
+        CreateIncomingInternalPayload(frame, temp_dir);
+    ASSERT_FALSE(result.has_error());
+    std::unique_ptr<IncomingInternalPayload> payload =
+        std::move(result.value());
+    ASSERT_TRUE(payload->AttachNextChunk("12345").Ok());
+    Payload released = payload->ReleasePayload();
+    if (released.AsFile() != nullptr) {
+      released.AsFile()->Close();
+    }
+
+    absl::Notification closer_ready;
+    absl::Notification start_close;
+    absl::Notification close_done;
+    CHECK(closer_executor.Execute("close-payload", [&]() {
+      closer_ready.Notify();
+      CHECK(start_close.WaitForNotificationWithTimeout(kDefaultTimeout));
+      payload->Close();
+      close_done.Notify();
+    }));
+    CHECK(closer_ready.WaitForNotificationWithTimeout(kDefaultTimeout));
+
+    start_close.Notify();
+    Exception complete_result = payload->AttachNextChunk("");
+    CHECK(close_done.WaitForNotificationWithTimeout(kDefaultTimeout));
+    payload.reset();
+
+    FilePath file_path = FilePath(temp_dir).append(FilePath(file_name));
+    if (complete_result.Ok()) {
+      EXPECT_TRUE(Files::FileExists(file_path));
+      Files::RemoveFile(file_path);
+    } else {
+      EXPECT_TRUE(complete_result.Raised(Exception::kIo));
+      EXPECT_FALSE(Files::FileExists(file_path));
+    }
+  }
+  closer_executor.Shutdown();
+}
+#endif  // !defined(NEARBY_CHROMIUM)
 
 }  // namespace
 }  // namespace connections

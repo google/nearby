@@ -117,17 +117,33 @@ bool IncomingPayloadManager::CancelPayload(Payload::Id payload_id) {
 }
 
 void IncomingPayloadManager::CancelAllPayloads() {
-  absl::MutexLock lock(mutex_);
-  for (const auto& [payload_id, pending_payload] : pending_payloads_) {
+  std::vector<std::shared_ptr<IncomingPendingPayload>> payloads_to_cancel;
+  {
+    absl::MutexLock lock(mutex_);
+    payloads_to_cancel.reserve(pending_payloads_.size());
+    for (const auto& [payload_id, pending_payload] : pending_payloads_) {
+      payloads_to_cancel.push_back(pending_payload);
+    }
+  }
+  for (const auto& pending_payload : payloads_to_cancel) {
     pending_payload->MarkLocallyCanceledAndClose();
   }
 }
 
 void IncomingPayloadManager::StopTrackingAllPayloads() {
   NEARBY_DCHECK_ON_EXECUTOR(*status_update_executor_);
-  absl::MutexLock lock(mutex_);
-  for (auto it = pending_payloads_.begin(); it != pending_payloads_.end();) {
-    Remove(it++);
+  std::vector<std::shared_ptr<IncomingPendingPayload>> removed_payloads;
+  {
+    absl::MutexLock lock(mutex_);
+    removed_payloads.reserve(pending_payloads_.size());
+    for (auto it = pending_payloads_.begin(); it != pending_payloads_.end();) {
+      if (auto removed = Remove(it++)) {
+        removed_payloads.push_back(std::move(removed));
+      }
+    }
+  }
+  for (const auto& pending_payload : removed_payloads) {
+    pending_payload->Close();
   }
 }
 
@@ -143,9 +159,13 @@ void IncomingPayloadManager::OnEndpointDisconnect(
         ++it;
         continue;
       }
-      finished_payloads.push_back(it->second);
-      Remove(it++);
+      if (auto removed = Remove(it++)) {
+        finished_payloads.push_back(std::move(removed));
+      }
     }
+  }
+  for (const auto& pending_payload : finished_payloads) {
+    pending_payload->Close();
   }
   for (const auto& pending_payload : finished_payloads) {
     int64_t endpoint_offset = pending_payload->GetOffset();
@@ -168,29 +188,44 @@ void IncomingPayloadManager::OnEndpointDisconnect(
 
 void IncomingPayloadManager::StartTrackingPayload(
     Payload::Id payload_id,
-    std::unique_ptr<IncomingPendingPayload> pending_payload) {
-  absl::MutexLock lock(mutex_);
+    std::shared_ptr<IncomingPendingPayload> pending_payload) {
+  std::shared_ptr<IncomingPendingPayload> removed;
+  {
+    absl::MutexLock lock(mutex_);
 
-  // If the |payload_id| is being re-used, always prefer the newer payload.
-  Remove(pending_payloads_.find(payload_id));
-  VLOG(1) << "StartTrackingPayload: " << pending_payload->ToString();
-  pending_payloads_[payload_id] = std::move(pending_payload);
+    // If the |payload_id| is being re-used, always prefer the newer payload.
+    removed = Remove(pending_payloads_.find(payload_id));
+    VLOG(1) << "StartTrackingPayload: " << pending_payload->ToString();
+    pending_payloads_[payload_id] = std::move(pending_payload);
+  }
+  if (removed != nullptr) {
+    removed->Close();
+  }
 }
 
 void IncomingPayloadManager::StopTrackingPayload(Payload::Id payload_id) {
-  absl::MutexLock lock(mutex_);
-  VLOG(1) << "StopTrackingPayload " << payload_id;
-  Remove(pending_payloads_.find(payload_id));
+  std::shared_ptr<IncomingPendingPayload> removed;
+  {
+    absl::MutexLock lock(mutex_);
+    VLOG(1) << "StopTrackingPayload " << payload_id;
+    removed = Remove(pending_payloads_.find(payload_id));
+  }
+  if (removed != nullptr) {
+    removed->Close();
+  }
 }
 
-void IncomingPayloadManager::Remove(
+std::shared_ptr<IncomingPayloadManager::IncomingPendingPayload>
+IncomingPayloadManager::Remove(
     absl::flat_hash_map<Payload::Id,
                         std::shared_ptr<IncomingPendingPayload>>::iterator it) {
-  if (it != pending_payloads_.end()) {
-    VLOG(1) << "Removing payload: " << it->second->ToString();
-    it->second->Close();
-    pending_payloads_.erase(it);
+  if (it == pending_payloads_.end()) {
+    return nullptr;
   }
+  VLOG(1) << "Removing payload: " << it->second->ToString();
+  std::shared_ptr<IncomingPendingPayload> removed = std::move(it->second);
+  pending_payloads_.erase(it);
+  return removed;
 }
 
 std::shared_ptr<IncomingPayloadManager::IncomingPendingPayload>
@@ -218,10 +253,10 @@ IncomingPayloadManager::CreateIncomingPayload(const PayloadTransferFrame& frame,
       std::move(result.value());
   Payload::Id payload_id = internal_payload->GetId();
   VLOG(1) << "CreateIncomingPayload: payload_id=" << payload_id;
-  StartTrackingPayload(payload_id,
-                       std::make_unique<IncomingPendingPayload>(
-                           std::move(internal_payload), endpoint_id));
-  return {GetIncomingPayload(payload_id)};
+  auto pending_payload = std::make_shared<IncomingPendingPayload>(
+      std::move(internal_payload), endpoint_id);
+  StartTrackingPayload(payload_id, pending_payload);
+  return {std::move(pending_payload)};
 }
 
 void IncomingPayloadManager::HandleIncomingPayloadError(
