@@ -25,14 +25,22 @@
 #include "gmock/gmock.h"
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
+#include "connections/implementation/mediums/ble/advertisement_read_result.h"
+#include "connections/implementation/mediums/ble/ble_advertisement.h"
+#include "connections/implementation/mediums/ble/ble_advertisement_header.h"
 #include "connections/implementation/mediums/ble/ble_l2cap_packet.h"
 #include "connections/implementation/mediums/ble/ble_socket.h"
+#include "connections/implementation/mediums/ble/ble_utils.h"
 #include "connections/implementation/mediums/ble/discovered_peripheral_callback.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/pcp.h"
@@ -47,11 +55,13 @@
 #include "internal/platform/exception.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/feature_flags.h"
+#include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
 #include "internal/platform/medium_environment.h"
 #include "internal/platform/single_thread_executor.h"
+#include "internal/platform/uuid.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -95,6 +105,7 @@ class BleTest : public testing::TestWithParam<FeatureFlags> {
 
   void TearDown() override {
     env_.Stop();
+    env_.SetBleExtendedAdvertisementsAvailable(false);
     env_.SetFeatureFlags(FeatureFlags{});
     NearbyFlags::GetInstance().ResetOverridedValues();
   }
@@ -2545,6 +2556,1340 @@ TEST_F(BleTest, ConnectToEndpointReturnsBleErrorOnFailure) {
     EXPECT_EQ(result.endpoint_channel, nullptr);
     env_.Stop();
   }
+}
+
+}  // namespace
+class BleTestPeer {
+ public:
+  static void SetAdvertisingHooks(
+      Ble& ble,
+      absl::AnyInvocable<bool(const api::ble::BleAdvertisementData&,
+                              api::ble::AdvertiseParameters)>
+          start_hook,
+      absl::AnyInvocable<bool()> stop_hook) {
+    absl::MutexLock lock(ble.mutex_);
+    ble.start_advertising_hook_for_testing_ = std::move(start_hook);
+    ble.stop_advertising_hook_for_testing_ = std::move(stop_hook);
+  }
+
+  static size_t GetGattAdvertisementsSize(Ble& ble) {
+    absl::MutexLock lock(ble.mutex_);
+    return ble.gatt_advertisements_.size();
+  }
+
+  static void SetScanningHooks(
+      Ble& ble, absl::AnyInvocable<bool(PowerLevel, bool)> start_hook,
+      absl::AnyInvocable<bool()> stop_hook) {
+    absl::MutexLock lock(ble.mutex_);
+    ble.start_scanning_hook_for_testing_ = std::move(start_hook);
+    ble.stop_scanning_hook_for_testing_ = std::move(stop_hook);
+  }
+
+  static void SetAsyncScanningHook(
+      Ble& ble,
+      absl::AnyInvocable<std::unique_ptr<api::ble::BleMedium::ScanningSession>(
+          const Uuid&, api::ble::TxPowerLevel,
+          api::ble::BleMedium::ScanningCallback)>
+          hook) {
+    absl::MutexLock lock(ble.mutex_);
+    ble.start_async_scanning_hook_for_testing_ = std::move(hook);
+  }
+
+  static void SetL2capAdvFetchTimeout(Ble& ble, absl::Duration timeout) {
+    absl::MutexLock lock(ble.l2cap_adv_fetch_mutex_);
+    ble.l2cap_adv_fetch_timeout_ = timeout;
+  }
+
+  static bool FetchAdvertisementsOverL2cap(
+      Ble& ble, BlePeripheral& peripheral, int psm,
+      const std::vector<std::string>& interesting_service_ids,
+      mediums::AdvertisementReadResult& read_result) {
+    return ble.FetchAdvertisementsOverL2cap(
+               peripheral, psm, interesting_service_ids, read_result) ==
+           Ble::L2capAdvFetchStatus::kSuccess;
+  }
+
+  static void ProcessFetchGattAdvertisementsRequest(
+      Ble& ble, BlePeripheral peripheral, int num_slots, int psm,
+      const std::vector<std::string>& interesting_service_ids,
+      mediums::AdvertisementReadResult& read_result) {
+    ble.ProcessFetchGattAdvertisementsRequest(std::move(peripheral), num_slots,
+                                              psm, interesting_service_ids,
+                                              read_result);
+  }
+
+  static bool IsOnLostAdvertising(Ble& ble) {
+    return ble.instant_on_lost_manager_.IsOnLostAdvertisingForTesting();
+  }
+
+  static void ClearHostedGattCharacteristicValues(Ble& ble) {
+    absl::MutexLock lock(ble.mutex_);
+    if (ble.gatt_server_ == nullptr) {
+      return;
+    }
+    for (const auto& [slot, characteristic] :
+         ble.hosted_gatt_characteristics_) {
+      ble.gatt_server_->UpdateCharacteristic(characteristic, ByteArray{});
+    }
+  }
+
+  static void WaitForBleThread(Ble& ble) {
+    absl::Notification done;
+    ble.RunOnBleThread([&done]() { done.Notify(); });
+    done.WaitForNotification();
+  }
+
+  static BleL2capSocket ConnectRawL2cap(Ble& ble, const std::string& service_id,
+                                        BlePeripheral& peripheral, int psm,
+                                        CancellationFlag* cancel_flag) {
+    api::ble::BleMedium* medium_impl = nullptr;
+    {
+      absl::MutexLock lock(ble.mutex_);
+      medium_impl = ble.medium_.GetImpl();
+    }
+    BlePeripheral l2cap_peripheral = peripheral;
+    l2cap_peripheral.SetPsm(psm);
+    return BleL2capSocket(
+        l2cap_peripheral,
+        medium_impl->ConnectOverL2cap(psm, service_id,
+                                      api::ble::TxPowerLevel::kHigh,
+                                      *peripheral.GetUniqueId(), cancel_flag));
+  }
+};
+
+namespace {
+
+TEST_F(BleTest, StartRegularAdvertisingStopsExtendedAndRetriesLegacyOnGattFail) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(true);
+  BluetoothRadio radio;
+  radio.Enable();
+
+  std::vector<bool> gatt_header_extended_flags;
+  int extended_start_calls = 0;
+  int stop_calls = 0;
+  Ble ble(radio);
+  BleTestPeer::SetAdvertisingHooks(
+      ble,
+      [&](const api::ble::BleAdvertisementData& data,
+          api::ble::AdvertiseParameters) {
+        if (data.is_extended_advertisement) {
+          ++extended_start_calls;
+          return true;
+        }
+        auto it = data.service_data.find(mediums::bleutils::kCopresenceServiceUuid);
+        if (it == data.service_data.end()) {
+          ADD_FAILURE() << "Missing copresence service data in GATT header.";
+          return false;
+        }
+        mediums::BleAdvertisementHeader header(it->second);
+        EXPECT_TRUE(header.IsValid());
+        gatt_header_extended_flags.push_back(
+            header.IsSupportExtendedAdvertisement());
+        // Fail the first GATT attempt (extended flag set), succeed on fallback.
+        return !header.IsSupportExtendedAdvertisement();
+      },
+      [&]() {
+        ++stop_calls;
+        return true;
+      });
+
+  ErrorOr<bool> result = ble.StartAdvertising(
+      kServiceIDA, PowerLevel::kHighPower, Ble::AdvertisingType::kRegular,
+      ByteArray(std::string(kAdvertisementString)));
+
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(result.value());
+  EXPECT_EQ(extended_start_calls, 1);
+  EXPECT_EQ(stop_calls, 1);
+  EXPECT_THAT(gatt_header_extended_flags, testing::ElementsAre(true, false));
+  EXPECT_EQ(BleTestPeer::GetGattAdvertisementsSize(ble), 1u);
+}
+
+TEST_F(BleTest, StartRegularAdvertisingCleansUpGattSlotOnDoubleFailure) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(true);
+  BluetoothRadio radio;
+  radio.Enable();
+
+  int extended_start_calls = 0;
+  int gatt_start_calls = 0;
+  int stop_calls = 0;
+  bool fail_all = true;
+  Ble ble(radio);
+  BleTestPeer::SetAdvertisingHooks(
+      ble,
+      [&](const api::ble::BleAdvertisementData& data,
+          api::ble::AdvertiseParameters) {
+        if (data.is_extended_advertisement) {
+          ++extended_start_calls;
+          // Succeed initial extended start, fail restart so both paths fail.
+          return !fail_all || extended_start_calls == 1;
+        }
+        ++gatt_start_calls;
+        return !fail_all;
+      },
+      [&]() {
+        ++stop_calls;
+        return true;
+      });
+
+  ErrorOr<bool> failed = ble.StartAdvertising(
+      kServiceIDA, PowerLevel::kHighPower, Ble::AdvertisingType::kRegular,
+      ByteArray(std::string(kAdvertisementString)));
+
+  EXPECT_TRUE(failed.has_error());
+  EXPECT_EQ(extended_start_calls, 2);
+  EXPECT_EQ(gatt_start_calls, 2);
+  EXPECT_EQ(stop_calls, 1);
+  // Stale slot 0 must be cleared so subsequent services can advertise cleanly.
+  EXPECT_EQ(BleTestPeer::GetGattAdvertisementsSize(ble), 0u);
+
+  fail_all = false;
+  ErrorOr<bool> recovered = ble.StartAdvertising(
+      kServiceIDB, PowerLevel::kHighPower, Ble::AdvertisingType::kRegular,
+      ByteArray(std::string(kAdvertisementStringB)));
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_TRUE(recovered.value());
+  EXPECT_EQ(BleTestPeer::GetGattAdvertisementsSize(ble), 1u);
+}
+
+TEST_F(BleTest, StartRegularAdvertisingPreservesExtendedWhenLegacyRetryFails) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(true);
+  BluetoothRadio radio;
+  radio.Enable();
+
+  int extended_start_calls = 0;
+  int gatt_start_calls = 0;
+  int stop_calls = 0;
+  Ble ble(radio);
+  BleTestPeer::SetAdvertisingHooks(
+      ble,
+      [&](const api::ble::BleAdvertisementData& data,
+          api::ble::AdvertiseParameters) {
+        if (data.is_extended_advertisement) {
+          ++extended_start_calls;
+          return true;
+        }
+        ++gatt_start_calls;
+        return false;
+      },
+      [&]() {
+        ++stop_calls;
+        return true;
+      });
+
+  ErrorOr<bool> result = ble.StartAdvertising(
+      kServiceIDA, PowerLevel::kHighPower, Ble::AdvertisingType::kRegular,
+      ByteArray(std::string(kAdvertisementString)));
+
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(result.value());
+  EXPECT_EQ(extended_start_calls, 2);
+  EXPECT_EQ(gatt_start_calls, 2);
+  EXPECT_EQ(stop_calls, 1);
+  EXPECT_EQ(BleTestPeer::GetGattAdvertisementsSize(ble), 0u);
+}
+
+TEST_F(BleTest, StartRegularAdvertisingDoesNotStopOtherActiveServices) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(true);
+  BluetoothRadio radio;
+  radio.Enable();
+
+  int stop_calls = 0;
+  bool fail_gatt = false;
+  Ble ble(radio);
+  BleTestPeer::SetAdvertisingHooks(
+      ble,
+      [&](const api::ble::BleAdvertisementData& data,
+          api::ble::AdvertiseParameters) {
+        if (data.is_extended_advertisement) {
+          return true;
+        }
+        return !fail_gatt;
+      },
+      [&]() {
+        ++stop_calls;
+        return true;
+      });
+
+  ASSERT_TRUE(ble.StartAdvertising(kServiceIDA, PowerLevel::kHighPower,
+                                   Ble::AdvertisingType::kRegular,
+                                   ByteArray(std::string(kAdvertisementString)))
+                  .has_value());
+  fail_gatt = true;
+  ErrorOr<bool> second = ble.StartAdvertising(
+      kServiceIDB, PowerLevel::kHighPower, Ble::AdvertisingType::kRegular,
+      ByteArray(std::string(kAdvertisementStringB)));
+  ASSERT_TRUE(second.has_value());
+  EXPECT_TRUE(second.value());
+  EXPECT_EQ(stop_calls, 0);
+}
+
+TEST_F(BleTest, PauseMediumScanningPreventsSpuriousPeripheralLost) {
+  NearbyFlags::GetInstance().OverrideInt64FlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kBlePeripheralLostTimeoutMillis,
+      /*ms=*/150);
+  env_.Start();
+  absl::Notification discovered_latch;
+  absl::Notification lost_latch;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+  std::string service_id(kServiceIDA);
+  ByteArray advertisement_bytes =
+      ByteArray::FromStringView(kAdvertisementString);
+
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kFast,
+                                    advertisement_bytes)
+                  .has_value());
+  ASSERT_TRUE(
+      ble_client
+          .StartScanning(
+              service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+              /*include_dct_advertisement=*/false,
+              mediums::DiscoveredPeripheralCallback{
+                  .peripheral_discovered_cb =
+                      [&discovered_latch](BlePeripheral, const std::string&,
+                                          const ByteArray&, bool) {
+                        if (!discovered_latch.HasBeenNotified()) {
+                          discovered_latch.Notify();
+                        }
+                      },
+                  .peripheral_lost_cb = [&lost_latch](BlePeripheral,
+                                                      const std::string&,
+                                                      const ByteArray&, bool) {
+                    if (!lost_latch.HasBeenNotified()) {
+                      lost_latch.Notify();
+                    }
+                  },
+              })
+          .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+
+  ASSERT_TRUE(ble_client.PauseMediumScanning());
+  ASSERT_TRUE(ble_server.StopAdvertising(service_id));
+
+  // Wait more than 3x the lost timeout while paused; peer must not be lost.
+  EXPECT_FALSE(
+      lost_latch.WaitForNotificationWithTimeout(absl::Milliseconds(500)));
+
+  // After resuming, the lost timer restarts and reports the stopped advertiser.
+  ASSERT_TRUE(ble_client.ResumeMediumScanning());
+  EXPECT_TRUE(lost_latch.WaitForNotificationWithTimeout(absl::Seconds(2)));
+
+  EXPECT_TRUE(ble_client.StopScanning(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, MultiServiceGattAdvertisingAllowsDiscoveringBothServices) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  ByteArray adv_a = ByteArray::FromStringView(kAdvertisementString);
+  ByteArray adv_b = ByteArray::FromStringView(kAdvertisementStringB);
+  absl::Notification found_a;
+  absl::Notification found_b;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+  std::string service_id_a(kServiceIDA);
+  std::string service_id_b(kServiceIDB);
+
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id_a, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_a)
+                  .has_value());
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id_b, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_b)
+                  .has_value());
+
+  ASSERT_TRUE(
+      ble_client
+          .StartScanning(
+              service_id_a, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+              /*include_dct_advertisement=*/false,
+              mediums::DiscoveredPeripheralCallback{
+                  .peripheral_discovered_cb =
+                      [&found_a, &adv_a](BlePeripheral, const std::string&,
+                                         const ByteArray& bytes, bool) {
+                        if (bytes == adv_a && !found_a.HasBeenNotified()) {
+                          found_a.Notify();
+                        }
+                      },
+              })
+          .has_value());
+  ASSERT_TRUE(
+      ble_client
+          .StartScanning(
+              service_id_b, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+              /*include_dct_advertisement=*/false,
+              mediums::DiscoveredPeripheralCallback{
+                  .peripheral_discovered_cb =
+                      [&found_b, &adv_b](BlePeripheral, const std::string&,
+                                         const ByteArray& bytes, bool) {
+                        if (bytes == adv_b && !found_b.HasBeenNotified()) {
+                          found_b.Notify();
+                        }
+                      },
+              })
+          .has_value());
+
+  EXPECT_TRUE(found_a.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_TRUE(found_b.WaitForNotificationWithTimeout(kWaitDuration));
+
+  EXPECT_TRUE(ble_client.StopScanning(service_id_a));
+  EXPECT_TRUE(ble_client.StopScanning(service_id_b));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id_a));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id_b));
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capSucceedsWhenPsmAvailable) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+  absl::Notification found_latch;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+  std::string service_id(kServiceIDA);
+
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  // Clear the hosted GATT characteristic values while preserving
+  // `gatt_advertisements_` so discovery cannot fall back to GATT and must
+  // succeed strictly via L2CAP.
+  BleTestPeer::ClearHostedGattCharacteristicValues(ble_server);
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&found_latch, &adv_bytes](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray& bytes, bool) {
+                                if (bytes == adv_bytes &&
+                                    !found_latch.HasBeenNotified()) {
+                                  found_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  EXPECT_TRUE(found_latch.WaitForNotificationWithTimeout(kWaitDuration));
+
+  EXPECT_TRUE(ble_client.StopScanning(service_id));
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, MultiServiceGattAdvertisingSurvivesStoppingSlotZero) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  ByteArray adv_a = ByteArray::FromStringView(kAdvertisementString);
+  ByteArray adv_b = ByteArray::FromStringView(kAdvertisementStringB);
+  absl::Notification found_b;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+  std::string service_id_a(kServiceIDA);
+  std::string service_id_b(kServiceIDB);
+
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id_a, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_a)
+                  .has_value());
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id_b, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_b)
+                  .has_value());
+  // Stop slot 0 (service A); service B remains in slot 1 and must still be
+  // discoverable with `num_slots >= 2`.
+  ASSERT_TRUE(ble_server.StopAdvertising(service_id_a));
+
+  ASSERT_TRUE(
+      ble_client
+          .StartScanning(
+              service_id_b, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+              /*include_dct_advertisement=*/false,
+              mediums::DiscoveredPeripheralCallback{
+                  .peripheral_discovered_cb =
+                      [&found_b, &adv_b](BlePeripheral, const std::string&,
+                                         const ByteArray& bytes, bool) {
+                        if (bytes == adv_b && !found_b.HasBeenNotified()) {
+                          found_b.Notify();
+                        }
+                      },
+              })
+          .has_value());
+  EXPECT_TRUE(found_b.WaitForNotificationWithTimeout(kWaitDuration));
+
+  EXPECT_TRUE(ble_client.StopScanning(service_id_b));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id_b));
+  env_.Stop();
+}
+
+TEST_F(BleTest, SyncScanningReconfiguresPowerAndDctAndRollsBackOnFailure) {
+  env_.Start();
+  BluetoothRadio radio;
+  radio.Enable();
+
+  std::vector<std::pair<PowerLevel, bool>> started_configs;
+  int stop_calls = 0;
+  int fail_next_starts = 0;
+  Ble ble{radio};
+  BleTestPeer::SetScanningHooks(
+      ble,
+      [&](PowerLevel power, bool include_dct) {
+        started_configs.emplace_back(power, include_dct);
+        if (fail_next_starts > 0) {
+          --fail_next_starts;
+          return false;
+        }
+        return true;
+      },
+      [&]() {
+        ++stop_calls;
+        return true;
+      });
+
+  // Start service A at low power, no DCT.
+  ASSERT_TRUE(ble.StartScanning(std::string(kServiceIDA), Pcp::kP2pPointToPoint,
+                                PowerLevel::kLowPower,
+                                /*include_dct_advertisement=*/false, {})
+                  .has_value());
+  EXPECT_THAT(started_configs,
+              testing::ElementsAre(
+                  std::make_pair(PowerLevel::kLowPower, false)));
+
+  // Start service B at high power + DCT: stops and restarts with upgraded cfg.
+  ASSERT_TRUE(ble.StartScanning(std::string(kServiceIDB), Pcp::kP2pPointToPoint,
+                                PowerLevel::kHighPower,
+                                /*include_dct_advertisement=*/true, {})
+                  .has_value());
+  EXPECT_EQ(stop_calls, 1);
+  EXPECT_THAT(started_configs,
+              testing::ElementsAre(
+                  std::make_pair(PowerLevel::kLowPower, false),
+                  std::make_pair(PowerLevel::kHighPower, true)));
+
+  // Stop service B: reconfigures back down to low power, no DCT.
+  // Fail this restart so current_scan_power_level_ is reset rather than stale.
+  fail_next_starts = 1;
+  EXPECT_TRUE(ble.StopScanning(std::string(kServiceIDB)));
+  EXPECT_EQ(stop_calls, 2);
+  EXPECT_EQ(started_configs.size(), 3u);
+
+  // Starting service B with matching low-power config must NOT hit a stale
+  // early-return; it must restart platform scanning now that config was reset.
+  ASSERT_TRUE(ble.StartScanning(std::string(kServiceIDB), Pcp::kP2pPointToPoint,
+                                PowerLevel::kLowPower,
+                                /*include_dct_advertisement=*/false, {})
+                  .has_value());
+  EXPECT_EQ(started_configs.size(), 4u);
+  EXPECT_EQ(started_configs.back(),
+            std::make_pair(PowerLevel::kLowPower, false));
+
+  // Starting a third service that triggers reconfiguration failure rolls back
+  // to previous config.
+  fail_next_starts = 1;
+  ErrorOr<bool> failed_upgrade = ble.StartScanning(
+      "service_c", Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+      /*include_dct_advertisement=*/true, {});
+  EXPECT_TRUE(failed_upgrade.has_error());
+  EXPECT_FALSE(ble.IsScanning("service_c"));
+  ASSERT_EQ(started_configs.size(), 6u);
+  EXPECT_EQ(started_configs[4], std::make_pair(PowerLevel::kHighPower, true));
+  EXPECT_EQ(started_configs[5], std::make_pair(PowerLevel::kLowPower, false));
+
+  EXPECT_TRUE(ble.StopScanning(std::string(kServiceIDA)));
+  EXPECT_TRUE(ble.StopScanning(std::string(kServiceIDB)));
+  env_.Stop();
+}
+
+TEST_F(BleTest, PausedScanningDefersReconfigurationUntilResume) {
+  env_.Start();
+  BluetoothRadio radio;
+  radio.Enable();
+
+  std::vector<std::pair<PowerLevel, bool>> started_configs;
+  int stop_calls = 0;
+  Ble ble{radio};
+  BleTestPeer::SetScanningHooks(
+      ble,
+      [&](PowerLevel power, bool include_dct) {
+        started_configs.emplace_back(power, include_dct);
+        return true;
+      },
+      [&]() {
+        ++stop_calls;
+        return true;
+      });
+
+  ASSERT_TRUE(ble.StartScanning(std::string(kServiceIDA), Pcp::kP2pPointToPoint,
+                                PowerLevel::kLowPower,
+                                /*include_dct_advertisement=*/false, {})
+                  .has_value());
+  ASSERT_EQ(started_configs.size(), 1u);
+
+  ASSERT_TRUE(ble.PauseMediumScanning());
+
+  // Adding a high-power+DCT scanner while paused must not restart platform
+  // scanning immediately.
+  ASSERT_TRUE(ble.StartScanning(std::string(kServiceIDB), Pcp::kP2pPointToPoint,
+                                PowerLevel::kHighPower,
+                                /*include_dct_advertisement=*/true, {})
+                  .has_value());
+  EXPECT_EQ(started_configs.size(), 1u);
+  EXPECT_EQ(stop_calls, 0);
+
+  // Resuming reconciles the effective scan configuration.
+  ASSERT_TRUE(ble.ResumeMediumScanning());
+  EXPECT_EQ(stop_calls, 1);
+  ASSERT_EQ(started_configs.size(), 2u);
+  EXPECT_EQ(started_configs[1], std::make_pair(PowerLevel::kHighPower, true));
+
+  EXPECT_TRUE(ble.StopScanning(std::string(kServiceIDA)));
+  EXPECT_TRUE(ble.StopScanning(std::string(kServiceIDB)));
+  env_.Stop();
+}
+
+TEST_F(BleTest, AsyncScanningFailureCleansUpWithoutEvictingNewerSession) {
+  FeatureFlags flags;
+  flags.enable_ble_v2_async_scanning = true;
+  env_.SetFeatureFlags(flags);
+  env_.Start();
+  BluetoothRadio radio;
+  radio.Enable();
+
+  std::vector<absl::AnyInvocable<void(absl::Status)>> result_callbacks;
+  int stop_session_1_calls = 0;
+  int stop_session_2_calls = 0;
+  int next_session = 0;
+  Ble ble{radio};
+  BleTestPeer::SetAsyncScanningHook(
+      ble,
+      [&](const Uuid&, api::ble::TxPowerLevel,
+          api::ble::BleMedium::ScanningCallback callback) {
+        int id = ++next_session;
+        result_callbacks.push_back(std::move(callback.start_scanning_result));
+        return std::make_unique<api::ble::BleMedium::ScanningSession>(
+            api::ble::BleMedium::ScanningSession{
+                .stop_scanning = [&, id]() {
+                  if (id == 1) {
+                    ++stop_session_1_calls;
+                  } else {
+                    ++stop_session_2_calls;
+                  }
+                  return absl::OkStatus();
+                },
+            });
+      });
+
+  std::string service_id(kServiceIDA);
+  ASSERT_TRUE(ble.StartScanning(service_id, Pcp::kP2pPointToPoint,
+                                PowerLevel::kHighPower,
+                                /*include_dct_advertisement=*/false, {})
+                  .has_value());
+  ASSERT_EQ(result_callbacks.size(), 1u);
+
+  // Trigger failure on session 1: cleans up and allows starting session 2.
+  result_callbacks[0](absl::InternalError("scan failed"));
+  BleTestPeer::WaitForBleThread(ble);
+  EXPECT_FALSE(ble.IsScanning(service_id));
+  EXPECT_EQ(stop_session_1_calls, 1);
+
+  ASSERT_TRUE(ble.StartScanning(service_id, Pcp::kP2pPointToPoint,
+                                PowerLevel::kHighPower,
+                                /*include_dct_advertisement=*/false, {})
+                  .has_value());
+  ASSERT_EQ(result_callbacks.size(), 2u);
+  EXPECT_TRUE(ble.IsScanning(service_id));
+
+  // A stale failure callback from session 1 must not evict session 2.
+  result_callbacks[0](absl::InternalError("stale failure"));
+  BleTestPeer::WaitForBleThread(ble);
+  EXPECT_TRUE(ble.IsScanning(service_id));
+  EXPECT_EQ(stop_session_2_calls, 0);
+
+  EXPECT_TRUE(ble.StopScanning(service_id));
+  EXPECT_EQ(stop_session_2_calls, 1);
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capFallsBackToGattOnL2capFailure) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+  absl::Notification found_latch;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+  BleTestPeer::SetL2capAdvFetchTimeout(ble_client, absl::Milliseconds(100));
+
+  std::string service_id(kServiceIDA);
+
+  // Open an L2CAP server to publish a non-zero PSM in the advertisement header,
+  // then close it immediately so L2CAP advertisement fetch fails and must fall
+  // back cleanly to GATT.
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  ASSERT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&found_latch, &adv_bytes](
+                                  BlePeripheral, const std::string&,
+                                  const ByteArray& bytes, bool) {
+                                if (bytes == adv_bytes &&
+                                    !found_latch.HasBeenNotified()) {
+                                  found_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  EXPECT_TRUE(found_latch.WaitForNotificationWithTimeout(kWaitDuration));
+
+  EXPECT_TRUE(ble_client.StopScanning(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capRejectsNonPositivePsm) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  std::string service_id(kServiceIDA);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  // Clear the hosted GATT characteristic values while preserving
+  // `gatt_advertisements_` so discovery cannot fall back to GATT and must
+  // succeed strictly via L2CAP.
+  BleTestPeer::ClearHostedGattCharacteristicValues(ble_server);
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(service_id));
+
+  mediums::AdvertisementReadResult read_result;
+  EXPECT_FALSE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, /*psm=*/0, {service_id}, read_result));
+  EXPECT_FALSE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, /*psm=*/-1, {service_id},
+      read_result));
+  EXPECT_TRUE(read_result.GetAdvertisements().empty());
+
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capReturnsFalseWhenFlagDisabled) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      false);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  std::string service_id(kServiceIDA);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(service_id));
+
+  mediums::AdvertisementReadResult read_result;
+  EXPECT_FALSE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_result.value(), {service_id},
+      read_result));
+  EXPECT_TRUE(read_result.GetAdvertisements().empty());
+
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capHandlesServiceIdNotFound) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  std::string missing_service_id(kServiceIDA);
+  std::string hosted_service_id(kServiceIDB);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementStringB);
+  // Accept L2CAP connections on both service IDs (needed for g3 mock lookup),
+  // but advertise only `hosted_service_id` so requests for `missing_service_id`
+  // receive `kResponseServiceIdNotFound`.
+  ErrorOr<int> psm_a = ble_server.StartAcceptingL2capConnections(
+      missing_service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ErrorOr<int> psm_b = ble_server.StartAcceptingL2capConnections(
+      hosted_service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_a.has_value());
+  ASSERT_TRUE(psm_b.has_value());
+  ASSERT_GT(psm_b.value(), 0);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(hosted_service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  BleTestPeer::ClearHostedGattCharacteristicValues(ble_server);
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      hosted_service_id, Pcp::kP2pPointToPoint,
+                      PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(hosted_service_id));
+
+  // Unhosted service ID alone returns kResponseServiceIdNotFound cleanly.
+  mediums::AdvertisementReadResult missing_only_result;
+  EXPECT_TRUE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_a.value(), {missing_service_id},
+      missing_only_result));
+  EXPECT_TRUE(missing_only_result.GetAdvertisements().empty());
+
+  // Unhosted service ID followed by a hosted service ID still fetches the match.
+  mediums::AdvertisementReadResult mixed_result;
+  EXPECT_TRUE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_a.value(),
+      {missing_service_id, hosted_service_id}, mixed_result));
+  std::vector<const ByteArray*> ads = mixed_result.GetAdvertisements();
+  ASSERT_EQ(ads.size(), 1u);
+  absl::StatusOr<mediums::BleAdvertisement> parsed =
+      mediums::BleAdvertisement::CreateBleAdvertisement(*ads[0]);
+  ASSERT_TRUE(parsed.ok());
+  EXPECT_EQ(parsed->GetData(), adv_bytes);
+
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(missing_service_id));
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(hosted_service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(hosted_service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capSupportsMultipleServices) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  std::string service_id_a(kServiceIDA);
+  std::string service_id_b(kServiceIDB);
+  ByteArray adv_a = ByteArray::FromStringView(kAdvertisementString);
+  ByteArray adv_b = ByteArray::FromStringView(kAdvertisementStringB);
+  ErrorOr<int> psm_a = ble_server.StartAcceptingL2capConnections(
+      service_id_a,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ErrorOr<int> psm_b = ble_server.StartAcceptingL2capConnections(
+      service_id_b,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_a.has_value());
+  ASSERT_TRUE(psm_b.has_value());
+  ASSERT_GT(psm_a.value(), 0);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id_a, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_a)
+                  .has_value());
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id_b, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_b)
+                  .has_value());
+  BleTestPeer::ClearHostedGattCharacteristicValues(ble_server);
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id_a, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(service_id_a));
+
+  mediums::AdvertisementReadResult read_result;
+  ASSERT_TRUE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_a.value(),
+      {service_id_a, service_id_b}, read_result));
+  std::vector<const ByteArray*> ads = read_result.GetAdvertisements();
+  ASSERT_EQ(ads.size(), 2u);
+  absl::StatusOr<mediums::BleAdvertisement> parsed_a =
+      mediums::BleAdvertisement::CreateBleAdvertisement(*ads[0]);
+  absl::StatusOr<mediums::BleAdvertisement> parsed_b =
+      mediums::BleAdvertisement::CreateBleAdvertisement(*ads[1]);
+  ASSERT_TRUE(parsed_a.ok());
+  ASSERT_TRUE(parsed_b.ok());
+  EXPECT_THAT(
+      (std::vector<ByteArray>{parsed_a->GetData(), parsed_b->GetData()}),
+      testing::UnorderedElementsAre(adv_a, adv_b));
+
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id_a));
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id_b));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id_a));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id_b));
+  env_.Stop();
+}
+
+TEST_F(BleTest, FetchAdvertisementOverL2capEnforcesMaxRequestsPerConnection) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  std::string service_id(kServiceIDA);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  BleTestPeer::ClearHostedGattCharacteristicValues(ble_server);
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(service_id));
+
+  // Exactly 32 requests (kMaxL2capAdvRequestsPerConnection) succeed.
+  std::vector<std::string> max_requests;
+  max_requests.reserve(32);
+  max_requests.push_back(service_id);
+  for (int i = 0; i < 31; ++i) {
+    max_requests.push_back(absl::StrCat("unknown_service_", i));
+  }
+  mediums::AdvertisementReadResult at_limit_result;
+  EXPECT_TRUE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_result.value(), max_requests,
+      at_limit_result));
+  EXPECT_EQ(at_limit_result.GetAdvertisements().size(), 1u);
+
+  // A 33rd request exceeds the per-connection cap and is closed by the server.
+  std::vector<std::string> over_limit_requests;
+  over_limit_requests.reserve(33);
+  over_limit_requests.push_back(service_id);
+  for (int i = 0; i < 32; ++i) {
+    over_limit_requests.push_back(absl::StrCat("unknown_service_", i));
+  }
+  mediums::AdvertisementReadResult over_limit_result;
+  EXPECT_FALSE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_result.value(),
+      over_limit_requests, over_limit_result));
+  EXPECT_TRUE(over_limit_result.GetAdvertisements().empty());
+
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, AsyncStartScanningSynchronousFailureDoesNotDeadlockAndCleansUp) {
+  FeatureFlags flags;
+  flags.enable_ble_v2_async_scanning = true;
+  env_.SetFeatureFlags(flags);
+
+  env_.Start();
+  BluetoothRadio radio;
+  Ble ble{radio};
+  radio.Enable();
+
+  absl::Notification stop_called;
+  BleTestPeer::SetAsyncScanningHook(
+      ble,
+      [&stop_called](const Uuid&, api::ble::TxPowerLevel,
+                     api::ble::BleMedium::ScanningCallback callback) {
+        // Invoke start_scanning_result synchronously while Ble::StartScanning
+        // still holds Ble::mutex_.
+        if (callback.start_scanning_result) {
+          callback.start_scanning_result(absl::InternalError("sync fail"));
+        }
+        return std::make_unique<api::ble::BleMedium::ScanningSession>(
+            api::ble::BleMedium::ScanningSession{
+                .stop_scanning = [&stop_called]() {
+                  if (!stop_called.HasBeenNotified()) {
+                    stop_called.Notify();
+                  }
+                  return absl::OkStatus();
+                },
+            });
+      });
+
+  std::string service_id(kServiceIDA);
+  EXPECT_TRUE(ble.StartScanning(service_id, Pcp::kP2pPointToPoint,
+                                PowerLevel::kHighPower,
+                                /*include_dct_advertisement=*/false, {})
+                  .has_value());
+  EXPECT_TRUE(stop_called.WaitForNotificationWithTimeout(kWaitDuration));
+  BleTestPeer::WaitForBleThread(ble);
+  EXPECT_FALSE(ble.IsScanning(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, IncomingL2capHandshakeTimeoutUnblocksSubsequentClients) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  BleTestPeer::SetL2capAdvFetchTimeout(ble_server, absl::Milliseconds(100));
+
+  std::string service_id(kServiceIDA);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [](std::unique_ptr<mediums::BleSocket>, const std::string&) {});
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  BleTestPeer::ClearHostedGattCharacteristicValues(ble_server);
+
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(service_id));
+
+  // Connect a raw stalling L2CAP client that sends zero bytes.
+  CancellationFlag cancel_flag;
+  BleL2capSocket stalled_socket = BleTestPeer::ConnectRawL2cap(
+      ble_client, service_id, discovered_peripheral, psm_result.value(),
+      &cancel_flag);
+  ASSERT_TRUE(stalled_socket.IsValid());
+
+  // The server's incoming handshake timeout should close the stalled client so
+  // a subsequent advertisement fetch succeeds promptly.
+  mediums::AdvertisementReadResult read_result;
+  EXPECT_TRUE(BleTestPeer::FetchAdvertisementsOverL2cap(
+      ble_client, discovered_peripheral, psm_result.value(), {service_id},
+      read_result));
+  EXPECT_EQ(read_result.GetAdvertisements().size(), 1u);
+
+  stalled_socket.Close();
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, B13L2capFetchTimeoutSkipsGattFallback) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      true);
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(false);
+  env_.SetBleL2capAvailable(true);
+  absl::Notification discovered_latch;
+  BlePeripheral discovered_peripheral;
+  BluetoothRadio radio_client;
+  BluetoothRadio radio_server;
+  Ble ble_client{radio_client};
+  Ble ble_server{radio_server};
+  radio_client.Enable();
+  radio_server.Enable();
+
+  std::string service_id(kServiceIDA);
+  ByteArray adv_bytes = ByteArray::FromStringView(kAdvertisementString);
+
+  // First discover the server peripheral normally over GATT so we have its
+  // valid BlePeripheral handle.
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular, adv_bytes)
+                  .has_value());
+  ASSERT_TRUE(ble_client
+                  .StartScanning(
+                      service_id, Pcp::kP2pPointToPoint, PowerLevel::kHighPower,
+                      /*include_dct_advertisement=*/false,
+                      mediums::DiscoveredPeripheralCallback{
+                          .peripheral_discovered_cb =
+                              [&discovered_latch, &discovered_peripheral](
+                                  BlePeripheral peripheral, const std::string&,
+                                  const ByteArray&, bool) {
+                                if (!discovered_latch.HasBeenNotified()) {
+                                  discovered_peripheral = std::move(peripheral);
+                                  discovered_latch.Notify();
+                                }
+                              },
+                      })
+                  .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(ble_client.StopScanning(service_id));
+
+  // Accept raw L2CAP connections on the server without writing any response so
+  // the client's L2CAP advertisement fetch times out.
+  absl::Mutex accepted_mutex;
+  BleL2capSocket held_socket;
+  ErrorOr<int> psm_result = ble_server.StartAcceptingL2capConnections(
+      service_id,
+      [&accepted_mutex, &held_socket](BleL2capSocket socket,
+                                      const std::string&) {
+        absl::MutexLock lock(accepted_mutex);
+        held_socket = std::move(socket);
+      });
+  ASSERT_TRUE(psm_result.has_value());
+  ASSERT_GT(psm_result.value(), 0);
+
+  BleTestPeer::SetL2capAdvFetchTimeout(ble_client, absl::Milliseconds(100));
+  mediums::AdvertisementReadResult read_result;
+  BleTestPeer::ProcessFetchGattAdvertisementsRequest(
+      ble_client, discovered_peripheral, /*num_slots=*/1, psm_result.value(),
+      {service_id}, read_result);
+
+  // On L2CAP timeout, ProcessFetchGattAdvertisementsRequest must NOT fall back
+  // to GATT even though the GATT server still hosts the advertisement.
+  EXPECT_TRUE(read_result.GetAdvertisements().empty());
+  EXPECT_EQ(read_result.EvaluateRetryStatus(),
+            mediums::AdvertisementReadResult::RetryStatus::kTooSoon);
+
+  {
+    absl::MutexLock lock(accepted_mutex);
+    if (held_socket.IsValid()) {
+      held_socket.Close();
+    }
+  }
+  EXPECT_TRUE(ble_server.StopAcceptingL2capConnections(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  env_.Stop();
+}
+
+TEST_F(BleTest, B13StartAdvertisingPreemptsInstantOnLost) {
+  env_.Start();
+  env_.SetBleExtendedAdvertisementsAvailable(true);
+  BluetoothRadio radio;
+  radio.Enable();
+  Ble ble{radio};
+
+  ByteArray adv_a = ByteArray::FromStringView(kAdvertisementString);
+  ByteArray adv_b = ByteArray::FromStringView(kAdvertisementStringB);
+  ASSERT_TRUE(ble.StartAdvertising(std::string(kServiceIDA),
+                                   PowerLevel::kHighPower,
+                                   Ble::AdvertisingType::kFast, adv_a)
+                  .has_value());
+  ASSERT_TRUE(ble.StopAdvertising(std::string(kServiceIDA)));
+  ASSERT_TRUE(BleTestPeer::IsOnLostAdvertising(ble));
+
+  // Starting a foreground advertisement for another service must preempt the
+  // active InstantOnLost advertisement so single-slot controllers don't clash.
+  ASSERT_TRUE(ble.StartAdvertising(std::string(kServiceIDB),
+                                   PowerLevel::kHighPower,
+                                   Ble::AdvertisingType::kFast, adv_b)
+                  .has_value());
+  EXPECT_FALSE(BleTestPeer::IsOnLostAdvertising(ble));
+
+  EXPECT_TRUE(ble.StopAdvertising(std::string(kServiceIDB)));
+  env_.Stop();
 }
 
 }  // namespace

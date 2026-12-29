@@ -27,6 +27,7 @@
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_timer.h"
 
@@ -38,12 +39,22 @@ namespace mediums {
 // executed on a single thread.
 class InstantOnLostManager {
  public:
-  InstantOnLostManager() = default;
+  // Apple local-name base64url carrier fits at most 20 characters on macOS;
+  // 3 hashes encode to 14 raw bytes -> 19 base64url chars (<= 20).
+  static constexpr int kMaxAppleAdvertisingOnLostHashCount = 3;
+
+  static int GetMaxAdvertisingOnLostHashCount(api::OSName os);
+
+  InstantOnLostManager();
+  explicit InstantOnLostManager(int max_on_lost_hash_count);
   ~InstantOnLostManager() = default;
 
   void OnAdvertisingStarted(const std::string& service_id,
                             const ByteArray& advertisement_data);
   void OnAdvertisingStopped(const std::string& service_id);
+  // Preempts any active InstantOnLost advertisement so foreground advertising
+  // does not collide on single-slot controllers.
+  bool PreemptOnLostAdvertising();
 
   bool Shutdown();
 
@@ -52,6 +63,8 @@ class InstantOnLostManager {
   bool IsOnLostAdvertisingForTesting();
 
  private:
+  friend class InstantOnLostManagerTestPeer;
+
   struct OnLostAdvertisementHashInfo {
     absl::Time start_time;
     std::string hash;
@@ -72,6 +85,7 @@ class InstantOnLostManager {
   void RunOnInstantOnLostThread(absl::string_view task_name,
                                 absl::AnyInvocable<void()> task);
 
+  const int max_on_lost_hash_count_;
   bool is_shutdown_ ABSL_GUARDED_BY(service_thread_) = false;
   std::unique_ptr<ThreadTimer> stop_advertising_timer_
       ABSL_GUARDED_BY(service_thread_);
@@ -79,6 +93,8 @@ class InstantOnLostManager {
   // BLE medium used for lost packet advertising.
   BluetoothAdapter adapter_ ABSL_GUARDED_BY(service_thread_);
   BleMedium ble_medium_ ABSL_GUARDED_BY(service_thread_) = BleMedium{adapter_};
+  std::unique_ptr<api::ble::BleMedium::AdvertisingSession> advertising_session_
+      ABSL_GUARDED_BY(service_thread_);
 
   // Active on lost advertising, the maximum size is 5.
   std::list<OnLostAdvertisementHashInfo> active_on_lost_advertising_list_

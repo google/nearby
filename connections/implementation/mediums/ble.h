@@ -30,6 +30,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/ble/advertisement_read_result.h"
 #include "connections/implementation/mediums/ble/ble_advertisement.h"
@@ -265,6 +266,59 @@ class Ble final : public PcpMedium {
     AdvertisingType advertising_type;
   };
 
+  struct ScanningInfo {
+    PowerLevel power_level;
+    bool include_dct_advertisement;
+  };
+
+  struct AsyncScanningSession {
+    uint64_t session_id = 0;
+    std::unique_ptr<api::ble::BleMedium::ScanningSession> session;
+  };
+
+  struct AsyncScanCleanupState {
+    absl::Mutex mutex;
+    bool shutdown ABSL_GUARDED_BY(mutex) = false;
+    Ble* ble ABSL_GUARDED_BY(mutex) = nullptr;
+  };
+
+  enum class IncomingL2capResult {
+    kFailed,
+    kHandledAdvertisementFetch,
+    kDataConnectionReady,
+  };
+
+  enum class L2capAdvFetchStatus {
+    kSuccess,
+    kFallbackToGatt,
+    kTimedOut,
+  };
+
+  struct L2capAdvFetchState {
+    absl::Mutex mutex;
+    bool cancelled ABSL_GUARDED_BY(mutex) = false;
+    bool timed_out ABSL_GUARDED_BY(mutex) = false;
+    CancellationFlag cancel_flag;
+    BleL2capSocket socket ABSL_GUARDED_BY(mutex);
+
+    void CancelAndClose(bool is_timeout = false) {
+      BleL2capSocket socket_to_close;
+      {
+        absl::MutexLock lock(mutex);
+        cancelled = true;
+        if (is_timeout) {
+          timed_out = true;
+        }
+        cancel_flag.Cancel();
+        socket_to_close = std::move(socket);
+        socket = BleL2capSocket();
+      }
+      if (socket_to_close.IsValid()) {
+        socket_to_close.Close();
+      }
+    }
+  };
+
   // Same as IsAvailable(), but must be called with `mutex_` held.
   bool IsAvailableLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
@@ -295,20 +349,37 @@ class Ble final : public PcpMedium {
 
   bool IsAdvertisementGattServerRunningLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-  bool StartAdvertisementGattServerLocked(const std::string& service_id,
-                                          const ByteArray& gatt_advertisement)
+  bool EnsureAdvertisementGattServerRunningLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  bool RegisterGattAdvertisementLocked(const std::string& service_id,
+                                       const ByteArray& gatt_advertisement)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void ClearServiceGattAdvertisementsLocked(const std::string& service_id)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   bool GenerateAdvertisementCharacteristic(int slot,
                                            const ByteArray& gatt_advertisement,
                                            GattServer& gatt_server)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  L2capAdvFetchStatus FetchAdvertisementsOverL2cap(
+      BlePeripheral& peripheral, int psm,
+      const std::vector<std::string>& interesting_service_ids,
+      mediums::AdvertisementReadResult& advertisement_read_result)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+  IncomingL2capResult HandleIncomingL2capConnection(
+      BleL2capSocket& client_socket) ABSL_LOCKS_EXCLUDED(mutex_);
   void ProcessFetchGattAdvertisementsRequest(
       BlePeripheral peripheral, int num_slots, int psm,
       const std::vector<std::string>& interesting_service_ids,
       mediums::AdvertisementReadResult& advertisement_read_result)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+      ABSL_LOCKS_EXCLUDED(mutex_);
   bool StopAdvertisementGattServerLocked()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  ScanningInfo ComputeEffectiveScanConfigLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  bool StartPlatformScanningLocked(PowerLevel power_level,
+                                   bool include_dct_advertisement)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  bool StopPlatformScanningLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   ByteArray CreateAdvertisementHeader(int psm,
                                       bool extended_advertisement_advertised)
       ABSL_SHARED_LOCKS_REQUIRED(mutex_);
@@ -320,6 +391,39 @@ class Ble final : public PcpMedium {
       const std::string& service_id, PowerLevel power_level,
       const mediums::BleAdvertisement& medium_advertisement)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  friend class BleTestPeer;
+
+  // Starts regular advertising with extended + GATT fallback: if extended
+  // advertising succeeds and GATT advertising fails while no other services are
+  // actively advertising (`allow_stop_extended`), stops extended and retries
+  // GATT with `extended_advertised = false`. If the legacy GATT retry also
+  // fails, restarts extended advertising so extended-only advertising is
+  // preserved when possible.
+  template <typename StartExtendedFn, typename StopExtendedFn,
+            typename StartGattFn>
+  static bool StartRegularAdvertisingWithFallback(
+      bool extended_available, bool allow_stop_extended,
+      StartExtendedFn&& start_extended, StopExtendedFn&& stop_extended,
+      StartGattFn&& start_gatt) {
+    bool extended_success = extended_available && start_extended();
+    bool gatt_success = start_gatt(extended_success);
+    if (extended_success && !gatt_success && allow_stop_extended) {
+      stop_extended();
+      extended_success = false;
+      gatt_success = start_gatt(false);
+      if (!gatt_success) {
+        extended_success = start_extended();
+      }
+    }
+    return extended_success || gatt_success;
+  }
+
+  bool StartMediumAdvertisingLocked(
+      const api::ble::BleAdvertisementData& advertising_data,
+      api::ble::AdvertiseParameters advertising_parameters)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  bool StopMediumAdvertisingLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   bool StartRegularAdvertisingLocked(
       const std::string& service_id, PowerLevel power_level,
       const mediums::BleAdvertisement& medium_advertisement)
@@ -351,8 +455,25 @@ class Ble final : public PcpMedium {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
 
   static constexpr int kMaxConcurrentAcceptLoops = 5;
+  static constexpr int kMaxConsecutiveAcceptFailures = 5;
+  static constexpr absl::Duration kAcceptRetryDelay = absl::Milliseconds(50);
+  static constexpr int kMaxGattAdvertisementSlots = 15;
+  static constexpr int kMaxL2capAdvRequestsPerConnection = 32;
+  static constexpr absl::Duration kDefaultL2capAdvFetchTimeout =
+      absl::Seconds(5);
 
   SingleThreadExecutor serial_executor_;
+  SingleThreadExecutor l2cap_adv_fetch_timer_executor_;
+  std::shared_ptr<AsyncScanCleanupState> async_scan_cleanup_state_ =
+      std::make_shared<AsyncScanCleanupState>();
+
+  absl::Mutex l2cap_adv_fetch_mutex_;
+  bool is_l2cap_adv_fetch_shutdown_ ABSL_GUARDED_BY(l2cap_adv_fetch_mutex_) =
+      false;
+  std::shared_ptr<L2capAdvFetchState> active_l2cap_adv_fetch_
+      ABSL_GUARDED_BY(l2cap_adv_fetch_mutex_);
+  absl::Duration l2cap_adv_fetch_timeout_
+      ABSL_GUARDED_BY(l2cap_adv_fetch_mutex_) = kDefaultL2capAdvFetchTimeout;
 
   mutable absl::Mutex mutex_;
   BluetoothRadio& radio_ ABSL_GUARDED_BY(mutex_);
@@ -363,13 +484,19 @@ class Ble final : public PcpMedium {
   std::unique_ptr<GattServer> gatt_server_ ABSL_GUARDED_BY(mutex_);
   absl::flat_hash_map<int, std::pair<std::string, ByteArray>>
       gatt_advertisements_ ABSL_GUARDED_BY(mutex_);
-  absl::flat_hash_set<api::ble::GattCharacteristic> hosted_gatt_characteristics_
+  absl::flat_hash_map<int, api::ble::GattCharacteristic>
+      hosted_gatt_characteristics_ ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_map<std::string, ScanningInfo> scanned_service_ids_
       ABSL_GUARDED_BY(mutex_);
-  absl::flat_hash_set<std::string> scanned_service_ids_ ABSL_GUARDED_BY(mutex_);
-  // This map has the same purpose as the set above, but is used only by
+  std::optional<PowerLevel> current_scan_power_level_ ABSL_GUARDED_BY(mutex_);
+  bool current_scan_include_dct_ ABSL_GUARDED_BY(mutex_) = false;
+  bool is_medium_scanning_paused_ ABSL_GUARDED_BY(mutex_) = false;
+  bool is_environment_congested_ ABSL_GUARDED_BY(mutex_) = false;
+  std::optional<absl::Time> scan_pause_start_time_ ABSL_GUARDED_BY(mutex_);
+  uint64_t next_async_scan_session_id_ ABSL_GUARDED_BY(mutex_) = 0;
+  // This map has the same purpose as the map above, but is used only by
   // the async StartScanning method.
-  absl::flat_hash_map<std::string,
-                      std::unique_ptr<api::ble::BleMedium::ScanningSession>>
+  absl::flat_hash_map<std::string, AsyncScanningSession>
       service_ids_to_scanning_sessions_ ABSL_GUARDED_BY(mutex_);
   // Save advertising sessions by service id, used by the async StartAdvertising
   // method.
@@ -418,6 +545,20 @@ class Ble final : public PcpMedium {
       std::string,
       absl::flat_hash_map<api::ble::BleL2capSocket*, BleL2capSocket>>
       l2cap_incoming_service_id_to_sockets_ ABSL_GUARDED_BY(mutex_);
+
+  absl::AnyInvocable<bool(const api::ble::BleAdvertisementData&,
+                          api::ble::AdvertiseParameters)>
+      start_advertising_hook_for_testing_ ABSL_GUARDED_BY(mutex_);
+  absl::AnyInvocable<bool()> stop_advertising_hook_for_testing_
+      ABSL_GUARDED_BY(mutex_);
+  absl::AnyInvocable<bool(PowerLevel, bool)> start_scanning_hook_for_testing_
+      ABSL_GUARDED_BY(mutex_);
+  absl::AnyInvocable<bool()> stop_scanning_hook_for_testing_
+      ABSL_GUARDED_BY(mutex_);
+  absl::AnyInvocable<std::unique_ptr<api::ble::BleMedium::ScanningSession>(
+      const Uuid&, api::ble::TxPowerLevel,
+      api::ble::BleMedium::ScanningCallback)>
+      start_async_scanning_hook_for_testing_ ABSL_GUARDED_BY(mutex_);
 
   Lender<Ble*> lender_{this};
 };

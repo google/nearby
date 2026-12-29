@@ -25,12 +25,14 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "connections/implementation/client_proxy.h"
@@ -38,6 +40,7 @@
 #include "connections/implementation/mediums/ble/advertisement_read_result.h"
 #include "connections/implementation/mediums/ble/ble_advertisement.h"
 #include "connections/implementation/mediums/ble/ble_advertisement_header.h"
+#include "connections/implementation/mediums/ble/ble_l2cap_packet.h"
 #include "connections/implementation/mediums/ble/ble_socket.h"
 #include "connections/implementation/mediums/ble/ble_utils.h"
 #include "connections/implementation/mediums/ble/bloom_filter.h"
@@ -60,6 +63,7 @@
 #include "internal/platform/feature_flags.h"
 #include "internal/platform/implementation/ble.h"
 #include "internal/platform/implementation/platform.h"
+#include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/os_name.h"
 #include "internal/platform/runnable.h"
@@ -86,7 +90,59 @@ void AssumeHeld(absl::Mutex& m) ABSL_ASSERT_EXCLUSIVE_LOCK(m) {}
 }  // namespace
 
 Ble::Ble(BluetoothRadio& radio)
-    : radio_(radio), adapter_(radio_.GetBluetoothAdapter()) {}
+    : radio_(radio), adapter_(radio_.GetBluetoothAdapter()) {
+  absl::MutexLock lock(async_scan_cleanup_state_->mutex);
+  async_scan_cleanup_state_->ble = this;
+  {
+    absl::MutexLock ble_lock(mutex_);
+    discovered_peripheral_tracker_.SetCongestionCallback(
+        [borrowable = lender_.GetBorrowable()](bool congested) {
+          Borrowed<Ble*> borrowed = borrowable.Borrow();
+          if (!borrowed) {
+            return;
+          }
+          Ble* ble = *borrowed;
+          ble->RunOnBleThread([borrowable, congested]() {
+            Borrowed<Ble*> inner_borrowed = borrowable.Borrow();
+            if (!inner_borrowed) {
+              return;
+            }
+            Ble* inner_ble = *inner_borrowed;
+            absl::MutexLock lock(inner_ble->mutex_);
+            if (inner_ble->is_environment_congested_ == congested) {
+              return;
+            }
+            inner_ble->is_environment_congested_ = congested;
+            if (FeatureFlags::GetInstance()
+                    .GetFlags()
+                    .enable_ble_v2_async_scanning ||
+                inner_ble->is_medium_scanning_paused_ ||
+                inner_ble->scanned_service_ids_.empty()) {
+              return;
+            }
+            ScanningInfo effective =
+                inner_ble->ComputeEffectiveScanConfigLocked();
+            if (inner_ble->current_scan_power_level_ != effective.power_level ||
+                inner_ble->current_scan_include_dct_ !=
+                    effective.include_dct_advertisement) {
+              if (inner_ble->current_scan_power_level_.has_value()) {
+                inner_ble->StopPlatformScanningLocked();
+              }
+              if (inner_ble->StartPlatformScanningLocked(
+                      effective.power_level,
+                      effective.include_dct_advertisement)) {
+                inner_ble->current_scan_power_level_ = effective.power_level;
+                inner_ble->current_scan_include_dct_ =
+                    effective.include_dct_advertisement;
+              } else {
+                inner_ble->current_scan_power_level_.reset();
+                inner_ble->current_scan_include_dct_ = false;
+              }
+            }
+          });
+        });
+  }
+}
 
 Ble::~Ble() {
   // Destructor is not taking locks, but methods it is calling are.
@@ -98,7 +154,8 @@ Ble::~Ble() {
     }
   } else {
     while (!scanned_service_ids_.empty()) {
-      StopScanning(*scanned_service_ids_.begin());
+      std::string service_id = scanned_service_ids_.begin()->first;
+      StopScanning(service_id);
     }
   }
   while (!advertising_infos_.empty()) {
@@ -115,7 +172,25 @@ Ble::~Ble() {
     StopAcceptingL2capConnections(service_id);
   }
 
+  {
+    absl::MutexLock lock(async_scan_cleanup_state_->mutex);
+    async_scan_cleanup_state_->shutdown = true;
+    async_scan_cleanup_state_->ble = nullptr;
+  }
   lender_.Release();
+
+  // Cancel and unblock any in-flight L2CAP advertisement fetch before shutting
+  // down `discovered_peripheral_tracker_` so `GattFetchingLoop()` cannot hang.
+  std::shared_ptr<L2capAdvFetchState> active_fetch;
+  {
+    absl::MutexLock lock(l2cap_adv_fetch_mutex_);
+    is_l2cap_adv_fetch_shutdown_ = true;
+    active_fetch = std::move(active_l2cap_adv_fetch_);
+  }
+  if (active_fetch != nullptr) {
+    active_fetch->CancelAndClose();
+  }
+  discovered_peripheral_tracker_.Shutdown();
 
   absl::flat_hash_map<
       std::string,
@@ -146,6 +221,7 @@ Ble::~Ble() {
 
   serial_executor_.Shutdown();
   accept_loops_runner_.Shutdown();
+  l2cap_adv_fetch_timer_executor_.Shutdown();
   instant_on_lost_manager_.Shutdown();
 }
 
@@ -190,6 +266,10 @@ ErrorOr<bool> Ble::StartAdvertising(const std::string& service_id,
     LOG(INFO) << "Can't turn on BLE advertising. BLE is not available.";
     return {Error(OperationResultCode::MEDIUM_UNAVAILABLE_BLE_NOT_AVAILABLE)};
   }
+
+  // Preempt any background InstantOnLost advertisement before claiming a
+  // controller slot for foreground advertising.
+  instant_on_lost_manager_.PreemptOnLostAdvertising();
 
   if (advertising_type == AdvertisingType::kDct) {
     advertising_infos_.insert(
@@ -269,25 +349,11 @@ bool Ble::StopAdvertising(const std::string& service_id) {
   advertising_infos_.erase(service_id);
   medium_.StopAdvertising();
 
-  // Remove the GATT advertisements.
-  gatt_advertisements_.clear();
+  // Remove only this service's GATT advertisement slot.
+  ClearServiceGattAdvertisementsLocked(service_id);
 
   // Restart the BLE advertisement if there is still an advertiser.
   if (!advertising_infos_.empty()) {
-    if (!hosted_gatt_characteristics_.empty()) {
-      // Set the value of characteristic to empty if there is still an
-      // advertiser.
-      ByteArray empty_value = {};
-      for (const auto& characteristic : hosted_gatt_characteristics_) {
-        if (!gatt_server_->UpdateCharacteristic(characteristic, empty_value)) {
-          LOG(ERROR) << "Failed to clear characteristic uuid="
-                     << std::string(characteristic.uuid)
-                     << " after stopping BLE advertisement for service_id="
-                     << service_id;
-        }
-      }
-      hosted_gatt_characteristics_.clear();
-    }
     const std::string& new_service_id = advertising_infos_.begin()->first;
     if (!StartAdvertisingLocked(new_service_id)) {
       LOG(ERROR) << "Failed to restart BLE advertisement after stopping "
@@ -457,105 +523,64 @@ ErrorOr<bool> Ble::StartScanning(const std::string& service_id, Pcp pcp,
       service_id, include_dct_advertisement, pcp, std::move(callback),
       mediums::bleutils::kCopresenceServiceUuid);
 
-  // Check if scan has been activated, if yes, no need to notify client
-  // to scan again.
-  if (!scanned_service_ids_.empty()) {
-    scanned_service_ids_.insert(service_id);
-    LOG(INFO) << "Turned on BLE scanning with service id=" << service_id
-              << " without start client scanning";
+  const bool had_active_scan = !scanned_service_ids_.empty();
+  const bool had_running_platform_scan = current_scan_power_level_.has_value();
+  const std::optional<PowerLevel> previous_power_level =
+      current_scan_power_level_;
+  const bool previous_include_dct = current_scan_include_dct_;
+
+  scanned_service_ids_.insert(
+      {service_id,
+       ScanningInfo{.power_level = power_level,
+                    .include_dct_advertisement = include_dct_advertisement}});
+
+  // While scanning is paused, record the service and defer platform
+  // reconfiguration until ResumeMediumScanning().
+  if (is_medium_scanning_paused_) {
+    LOG(INFO) << "Recorded BLE scanning for service id=" << service_id
+              << " while medium scanning is paused.";
     return {true};
   }
 
-  scanned_service_ids_.insert(service_id);
-  // TODO(b/213835576): We should re-start scanning once the power level is
-  // changed.
-  if (include_dct_advertisement) {
-    std::vector<Uuid> service_uuids = {
-        mediums::bleutils::kCopresenceServiceUuid,
-        mediums::bleutils::kDctServiceUuid};
-    if (!medium_.StartMultipleServicesScanning(
-            service_uuids, PowerLevelToTxPowerLevel(power_level),
-            {
-                .advertisement_found_cb =
-                    [this](BlePeripheral peripheral,
-                           BleAdvertisementData advertisement_data) {
-                      RunOnBleThread([this, peripheral = std::move(peripheral),
-                                      advertisement_data]() {
-                        absl::MutexLock lock(mutex_);
-                        discovered_peripheral_tracker_
-                            .ProcessFoundBleAdvertisement(
-                                std::move(peripheral), advertisement_data,
-                                [this](BlePeripheral peripheral, int num_slots,
-                                       int psm,
-                                       const std::vector<std::string>&
-                                           interesting_service_ids,
-                                       mediums::AdvertisementReadResult&
-                                           advertisement_read_result) {
-                                  // Th`mutex_` is already held here. Use
-                                  // `AssumeHeld` tell the thread
-                                  // annotation static analysis that
-                                  // `mutex_` is already exclusively
-                                  // locked.
-                                  AssumeHeld(mutex_);
-                                  ProcessFetchGattAdvertisementsRequest(
-                                      std::move(peripheral), num_slots, psm,
-                                      interesting_service_ids,
-                                      advertisement_read_result);
-                                });
-                      });
-                    },
-            })) {
-      LOG(INFO) << "Failed to start scan of multiple BLE services.";
-      discovered_peripheral_tracker_.StopTracking(service_id);
-      // Erase the service id that is just added.
-      scanned_service_ids_.erase(service_id);
-      return {Error(OperationResultCode::CONNECTIVITY_BLE_SCAN_FAILURE)};
-    }
+  ScanningInfo effective = ComputeEffectiveScanConfigLocked();
 
-  } else {
-    if (!medium_.StartScanning(
-            mediums::bleutils::kCopresenceServiceUuid,
-            PowerLevelToTxPowerLevel(power_level),
-            {
-                .advertisement_found_cb =
-                    [this](BlePeripheral peripheral,
-                           BleAdvertisementData advertisement_data) {
-                      RunOnBleThread([this, peripheral = std::move(peripheral),
-                                      advertisement_data]() {
-                        absl::MutexLock lock(mutex_);
-                        discovered_peripheral_tracker_
-                            .ProcessFoundBleAdvertisement(
-                                std::move(peripheral), advertisement_data,
-                                [this](BlePeripheral peripheral, int num_slots,
-                                       int psm,
-                                       const std::vector<std::string>&
-                                           interesting_service_ids,
-                                       mediums::AdvertisementReadResult&
-                                           advertisement_read_result) {
-                                  // Th`mutex_` is already held here. Use
-                                  // `AssumeHeld` tell the thread
-                                  // annotation static analysis that
-                                  // `mutex_` is already exclusively
-                                  // locked.
-                                  AssumeHeld(mutex_);
-                                  ProcessFetchGattAdvertisementsRequest(
-                                      std::move(peripheral), num_slots, psm,
-                                      interesting_service_ids,
-                                      advertisement_read_result);
-                                });
-                      });
-                    },
-            })) {
-      LOG(INFO) << "Failed to start scan of BLE services.";
-      discovered_peripheral_tracker_.StopTracking(service_id);
-      // Erase the service id that is just added.
-      scanned_service_ids_.erase(service_id);
-      return {Error(OperationResultCode::CONNECTIVITY_BLE_SCAN_FAILURE)};
-    }
+  if (had_running_platform_scan &&
+      previous_power_level == effective.power_level &&
+      effective.include_dct_advertisement == previous_include_dct) {
+    LOG(INFO) << "Turned on BLE scanning with service id=" << service_id
+              << " without restarting client scanning";
+    return {true};
   }
 
-  // Set up lost timer.
-  StartLostTimer();
+  if (had_running_platform_scan) {
+    StopPlatformScanningLocked();
+  }
+
+  if (!StartPlatformScanningLocked(effective.power_level,
+                                   effective.include_dct_advertisement)) {
+    LOG(INFO) << "Failed to start scan of BLE services.";
+    discovered_peripheral_tracker_.StopTracking(service_id);
+    scanned_service_ids_.erase(service_id);
+    if (had_running_platform_scan && previous_power_level.has_value()) {
+      if (!StartPlatformScanningLocked(*previous_power_level,
+                                       previous_include_dct)) {
+        current_scan_power_level_.reset();
+        current_scan_include_dct_ = false;
+      }
+    } else {
+      current_scan_power_level_.reset();
+      current_scan_include_dct_ = false;
+    }
+    return {Error(OperationResultCode::CONNECTIVITY_BLE_SCAN_FAILURE)};
+  }
+
+  current_scan_power_level_ = effective.power_level;
+  current_scan_include_dct_ = effective.include_dct_advertisement;
+
+  // Set up lost timer if this is the first scanner and scanning is not paused.
+  if (!had_active_scan && !is_medium_scanning_paused_) {
+    StartLostTimer();
+  }
 
   LOG(INFO) << "Turned on BLE scanning with service id=" << service_id;
   return {true};
@@ -568,6 +593,7 @@ bool Ble::StopScanning(const std::string& service_id) {
       return false;
     }
     if (service_ids_to_scanning_sessions_.empty()) {
+      is_medium_scanning_paused_ = false;
       StopLostTimer();
     }
     return true;
@@ -584,25 +610,96 @@ bool Ble::StopScanning(const std::string& service_id) {
 
   scanned_service_ids_.erase(service_id);
 
-  // If still has scanner, don't stop the client scanning.
+  // If still has scanner, reconfigure only if not paused and effective scan
+  // parameters changed.
   if (!scanned_service_ids_.empty()) {
+    if (is_medium_scanning_paused_) {
+      return true;
+    }
+    ScanningInfo effective = ComputeEffectiveScanConfigLocked();
+    if (current_scan_power_level_ != effective.power_level ||
+        effective.include_dct_advertisement != current_scan_include_dct_) {
+      if (current_scan_power_level_.has_value()) {
+        StopPlatformScanningLocked();
+      }
+      if (StartPlatformScanningLocked(effective.power_level,
+                                      effective.include_dct_advertisement)) {
+        current_scan_power_level_ = effective.power_level;
+        current_scan_include_dct_ = effective.include_dct_advertisement;
+      } else {
+        current_scan_power_level_.reset();
+        current_scan_include_dct_ = false;
+        LOG(WARNING) << "Failed to reconfigure BLE scanning after stopping "
+                     << service_id;
+      }
+    }
     return true;
   }
 
   // If no more scanning activities, then stop client scanning.
   LOG(INFO) << "Turned off BLE client scanning";
+  current_scan_power_level_.reset();
+  current_scan_include_dct_ = false;
+  is_medium_scanning_paused_ = false;
+  is_environment_congested_ = false;
+  scan_pause_start_time_.reset();
+  discovered_peripheral_tracker_.ResetCongestionMonitor();
   StopLostTimer();
-  return medium_.StopScanning();
+  return StopPlatformScanningLocked();
 }
 
 bool Ble::PauseMediumScanning() {
   absl::MutexLock lock(mutex_);
-  return medium_.PauseMediumScanning();
+  if (!medium_.PauseMediumScanning()) {
+    return false;
+  }
+  is_medium_scanning_paused_ = true;
+  scan_pause_start_time_ = SystemClock::ElapsedRealtime();
+  StopLostTimer();
+  return true;
 }
 
 bool Ble::ResumeMediumScanning() {
   absl::MutexLock lock(mutex_);
-  return medium_.ResumeMediumScanning();
+  if (!medium_.ResumeMediumScanning()) {
+    return false;
+  }
+  is_medium_scanning_paused_ = false;
+  if (scan_pause_start_time_.has_value()) {
+    absl::Duration paused_for =
+        SystemClock::ElapsedRealtime() - *scan_pause_start_time_;
+    if (paused_for > absl::ZeroDuration()) {
+      discovered_peripheral_tracker_.ShiftCongestionPause(paused_for);
+    }
+    scan_pause_start_time_.reset();
+  }
+  const bool async_scanning =
+      FeatureFlags::GetInstance().GetFlags().enable_ble_v2_async_scanning;
+  if (!async_scanning && !scanned_service_ids_.empty()) {
+    ScanningInfo effective = ComputeEffectiveScanConfigLocked();
+    if (current_scan_power_level_ != effective.power_level ||
+        effective.include_dct_advertisement != current_scan_include_dct_) {
+      if (current_scan_power_level_.has_value()) {
+        StopPlatformScanningLocked();
+      }
+      if (StartPlatformScanningLocked(effective.power_level,
+                                      effective.include_dct_advertisement)) {
+        current_scan_power_level_ = effective.power_level;
+        current_scan_include_dct_ = effective.include_dct_advertisement;
+      } else {
+        current_scan_power_level_.reset();
+        current_scan_include_dct_ = false;
+        LOG(WARNING) << "Failed to reconfigure BLE scanning on resume.";
+      }
+    }
+  }
+  bool has_active_scanners = async_scanning
+                                 ? !service_ids_to_scanning_sessions_.empty()
+                                 : !scanned_service_ids_.empty();
+  if (has_active_scanners) {
+    StartLostTimer();
+  }
+  return true;
 }
 
 bool Ble::IsScanning(const std::string& service_id) const {
@@ -660,13 +757,31 @@ ErrorOr<bool> Ble::StartAcceptingConnections(
   accept_loops_runner_.Execute(
       "ble-accept", [this, service_id, callback = std::move(callback),
                      server_socket = std::move(owned_server_socket)]() mutable {
+        int consecutive_failures = 0;
         while (true) {
           BleSocket client_socket = server_socket.Accept();
           if (!client_socket.IsValid()) {
+            bool still_accepting = false;
+            {
+              absl::MutexLock lock(mutex_);
+              const auto server_it = server_sockets_.find(service_id);
+              still_accepting =
+                  server_it != server_sockets_.end() &&
+                  &server_it->second.GetImpl() == &server_socket.GetImpl();
+            }
+            if (still_accepting &&
+                ++consecutive_failures < kMaxConsecutiveAcceptFailures) {
+              LOG(WARNING) << "Transient Ble GATT accept failure ("
+                           << consecutive_failures << "/"
+                           << kMaxConsecutiveAcceptFailures << "); retrying.";
+              absl::SleepFor(kAcceptRetryDelay);
+              continue;
+            }
             LOG(WARNING) << "The client Ble GATT socket to accept is invalid.";
             server_socket.Close();
             break;
           }
+          consecutive_failures = 0;
           LOG(INFO) << "The client Ble GATT socket has been accepted.";
           {
             absl::MutexLock lock(mutex_);
@@ -742,13 +857,31 @@ ErrorOr<int> Ble::StartAcceptingL2capConnections(
       "ble-l2cap-accept",
       [this, service_id, callback = std::move(callback),
        server_socket = std::move(owned_server_socket)]() mutable {
+        int consecutive_failures = 0;
         while (true) {
           BleL2capSocket client_socket = server_socket.Accept();
           if (!client_socket.IsValid()) {
+            bool still_accepting = false;
+            {
+              absl::MutexLock lock(mutex_);
+              const auto server_it = l2cap_server_sockets_.find(service_id);
+              still_accepting =
+                  server_it != l2cap_server_sockets_.end() &&
+                  &server_it->second.GetImpl() == &server_socket.GetImpl();
+            }
+            if (still_accepting &&
+                ++consecutive_failures < kMaxConsecutiveAcceptFailures) {
+              LOG(WARNING) << "Transient Ble L2CAP accept failure ("
+                           << consecutive_failures << "/"
+                           << kMaxConsecutiveAcceptFailures << "); retrying.";
+              absl::SleepFor(kAcceptRetryDelay);
+              continue;
+            }
             LOG(WARNING) << "The client L2CAP socket to accept is invalid.";
             server_socket.Close();
             break;
           }
+          consecutive_failures = 0;
           LOG(INFO) << "The client L2CAP socket has been accepted.";
           bool is_accepting = false;
           {
@@ -827,13 +960,31 @@ ErrorOr<bool> Ble::StartAcceptingConnections(
       "ble-accept",
       [this, service_id = service_id, callback = std::move(callback),
        server_socket = std::move(owned_server_socket)]() mutable {
+        int consecutive_failures = 0;
         while (true) {
           BleSocket client_socket = server_socket.Accept();
           if (!client_socket.IsValid()) {
+            bool still_accepting = false;
+            {
+              absl::MutexLock lock(mutex_);
+              const auto server_it = server_sockets_.find(service_id);
+              still_accepting =
+                  server_it != server_sockets_.end() &&
+                  &server_it->second.GetImpl() == &server_socket.GetImpl();
+            }
+            if (still_accepting &&
+                ++consecutive_failures < kMaxConsecutiveAcceptFailures) {
+              LOG(WARNING) << "Transient Ble GATT accept failure ("
+                           << consecutive_failures << "/"
+                           << kMaxConsecutiveAcceptFailures << "); retrying.";
+              absl::SleepFor(kAcceptRetryDelay);
+              continue;
+            }
             LOG(WARNING) << "The client socket to accept is invalid.";
             server_socket.Close();
             break;
           } else {
+            consecutive_failures = 0;
             LOG(INFO) << "The client Ble GATT socket has been accepted.";
           }
           {
@@ -915,13 +1066,31 @@ ErrorOr<int> Ble::StartAcceptingL2capConnections(
       "ble-l2cap-accept",
       [this, service_id, callback = std::move(callback),
        server_socket = std::move(owned_server_socket)]() mutable {
+        int consecutive_failures = 0;
         while (true) {
           BleL2capSocket client_socket = server_socket.Accept();
           if (!client_socket.IsValid()) {
+            bool still_accepting = false;
+            {
+              absl::MutexLock lock(mutex_);
+              const auto server_it = l2cap_server_sockets_.find(service_id);
+              still_accepting =
+                  server_it != l2cap_server_sockets_.end() &&
+                  &server_it->second.GetImpl() == &server_socket.GetImpl();
+            }
+            if (still_accepting &&
+                ++consecutive_failures < kMaxConsecutiveAcceptFailures) {
+              LOG(WARNING) << "Transient Ble L2CAP accept failure ("
+                           << consecutive_failures << "/"
+                           << kMaxConsecutiveAcceptFailures << "); retrying.";
+              absl::SleepFor(kAcceptRetryDelay);
+              continue;
+            }
             LOG(WARNING) << "The client L2CAP socket to accept is invalid.";
             server_socket.Close();
             break;
           } else {
+            consecutive_failures = 0;
             LOG(INFO) << "The client L2CAP socket has been accepted.";
           }
           api::ble::BleL2capSocket* socket_ptr = &client_socket.GetImpl();
@@ -942,14 +1111,8 @@ ErrorOr<int> Ble::StartAcceptingL2capConnections(
             server_socket.Close();
             break;
           }
-          std::unique_ptr<mediums::BleSocket> ble_socket =
-              mediums::BleSocket::CreateWithL2capSocket(
-                  client_socket,
-                  mediums::bleutils::GenerateHash(
-                      service_id,
-                      mediums::BleAdvertisement::kServiceIdHashLength));
-          Exception exception =
-              ble_socket->ProcessIncomingL2capPacketValidation();
+          IncomingL2capResult l2cap_result =
+              HandleIncomingL2capConnection(client_socket);
           bool is_accepting_after_validation = false;
           {
             absl::MutexLock lock(mutex_);
@@ -965,22 +1128,32 @@ ErrorOr<int> Ble::StartAcceptingL2capConnections(
             is_accepting_after_validation =
                 was_pending && server_it != l2cap_server_sockets_.end() &&
                 &server_it->second.GetImpl() == &server_socket.GetImpl();
-            if (exception.Ok() && is_accepting_after_validation) {
+            if (l2cap_result == IncomingL2capResult::kDataConnectionReady &&
+                is_accepting_after_validation) {
               RegisterIncomingL2capSocketLocked(service_id, client_socket);
             }
           }
           if (!is_accepting_after_validation) {
-            ble_socket->Close();
+            client_socket.Close();
             server_socket.Close();
             break;
           }
-          if (!exception.Ok()) {
-            LOG(WARNING)
-                << "Failed to process incoming L2CAP packet validation: "
-                << exception.value;
-            ble_socket->Close();
+          if (l2cap_result == IncomingL2capResult::kHandledAdvertisementFetch) {
+            client_socket.Close();
             continue;
           }
+          if (l2cap_result != IncomingL2capResult::kDataConnectionReady) {
+            LOG(WARNING)
+                << "Failed to process incoming L2CAP packet validation.";
+            client_socket.Close();
+            continue;
+          }
+          std::unique_ptr<mediums::BleSocket> ble_socket =
+              mediums::BleSocket::CreateWithL2capSocket(
+                  client_socket,
+                  mediums::bleutils::GenerateHash(
+                      service_id,
+                      mediums::BleAdvertisement::kServiceIdHashLength));
           if (callback) {
             callback(std::move(ble_socket), service_id);
           }
@@ -1314,12 +1487,9 @@ bool Ble::IsAdvertisementGattServerRunningLocked() {
   return gatt_server_ && gatt_server_->IsValid();
 }
 
-bool Ble::StartAdvertisementGattServerLocked(
-    const std::string& service_id, const ByteArray& gatt_advertisement) {
+bool Ble::EnsureAdvertisementGattServerRunningLocked() {
   if (IsAdvertisementGattServerRunningLocked()) {
-    LOG(INFO) << "Advertisement GATT server is not started because one "
-                 "is already running.";
-    return false;
+    return true;
   }
 
   std::unique_ptr<GattServer> gatt_server =
@@ -1329,18 +1499,82 @@ bool Ble::StartAdvertisementGattServerLocked(
     return false;
   }
 
-  if (!GenerateAdvertisementCharacteristic(
-          /*slot=*/0, gatt_advertisement, *gatt_server)) {
-    gatt_server->Stop();
+  hosted_gatt_characteristics_.clear();
+  gatt_server_ = std::move(gatt_server);
+  return true;
+}
+
+bool Ble::RegisterGattAdvertisementLocked(const std::string& service_id,
+                                          const ByteArray& gatt_advertisement) {
+  const bool started_new_server = !IsAdvertisementGattServerRunningLocked();
+  if (!EnsureAdvertisementGattServerRunningLocked()) {
     return false;
   }
 
-  // Insert the advertisements into their open advertisement slots.
-  gatt_advertisements_.insert(
-      {/*slot=*/0, std::make_pair(service_id, gatt_advertisement)});
+  int slot = -1;
+  for (const auto& [existing_slot, entry] : gatt_advertisements_) {
+    if (entry.first == service_id) {
+      slot = existing_slot;
+      break;
+    }
+  }
+  if (slot < 0) {
+    for (int candidate = 0; candidate < kMaxGattAdvertisementSlots;
+         ++candidate) {
+      if (!gatt_advertisements_.contains(candidate)) {
+        slot = candidate;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    LOG(WARNING) << "No free GATT advertisement slots available for "
+                 << service_id;
+    return false;
+  }
 
-  gatt_server_ = std::move(gatt_server);
+  auto hosted_it = hosted_gatt_characteristics_.find(slot);
+  bool characteristic_ok = false;
+  if (hosted_it != hosted_gatt_characteristics_.end()) {
+    characteristic_ok = gatt_server_->UpdateCharacteristic(hosted_it->second,
+                                                           gatt_advertisement);
+  } else {
+    characteristic_ok = GenerateAdvertisementCharacteristic(
+        slot, gatt_advertisement, *gatt_server_);
+  }
+
+  if (!characteristic_ok) {
+    if (started_new_server && gatt_advertisements_.empty()) {
+      StopAdvertisementGattServerLocked();
+    }
+    return false;
+  }
+
+  gatt_advertisements_.insert_or_assign(
+      slot, std::make_pair(service_id, gatt_advertisement));
   return true;
+}
+
+void Ble::ClearServiceGattAdvertisementsLocked(const std::string& service_id) {
+  for (auto it = gatt_advertisements_.begin();
+       it != gatt_advertisements_.end();) {
+    if (it->second.first == service_id) {
+      int slot = it->first;
+      auto char_it = hosted_gatt_characteristics_.find(slot);
+      if (char_it != hosted_gatt_characteristics_.end() &&
+          IsAdvertisementGattServerRunningLocked()) {
+        ByteArray empty_value = {};
+        if (!gatt_server_->UpdateCharacteristic(char_it->second, empty_value)) {
+          LOG(ERROR) << "Failed to clear characteristic uuid="
+                     << std::string(char_it->second.uuid)
+                     << " for service_id=" << service_id;
+        }
+      }
+      gatt_advertisements_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
 }
 
 bool Ble::GenerateAdvertisementCharacteristic(
@@ -1366,9 +1600,264 @@ bool Ble::GenerateAdvertisementCharacteristic(
                  "server for the advertisement.";
     return false;
   }
-  hosted_gatt_characteristics_.insert(gatt_characteristic.value());
+  hosted_gatt_characteristics_.insert_or_assign(slot,
+                                                gatt_characteristic.value());
 
   return true;
+}
+
+Ble::L2capAdvFetchStatus Ble::FetchAdvertisementsOverL2cap(
+    BlePeripheral& peripheral, int psm,
+    const std::vector<std::string>& interesting_service_ids,
+    mediums::AdvertisementReadResult& advertisement_read_result) {
+  if (!NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::
+              kRefactorBleL2cap) ||
+      psm <= mediums::BleAdvertisementHeader::kDefaultPsmValue ||
+      interesting_service_ids.empty()) {
+    return L2capAdvFetchStatus::kFallbackToGatt;
+  }
+
+  api::ble::BleMedium* medium_impl = nullptr;
+  {
+    absl::MutexLock lock(mutex_);
+    if (!IsAvailableLocked()) {
+      return L2capAdvFetchStatus::kFallbackToGatt;
+    }
+    medium_impl = medium_.GetImpl();
+  }
+  if (medium_impl == nullptr) {
+    return L2capAdvFetchStatus::kFallbackToGatt;
+  }
+  std::optional<api::ble::BlePeripheral::UniqueId> peripheral_id =
+      peripheral.GetUniqueId();
+  if (!peripheral_id.has_value()) {
+    return L2capAdvFetchStatus::kFallbackToGatt;
+  }
+
+  auto fetch_state = std::make_shared<L2capAdvFetchState>();
+  absl::Duration fetch_timeout = kDefaultL2capAdvFetchTimeout;
+  {
+    absl::MutexLock lock(l2cap_adv_fetch_mutex_);
+    if (is_l2cap_adv_fetch_shutdown_) {
+      return L2capAdvFetchStatus::kFallbackToGatt;
+    }
+    active_l2cap_adv_fetch_ = fetch_state;
+    fetch_timeout = l2cap_adv_fetch_timeout_;
+  }
+  absl::Cleanup active_fetch_cleanup = [this, fetch_state]() {
+    absl::MutexLock lock(l2cap_adv_fetch_mutex_);
+    if (active_l2cap_adv_fetch_ == fetch_state) {
+      active_l2cap_adv_fetch_.reset();
+    }
+  };
+
+  ThreadTimer timeout_timer(
+      l2cap_adv_fetch_timer_executor_, "l2cap_adv_fetch_timeout", fetch_timeout,
+      [fetch_state]() {
+        LOG(WARNING) << "L2CAP advertisement fetch timed out; closing socket.";
+        fetch_state->CancelAndClose(/*is_timeout=*/true);
+      });
+
+  BlePeripheral l2cap_peripheral = peripheral;
+  l2cap_peripheral.SetPsm(psm);
+  BleL2capSocket l2cap_socket(
+      l2cap_peripheral,
+      medium_impl->ConnectOverL2cap(
+          psm, interesting_service_ids.front(),
+          PowerLevelToTxPowerLevel(PowerLevel::kHighPower), *peripheral_id,
+          &fetch_state->cancel_flag));
+  if (!l2cap_socket.IsValid()) {
+    timeout_timer.Cancel();
+    bool timed_out = false;
+    {
+      absl::MutexLock lock(fetch_state->mutex);
+      timed_out = fetch_state->timed_out;
+    }
+    return timed_out ? L2capAdvFetchStatus::kTimedOut
+                     : L2capAdvFetchStatus::kFallbackToGatt;
+  }
+
+  {
+    absl::MutexLock lock(fetch_state->mutex);
+    if (fetch_state->cancelled) {
+      bool timed_out = fetch_state->timed_out;
+      timeout_timer.Cancel();
+      l2cap_socket.Close();
+      return timed_out ? L2capAdvFetchStatus::kTimedOut
+                       : L2capAdvFetchStatus::kFallbackToGatt;
+    }
+    fetch_state->socket = l2cap_socket;
+  }
+
+  bool fetch_ok = true;
+  std::vector<ByteArray> fetched_advertisements;
+  for (const std::string& service_id : interesting_service_ids) {
+    if (fetch_state->cancel_flag.Cancelled()) {
+      fetch_ok = false;
+      break;
+    }
+    absl::StatusOr<ByteArray> request_bytes =
+        mediums::BleL2capPacket::ByteArrayForRequestAdvertisement(service_id);
+    if (!request_bytes.ok()) {
+      continue;
+    }
+    if (!l2cap_socket.GetOutputStream()
+             .Write(request_bytes->AsStringView())
+             .Ok()) {
+      fetch_ok = false;
+      break;
+    }
+    absl::StatusOr<mediums::BleL2capPacket> response =
+        mediums::BleL2capPacket::CreateFromStream(
+            l2cap_socket.GetInputStream());
+    if (!response.ok()) {
+      fetch_ok = false;
+      break;
+    }
+    if (response->IsAdvertisementResponse()) {
+      fetched_advertisements.push_back(response->GetAdvertisement());
+    } else if (!response->IsErrorServiceIdNotFound()) {
+      fetch_ok = false;
+      break;
+    }
+  }
+  if (fetch_ok && !fetch_state->cancel_flag.Cancelled()) {
+    l2cap_socket.GetOutputStream().Write(
+        mediums::BleL2capPacket::ByteArrayForRequestAdvertisementFinish()
+            .AsStringView());
+  }
+  timeout_timer.Cancel();
+  bool timed_out = false;
+  {
+    absl::MutexLock lock(fetch_state->mutex);
+    fetch_state->socket = BleL2capSocket();
+    if (fetch_state->cancelled) {
+      fetch_ok = false;
+    }
+    timed_out = fetch_state->timed_out;
+  }
+  l2cap_socket.Close();
+  if (fetch_ok) {
+    int slot = 0;
+    for (const ByteArray& adv : fetched_advertisements) {
+      advertisement_read_result.AddAdvertisement(slot++, adv);
+    }
+    advertisement_read_result.RecordLastReadStatus(true);
+    return L2capAdvFetchStatus::kSuccess;
+  }
+  return timed_out ? L2capAdvFetchStatus::kTimedOut
+                   : L2capAdvFetchStatus::kFallbackToGatt;
+}
+
+Ble::IncomingL2capResult Ble::HandleIncomingL2capConnection(
+    BleL2capSocket& client_socket) {
+  struct IncomingL2capTimeoutState {
+    absl::Mutex mutex;
+    bool finished ABSL_GUARDED_BY(mutex) = false;
+    bool timed_out ABSL_GUARDED_BY(mutex) = false;
+  };
+  absl::Duration timeout = kDefaultL2capAdvFetchTimeout;
+  {
+    absl::MutexLock lock(l2cap_adv_fetch_mutex_);
+    if (is_l2cap_adv_fetch_shutdown_) {
+      return IncomingL2capResult::kFailed;
+    }
+    timeout = l2cap_adv_fetch_timeout_;
+  }
+  auto timer_state = std::make_shared<IncomingL2capTimeoutState>();
+  ThreadTimer timeout_timer(
+      l2cap_adv_fetch_timer_executor_, "incoming_l2cap_handshake_timeout",
+      timeout, [timer_state, socket_copy = client_socket]() mutable {
+        {
+          absl::MutexLock lock(timer_state->mutex);
+          if (timer_state->finished) {
+            return;
+          }
+          timer_state->timed_out = true;
+        }
+        LOG(WARNING)
+            << "Incoming L2CAP handshake/fetch timed out; closing socket.";
+        socket_copy.Close();
+      });
+  absl::Cleanup stop_timer = [&timer_state, &timeout_timer]() {
+    {
+      absl::MutexLock lock(timer_state->mutex);
+      timer_state->finished = true;
+    }
+    timeout_timer.Cancel();
+  };
+
+  absl::StatusOr<mediums::BleL2capPacket> first_packet =
+      mediums::BleL2capPacket::CreateFromStream(client_socket.GetInputStream());
+  if (!first_packet.ok()) {
+    LOG(WARNING) << "Failed to read initial L2CAP packet: "
+                 << first_packet.status();
+    return IncomingL2capResult::kFailed;
+  }
+
+  if (first_packet->IsDataConnectionRequest()) {
+    Exception write_result = client_socket.GetOutputStream().Write(
+        mediums::BleL2capPacket::ByteArrayForDataConnectionReady()
+            .AsStringView());
+    bool timed_out = false;
+    {
+      absl::MutexLock lock(timer_state->mutex);
+      timer_state->finished = true;
+      timed_out = timer_state->timed_out;
+    }
+    timeout_timer.Cancel();
+    return (write_result.Ok() && !timed_out)
+               ? IncomingL2capResult::kDataConnectionReady
+               : IncomingL2capResult::kFailed;
+  }
+
+  if (!first_packet->IsFetchAdvertisementRequest()) {
+    LOG(WARNING) << "Unexpected initial L2CAP command received.";
+    return IncomingL2capResult::kFailed;
+  }
+
+  mediums::BleL2capPacket current_packet = *first_packet;
+  for (int request_count = 0; request_count < kMaxL2capAdvRequestsPerConnection;
+       ++request_count) {
+    ByteArray requested_hash = current_packet.GetServiceIdHash();
+    std::optional<ByteArray> matched_advertisement;
+    {
+      absl::MutexLock lock(mutex_);
+      for (const auto& [slot, entry] : gatt_advertisements_) {
+        if (mediums::BleL2capPacket::GenerateServiceIdHash(entry.first) ==
+            requested_hash) {
+          matched_advertisement = entry.second;
+          break;
+        }
+      }
+    }
+    ByteArray response_bytes =
+        mediums::BleL2capPacket::ByteArrayForServiceIdNotFound();
+    if (matched_advertisement.has_value()) {
+      absl::StatusOr<ByteArray> encoded =
+          mediums::BleL2capPacket::ByteArrayForResponseAdvertisement(
+              *matched_advertisement);
+      if (encoded.ok()) {
+        response_bytes = *encoded;
+      }
+    }
+    if (!client_socket.GetOutputStream()
+             .Write(response_bytes.AsStringView())
+             .Ok()) {
+      break;
+    }
+
+    absl::StatusOr<mediums::BleL2capPacket> next_packet =
+        mediums::BleL2capPacket::CreateFromStream(
+            client_socket.GetInputStream());
+    if (!next_packet.ok() || next_packet->IsFetchAdvertisementFinished() ||
+        !next_packet->IsFetchAdvertisementRequest()) {
+      break;
+    }
+    current_packet = *next_packet;
+  }
+  return IncomingL2capResult::kHandledAdvertisementFetch;
 }
 
 void Ble::ProcessFetchGattAdvertisementsRequest(
@@ -1381,24 +1870,62 @@ void Ble::ProcessFetchGattAdvertisementsRequest(
     return;
   }
 
-  if (!radio_.IsEnabled()) {
-    LOG(INFO) << "Can't read from an advertisement GATT server because "
-                 "Bluetooth was never turned on.";
+  api::ble::BleMedium* medium_impl = nullptr;
+  {
+    absl::MutexLock lock(mutex_);
+    if (!radio_.IsEnabled()) {
+      LOG(INFO) << "Can't read from an advertisement GATT server because "
+                   "Bluetooth was never turned on.";
+      return;
+    }
+
+    if (!IsAvailableLocked()) {
+      LOG(INFO) << "Can't read from an advertisement GATT server because "
+                   "BLE is not available.";
+      return;
+    }
+    medium_impl = medium_.GetImpl();
+  }
+  if (medium_impl == nullptr) {
     return;
   }
 
-  if (!IsAvailableLocked()) {
-    LOG(INFO) << "Can't read from an advertisement GATT server because "
-                 "BLE is not available.";
+  // Prefer L2CAP advertisement fetching when a valid PSM is advertised,
+  // falling back to GATT on non-timeout L2CAP failures. When L2CAP times out,
+  // record the read failure and skip GATT fallback to avoid doubling latency
+  // on unreachable peers.
+  L2capAdvFetchStatus l2cap_status = FetchAdvertisementsOverL2cap(
+      peripheral, psm, interesting_service_ids, advertisement_read_result);
+  if (l2cap_status == L2capAdvFetchStatus::kSuccess) {
     return;
+  }
+  if (l2cap_status == L2capAdvFetchStatus::kTimedOut) {
+    advertisement_read_result.RecordLastReadStatus(false);
+    LOG(WARNING)
+        << "Skipping GATT fallback after L2CAP advertisement fetch timed out.";
+    return;
+  }
+  {
+    absl::MutexLock lock(l2cap_adv_fetch_mutex_);
+    if (is_l2cap_adv_fetch_shutdown_) {
+      return;
+    }
   }
 
   // Connect to a GATT server, reads advertisement data, and then disconnect
   // from the GATT server.
   bool read_success = true;
-  std::unique_ptr<GattClient> gatt_client = medium_.ConnectToGattServer(
-      std::move(peripheral), PowerLevelToTxPowerLevel(PowerLevel::kHighPower),
-      /*ClientGattConnectionCallback=*/{});
+  std::optional<api::ble::BlePeripheral::UniqueId> peripheral_id =
+      peripheral.GetUniqueId();
+  std::unique_ptr<GattClient> gatt_client =
+      peripheral_id.has_value()
+          ? std::make_unique<GattClient>(medium_impl->ConnectToGattServer(
+                *peripheral_id,
+                PowerLevelToTxPowerLevel(PowerLevel::kHighPower),
+                api::ble::ClientGattConnectionCallback{
+                    .disconnected_cb = []() {},
+                }))
+          : nullptr;
   if (!gatt_client || !gatt_client->IsValid()) {
     advertisement_read_result.RecordLastReadStatus(false);
     LOG(WARNING) << "Failed to connect to GATT server.";
@@ -1490,7 +2017,71 @@ bool Ble::StopAdvertisementGattServerLocked() {
   }
 
   gatt_server_.reset();
+  gatt_advertisements_.clear();
+  hosted_gatt_characteristics_.clear();
   return true;
+}
+
+Ble::ScanningInfo Ble::ComputeEffectiveScanConfigLocked() const {
+  PowerLevel max_power = PowerLevel::kLowPower;
+  bool include_dct = false;
+  for (const auto& [service_id, info] : scanned_service_ids_) {
+    if (info.power_level == PowerLevel::kHighPower) {
+      max_power = PowerLevel::kHighPower;
+    }
+    include_dct = include_dct || info.include_dct_advertisement;
+  }
+  if (is_environment_congested_) {
+    max_power = PowerLevel::kLowPower;
+  }
+  return ScanningInfo{.power_level = max_power,
+                      .include_dct_advertisement = include_dct};
+}
+
+bool Ble::StartPlatformScanningLocked(PowerLevel power_level,
+                                      bool include_dct_advertisement) {
+  if (start_scanning_hook_for_testing_) {
+    return start_scanning_hook_for_testing_(power_level,
+                                            include_dct_advertisement);
+  }
+  BleMedium::ScanCallback scan_callback = {
+      .advertisement_found_cb = [this](
+                                    BlePeripheral peripheral,
+                                    BleAdvertisementData advertisement_data) {
+        RunOnBleThread([this, peripheral = std::move(peripheral),
+                        advertisement_data]() {
+          absl::MutexLock lock(mutex_);
+          discovered_peripheral_tracker_.ProcessFoundBleAdvertisement(
+              std::move(peripheral), advertisement_data,
+              [this](
+                  BlePeripheral peripheral, int num_slots, int psm,
+                  const std::vector<std::string>& interesting_service_ids,
+                  mediums::AdvertisementReadResult& advertisement_read_result) {
+                ProcessFetchGattAdvertisementsRequest(
+                    std::move(peripheral), num_slots, psm,
+                    interesting_service_ids, advertisement_read_result);
+              });
+        });
+      },
+  };
+  if (include_dct_advertisement) {
+    std::vector<Uuid> service_uuids = {
+        mediums::bleutils::kCopresenceServiceUuid,
+        mediums::bleutils::kDctServiceUuid};
+    return medium_.StartMultipleServicesScanning(
+        service_uuids, PowerLevelToTxPowerLevel(power_level),
+        std::move(scan_callback));
+  }
+  return medium_.StartScanning(mediums::bleutils::kCopresenceServiceUuid,
+                               PowerLevelToTxPowerLevel(power_level),
+                               std::move(scan_callback));
+}
+
+bool Ble::StopPlatformScanningLocked() {
+  if (stop_scanning_hook_for_testing_) {
+    return stop_scanning_hook_for_testing_();
+  }
+  return medium_.StopScanning();
 }
 
 ByteArray Ble::CreateAdvertisementHeader(
@@ -1507,7 +2098,10 @@ ByteArray Ble::CreateAdvertisementHeader(
 
   ByteArray advertisement_hash =
       mediums::bleutils::GenerateAdvertisementHash(dummy_service_id_bytes);
+  int num_slots = 0;
   for (const auto& item : gatt_advertisements_) {
+    num_slots = std::min(std::max(num_slots, item.first + 1),
+                         kMaxGattAdvertisementSlots);
     const std::string& service_id = item.second.first;
     const ByteArray& gatt_advertisement = item.second.second;
     bloom_filter.Add(service_id);
@@ -1523,7 +2117,7 @@ ByteArray Ble::CreateAdvertisementHeader(
   return ByteArray(mediums::BleAdvertisementHeader(
       mediums::BleAdvertisementHeader::Version::kV2,
       extended_advertisement_advertised,
-      /*num_slots=*/gatt_advertisements_.size(), ByteArray(bloom_filter),
+      /*num_slots=*/num_slots, ByteArray(bloom_filter),
       advertisement_hash, psm));
 }
 
@@ -1590,45 +2184,82 @@ bool Ble::StartFastAdvertisingLocked(
   return true;
 }
 
+bool Ble::StartMediumAdvertisingLocked(
+    const api::ble::BleAdvertisementData& advertising_data,
+    api::ble::AdvertiseParameters advertising_parameters) {
+  if (start_advertising_hook_for_testing_) {
+    return start_advertising_hook_for_testing_(advertising_data,
+                                               advertising_parameters);
+  }
+  return medium_.StartAdvertising(advertising_data, advertising_parameters);
+}
+
+bool Ble::StopMediumAdvertisingLocked() {
+  if (stop_advertising_hook_for_testing_) {
+    return stop_advertising_hook_for_testing_();
+  }
+  return medium_.StopAdvertising();
+}
+
 bool Ble::StartRegularAdvertisingLocked(
     const std::string& service_id, PowerLevel power_level,
     const mediums::BleAdvertisement& medium_advertisement) {
   // Begin building the regular BLE advertisement.
-  BleAdvertisementData advertising_data;
   ByteArray medium_advertisement_bytes =
       medium_advertisement.ByteArrayWithExtraField();
 
-  // Start extended advertisement first if available.
-  bool extended_regular_advertisement_success = false;
-  if (medium_.IsExtendedAdvertisementsAvailable()) {
-    advertising_data.is_extended_advertisement = true;
-    advertising_data.service_data.insert(
-        {mediums::bleutils::kCopresenceServiceUuid,
-         medium_advertisement_bytes});
+  bool gatt_succeeded = false;
+  // Only stop extended advertising on fallback when no other active service
+  // would be disrupted by `medium_.StopAdvertising()`.
+  bool allow_stop_extended = advertising_infos_.size() <= 1;
+  bool advertising_started = StartRegularAdvertisingWithFallback(
+      medium_.IsExtendedAdvertisementsAvailable(), allow_stop_extended,
+      /*start_extended=*/
+      [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+        BleAdvertisementData advertising_data;
+        advertising_data.is_extended_advertisement = true;
+        advertising_data.service_data.insert(
+            {mediums::bleutils::kCopresenceServiceUuid,
+             medium_advertisement_bytes});
 
-    // Start the extended regular advertising operation.
-    extended_regular_advertisement_success = medium_.StartAdvertising(
-        advertising_data,
-        {.tx_power_level = PowerLevelToTxPowerLevel(power_level),
-         .is_connectable = true});
-    if (!extended_regular_advertisement_success) {
-      LOG(ERROR) << "Failed to turn on BLE extended regular advertising with "
-                    "advertisement bytes="
-                 << absl::BytesToHexString(medium_advertisement_bytes.data());
-    } else {
-      instant_on_lost_manager_.OnAdvertisingStarted(service_id,
-                                                    medium_advertisement_bytes);
-    }
+        // Start the extended regular advertising operation.
+        bool extended_success = StartMediumAdvertisingLocked(
+            advertising_data,
+            {.tx_power_level = PowerLevelToTxPowerLevel(power_level),
+             .is_connectable = true});
+        if (!extended_success) {
+          LOG(ERROR) << "Failed to turn on BLE extended regular advertising "
+                        "with advertisement bytes="
+                     << absl::BytesToHexString(
+                            medium_advertisement_bytes.data());
+        }
+        return extended_success;
+      },
+      /*stop_extended=*/
+      [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+        LOG(WARNING) << "GATT advertising failed after extended advertising "
+                        "succeeded; stopping extended advertising and retrying "
+                        "GATT advertising without the extended flag.";
+        StopMediumAdvertisingLocked();
+      },
+      /*start_gatt=*/
+      [&](bool extended_advertisement_advertised)
+          ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+            // Start GATT advertisement no matter extended advertisement
+            // succeeded or not. This is to ensure that legacy devices which
+            // don't support extended advertisement can get the advertisement
+            // via GATT connection.
+            gatt_succeeded = StartGattAdvertisingLocked(
+                service_id, power_level, medium_advertisement.GetPsm(),
+                medium_advertisement_bytes, extended_advertisement_advertised);
+            return gatt_succeeded;
+          });
+
+  if (advertising_started && !gatt_succeeded) {
+    instant_on_lost_manager_.OnAdvertisingStarted(service_id,
+                                                  medium_advertisement_bytes);
   }
-
-  // Start GATT advertisement no matter extended advertisement succeeded or not.
-  // This is to ensure that legacy devices which don't support extended
-  // advertisement can get the advertisement via GATT connection.
-  bool gatt_advertisement_success = StartGattAdvertisingLocked(
-      service_id, power_level, medium_advertisement.GetPsm(),
-      medium_advertisement_bytes, extended_regular_advertisement_success);
-
-  return extended_regular_advertisement_success || gatt_advertisement_success;
+  return advertising_started;
 }
 
 bool Ble::StartGattAdvertisingLocked(
@@ -1650,23 +2281,28 @@ bool Ble::StartGattAdvertisingLocked(
   // to a loss of GATT callbacks for that remote device. The only time a
   // remote device is indefinitely connected to this device's GATT server is
   // when it has a BLE socket connection.
-  if (incoming_sockets_.empty()) {
+  if (incoming_sockets_.empty() && gatt_advertisements_.empty()) {
     VLOG(1) << "Aggressively stopping any pre-existing advertisement GATT "
                "servers because no incoming BLE sockets are connected";
     StopAdvertisementGattServerLocked();
   }
 
-  // Start a GATT server to deliver the full advertisement data. If fail to
-  // advertise the header, we must shut this down before the method returns.
-  if (!IsAdvertisementGattServerRunningLocked()) {
-    if (!StartAdvertisementGattServerLocked(service_id,
-                                            medium_advertisement_bytes)) {
-      LOG(ERROR) << "Failed to turn on BLE GATT advertising for service_id="
-                 << service_id
-                 << " because the advertisement GATT server failed to start.";
-      return false;
-    }
+  // Register this service's advertisement in an available GATT server slot.
+  if (!RegisterGattAdvertisementLocked(service_id,
+                                       medium_advertisement_bytes)) {
+    LOG(ERROR) << "Failed to turn on BLE GATT advertising for service_id="
+               << service_id
+               << " because the advertisement GATT server failed to register "
+                  "the advertisement.";
+    return false;
   }
+
+  auto rollback_service_slot = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    ClearServiceGattAdvertisementsLocked(service_id);
+    if (gatt_advertisements_.empty() && incoming_sockets_.empty()) {
+      StopAdvertisementGattServerLocked();
+    }
+  };
 
   // Begin building the regular BLE advertisement (backed by a GATT server).
   // Add the advertisement header.
@@ -1675,9 +2311,7 @@ bool Ble::StartGattAdvertisingLocked(
   if (advertisement_header_bytes.Empty()) {
     LOG(ERROR) << "Failed to turn on BLE GATT advertising because we could not "
                   "create an advertisement header.";
-    // Failed to create an advertisement header, so stop the advertisement
-    // GATT server.
-    StopAdvertisementGattServerLocked();
+    rollback_service_slot();
     return false;
   }
 
@@ -1685,16 +2319,14 @@ bool Ble::StartGattAdvertisingLocked(
       {mediums::bleutils::kCopresenceServiceUuid, advertisement_header_bytes});
 
   // Finally, start the regular advertising operation.
-  if (!medium_.StartAdvertising(
+  if (!StartMediumAdvertisingLocked(
           advertising_data,
           {.tx_power_level = PowerLevelToTxPowerLevel(power_level),
            .is_connectable = true})) {
     LOG(ERROR) << "Failed to turn on BLE GATT advertising with "
                   "advertisement bytes="
                << absl::BytesToHexString(medium_advertisement_bytes.data());
-    // If BLE advertising was not successful, stop the advertisement GATT
-    // server.
-    StopAdvertisementGattServerLocked();
+    rollback_service_slot();
     return false;
   }
 
@@ -1729,21 +2361,50 @@ bool Ble::StartAsyncScanningLocked(absl::string_view service_id,
   // Should we check if the map is not empty, and forego scanning if true?
   // If so, do we store a nullptr instead of a scanning session ptr?
 
-  auto scanning_session = medium_.StartScanning(
-      mediums::bleutils::kCopresenceServiceUuid,
-      PowerLevelToTxPowerLevel(power_level),
-      api::ble::BleMedium::ScanningCallback{
-          .start_scanning_result =
-              [service_id = std::string(service_id)](absl::Status status) {
-                if (status.ok()) {
-                  LOG(INFO) << "BLE async StartScanning started "
-                               "successfully for service id="
-                            << service_id;
-                } else {
-                  LOG(ERROR) << "BLE async StartScanning failed for service id="
-                             << service_id << ": " << status;
+  uint64_t session_id = ++next_async_scan_session_id_;
+  api::ble::BleMedium::ScanningCallback scanning_callback{
+          .start_scanning_result = [cleanup_state = async_scan_cleanup_state_,
+                                    service_id = std::string(service_id),
+                                    session_id](absl::Status status) {
+            if (status.ok()) {
+              LOG(INFO) << "BLE async StartScanning started "
+                           "successfully for service id="
+                        << service_id;
+              return;
+            }
+            LOG(ERROR) << "BLE async StartScanning failed for service id="
+                       << service_id << ": " << status;
+            absl::MutexLock lock(cleanup_state->mutex);
+            if (cleanup_state->shutdown || cleanup_state->ble == nullptr) {
+              return;
+            }
+            Ble* ble = cleanup_state->ble;
+            ble->RunOnBleThread([cleanup_state, ble, service_id, session_id]() {
+              {
+                absl::MutexLock lock(cleanup_state->mutex);
+                if (cleanup_state->shutdown) {
+                  return;
                 }
-              },
+              }
+              absl::MutexLock lock(ble->mutex_);
+              auto it = ble->service_ids_to_scanning_sessions_.find(service_id);
+              if (it == ble->service_ids_to_scanning_sessions_.end() ||
+                  it->second.session_id != session_id) {
+                return;
+              }
+              ble->discovered_peripheral_tracker_.StopTracking(service_id);
+              absl::Status stop_status = it->second.session->stop_scanning();
+              if (!stop_status.ok()) {
+                LOG(WARNING) << "Failed to stop failed async scan session for "
+                             << service_id << ": " << stop_status;
+              }
+              ble->service_ids_to_scanning_sessions_.erase(it);
+              if (ble->service_ids_to_scanning_sessions_.empty()) {
+                ble->is_medium_scanning_paused_ = false;
+                ble->StopLostTimer();
+              }
+            });
+          },
           .advertisement_found_cb =
               [this](api::ble::BlePeripheral::UniqueId peripheral_id,
                      BleAdvertisementData advertisement_data) {
@@ -1759,12 +2420,6 @@ bool Ble::StartAsyncScanningLocked(absl::string_view service_id,
                                  interesting_service_ids,
                              mediums::AdvertisementReadResult&
                                  advertisement_read_result) {
-                        // The `mutex_` is already held here. Use
-                        // `AssumeHeld` to tell the thread
-                        // annotation static analysis that
-                        // `mutex_` is already exclusively
-                        // locked.
-                        AssumeHeld(mutex_);
                         ProcessFetchGattAdvertisementsRequest(
                             std::move(proxy), num_slots, psm,
                             interesting_service_ids, advertisement_read_result);
@@ -1775,14 +2430,25 @@ bool Ble::StartAsyncScanningLocked(absl::string_view service_id,
               [](api::ble::BlePeripheral::UniqueId peripheral_id) {
                 // TODO(b/345514862): Implement.
               },
-      });
+      };
+  auto scanning_session =
+      start_async_scanning_hook_for_testing_
+          ? start_async_scanning_hook_for_testing_(
+                mediums::bleutils::kCopresenceServiceUuid,
+                PowerLevelToTxPowerLevel(power_level),
+                std::move(scanning_callback))
+          : medium_.StartScanning(mediums::bleutils::kCopresenceServiceUuid,
+                                  PowerLevelToTxPowerLevel(power_level),
+                                  std::move(scanning_callback));
   if (scanning_session == nullptr) {
     LOG(ERROR) << "Failed to start BLE async scanning with service id="
                << service_id;
     return false;
   }
   service_ids_to_scanning_sessions_.insert(
-      {std::string(service_id), std::move(scanning_session)});
+      {std::string(service_id),
+       AsyncScanningSession{.session_id = session_id,
+                            .session = std::move(scanning_session)}});
   LOG(INFO) << "Requested to start BLE scanning with service id=" << service_id
             << " size " << service_ids_to_scanning_sessions_.size();
 
@@ -1793,7 +2459,9 @@ bool Ble::StartAsyncScanningLocked(absl::string_view service_id,
   }
 
   // Set up lost timer.
-  StartLostTimer();
+  if (!is_medium_scanning_paused_) {
+    StartLostTimer();
+  }
   return true;
 }
 
@@ -1807,7 +2475,7 @@ bool Ble::StopAsyncScanningLocked(absl::string_view service_id) {
     return false;
   }
   discovered_peripheral_tracker_.StopTracking(std::string(service_id));
-  absl::Status status = scanning_session->second->stop_scanning();
+  absl::Status status = scanning_session->second.session->stop_scanning();
   if (!status.ok()) {
     LOG(WARNING) << "StopAsyncScanningLocked error: " << status;
   }

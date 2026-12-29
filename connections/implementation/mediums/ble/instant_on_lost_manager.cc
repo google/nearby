@@ -14,6 +14,7 @@
 
 #include "connections/implementation/mediums/ble/instant_on_lost_manager.h"
 
+#include <algorithm>
 #include <list>
 #include <memory>
 #include <string>
@@ -32,6 +33,7 @@
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
 #include "internal/platform/implementation/ble.h"
+#include "internal/platform/implementation/platform.h"
 #include "internal/platform/implementation/system_clock.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/thread_checker.h"
@@ -48,6 +50,21 @@ constexpr absl::Duration kInstantOnLostAdvertiseDuration = absl::Seconds(2);
 constexpr absl::Duration kShutdownWaitDuration = absl::Seconds(1);
 constexpr absl::Duration kTestWaitDuration = absl::Seconds(3);
 }  // namespace
+
+int InstantOnLostManager::GetMaxAdvertisingOnLostHashCount(api::OSName os) {
+  if (os == api::OSName::kApple) {
+    return kMaxAppleAdvertisingOnLostHashCount;
+  }
+  return kMaxAdvertisingOnLostHashCount;
+}
+
+InstantOnLostManager::InstantOnLostManager()
+    : InstantOnLostManager(GetMaxAdvertisingOnLostHashCount(
+          api::ImplementationPlatform::GetCurrentOS())) {}
+
+InstantOnLostManager::InstantOnLostManager(int max_on_lost_hash_count)
+    : max_on_lost_hash_count_(std::clamp(max_on_lost_hash_count, 1,
+                                         kMaxAdvertisingOnLostHashCount)) {}
 
 void InstantOnLostManager::OnAdvertisingStarted(
     const std::string& service_id, const ByteArray& advertisement_data) {
@@ -105,8 +122,9 @@ void InstantOnLostManager::OnAdvertisingStopped(const std::string& service_id) {
 
     const ByteArray& advertisement_hash = active_advertising.mapped();
 
-    if (active_on_lost_advertising_list_.size() >=
-        kMaxAdvertisingOnLostHashCount) {
+    if (!active_on_lost_advertising_list_.empty() &&
+        active_on_lost_advertising_list_.size() >=
+            static_cast<size_t>(max_on_lost_hash_count_)) {
       active_on_lost_advertising_list_.pop_front();
     }
 
@@ -120,6 +138,18 @@ void InstantOnLostManager::OnAdvertisingStopped(const std::string& service_id) {
     LOG(INFO) << __func__
               << ": OnAdvertisingStopped from service ID: " << service_id;
   });
+}
+
+bool InstantOnLostManager::PreemptOnLostAdvertising() {
+  absl::Notification notification;
+  RunOnInstantOnLostThread(
+      "PreemptOnLostAdvertising", [this, &notification]() {
+        NEARBY_DCHECK_ON_EXECUTOR(service_thread_);
+        StopOnLostAdvertising();
+        active_on_lost_advertising_list_.clear();
+        notification.Notify();
+      });
+  return notification.WaitForNotificationWithTimeout(kShutdownWaitDuration);
 }
 
 bool InstantOnLostManager::Shutdown() {
@@ -209,7 +239,20 @@ bool InstantOnLostManager::StartInstantOnLostAdvertisement() {
     return false;
   }
 
-  if (!ble_medium_.StartAdvertising(advertisement_data, advertise_parameters)) {
+  api::ble::BleMedium::AdvertisingCallback advertising_callback;
+  advertising_callback.start_advertising_result = [](absl::Status status) {
+    if (!status.ok()) {
+      LOG(WARNING) << "InstantOnLost async advertising callback error: "
+                   << status;
+    }
+  };
+  std::unique_ptr<api::ble::BleMedium::AdvertisingSession> session =
+      ble_medium_.StartAdvertising(advertisement_data, advertise_parameters,
+                                   std::move(advertising_callback));
+  if (session != nullptr) {
+    advertising_session_ = std::move(session);
+  } else if (!ble_medium_.StartAdvertising(advertisement_data,
+                                           advertise_parameters)) {
     LOG(ERROR) << __func__
                << ": Failed to start advertising for instant on lost.";
     return false;
@@ -241,7 +284,15 @@ bool InstantOnLostManager::StopOnLostAdvertising() {
   }
 
   stop_advertising_timer_.reset();
-  if (!ble_medium_.StopAdvertising()) {
+  if (advertising_session_ != nullptr) {
+    absl::Status status = advertising_session_->stop_advertising();
+    advertising_session_.reset();
+    if (!status.ok()) {
+      LOG(ERROR) << __func__
+                 << ": Failed to stop on lost advertising session: " << status;
+      return false;
+    }
+  } else if (!ble_medium_.StopAdvertising()) {
     LOG(ERROR) << __func__ << ": Failed to stop on lost advertising.";
     return false;
   }

@@ -27,6 +27,7 @@
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/memory/memory.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -237,6 +238,18 @@ class DiscoveredPeripheralTrackerTest
         /*service_uuid=*/{});
   }
 
+  bool CheckInstantLostWithSweepAndEntryTimes(
+      const BleAdvertisementHeader& header, absl::Time last_sweep_time,
+      absl::Time entry_time) {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    discovered_peripheral_tracker_->last_lost_info_update_time_ =
+        last_sweep_time;
+    discovered_peripheral_tracker_
+        ->lost_advertisment_infos_[std::string(header.GetAdvertisementHash())] =
+        entry_time;
+    return discovered_peripheral_tracker_->IsInstantLostAdvertisement(header);
+  }
+
   void RegisterServiceIdCallback(const std::string& service_id,
                                  absl::Mutex& lost_mutex, int& lost_count) {
     discovered_peripheral_tracker_->StartTracking(
@@ -259,6 +272,62 @@ class DiscoveredPeripheralTrackerTest
     absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
     return discovered_peripheral_tracker_->HandleOnLostAdvertisementLocked(
         advertisement_data);
+  }
+
+  bool WaitForFetchIdle(absl::Duration timeout) {
+    absl::MutexLock lock(discovered_peripheral_tracker_->task_mutex_);
+    return discovered_peripheral_tracker_->task_mutex_.AwaitWithTimeout(
+        absl::Condition(
+            +[](DiscoveredPeripheralTracker* tracker)
+                 ABSL_NO_THREAD_SAFETY_ANALYSIS {
+                   return !tracker->fetch_in_progress_header_.has_value() &&
+                          tracker->gatt_fetch_tasks_.empty() &&
+                          tracker->gatt_extended_fetch_tasks_.empty();
+                 },
+            discovered_peripheral_tracker_.get()),
+        timeout);
+  }
+
+  size_t GetLostHashHistorySize() {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    return discovered_peripheral_tracker_->lost_hash_history_.size();
+  }
+
+  size_t GetGattFetchTasksSize() {
+    absl::MutexLock lock(discovered_peripheral_tracker_->task_mutex_);
+    return discovered_peripheral_tracker_->gatt_fetch_tasks_.size();
+  }
+
+  size_t GetGattExtendedFetchTasksSize() {
+    absl::MutexLock lock(discovered_peripheral_tracker_->task_mutex_);
+    return discovered_peripheral_tracker_->gatt_extended_fetch_tasks_.size();
+  }
+
+  void SetCongestionCycleInterval(absl::Duration interval) {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    discovered_peripheral_tracker_->congestion_monitor_
+        .SetCycleIntervalForTesting(interval);
+  }
+
+  void ObserveCongestion(uint64_t advertiser_id) {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    discovered_peripheral_tracker_->congestion_monitor_.Observe(advertiser_id);
+  }
+
+  size_t GetCongestionCurrentCycleSize() {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    return discovered_peripheral_tracker_->congestion_monitor_
+        .CurrentCycleSizeForTesting();
+  }
+
+  void PollCongestion(absl::Time now) {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    discovered_peripheral_tracker_->PollCongestionLocked(now);
+  }
+
+  bool HasLostHashHistoryEntry(const std::string& hash) {
+    absl::MutexLock lock(discovered_peripheral_tracker_->mutex_);
+    return discovered_peripheral_tracker_->lost_hash_history_.contains(hash);
   }
 
   // Simulates to see a fast advertisement.
@@ -2093,6 +2162,234 @@ TEST_P(DiscoveredPeripheralTrackerTest,
                 UnorderedElementsAre("advertisement_a", "advertisement_c",
                                      "advertisement_b"));
   }
+}
+
+TEST_P(DiscoveredPeripheralTrackerTest,
+       InstantOnLostDuringInFlightGattFetchDropsStaleAdvertisement) {
+  std::vector<std::string> service_ids = {std::string(kServiceIdA)};
+  ByteArray advertisement_hash = GenerateRandomAdvertisementHash();
+  ByteArray advertisement_header_bytes =
+      CreateBleAdvertisementHeader(advertisement_hash, service_ids);
+  ByteArray advertisement_bytes = CreateBleAdvertisement(
+      std::string(kServiceIdA), ByteArray(std::string(kData)),
+      ByteArray(std::string(kDeviceToken)));
+  absl::StatusOr<BleAdvertisement> parsed_adv =
+      BleAdvertisement::CreateBleAdvertisement(advertisement_bytes);
+  ASSERT_OK(parsed_adv);
+  std::string on_lost_hash(bleutils::GenerateAdvertisementHash(
+      parsed_adv->ByteArrayWithExtraField()));
+
+  absl::Notification fetch_started;
+  absl::Notification release_fetch;
+  absl::Notification fetch_done;
+  absl::Notification second_fetch_done;
+  absl::Notification rediscovered;
+  std::atomic<int> discovered_count = 0;
+
+  struct FetchCleanup {
+    absl::Notification& release_fetch;
+    DiscoveredPeripheralTracker& tracker;
+    ~FetchCleanup() {
+      if (!release_fetch.HasBeenNotified()) {
+        release_fetch.Notify();
+      }
+      tracker.Shutdown();
+    }
+  } cleanup{release_fetch, *discovered_peripheral_tracker_};
+
+  discovered_peripheral_tracker_->StartTracking(
+      std::string(kServiceIdA), /*include_dct_advertisement=*/false,
+      Pcp::kP2pPointToPoint,
+      {
+          .peripheral_discovered_cb =
+              [&discovered_count, &rediscovered](
+                  BlePeripheral, const std::string&, const ByteArray&, bool) {
+                if (++discovered_count == 1 && !rediscovered.HasBeenNotified()) {
+                  rediscovered.Notify();
+                }
+              },
+      },
+      /*fast_advertisement_service_uuid=*/{});
+  discovered_peripheral_tracker_->StartFetchExecutorForTesting();
+
+  api::ble::BleAdvertisementData advertisement_data{};
+  advertisement_data.service_data.insert(
+      {bleutils::kCopresenceServiceUuid, advertisement_header_bytes});
+
+  discovered_peripheral_tracker_->ProcessFoundBleAdvertisement(
+      CreateBlePeripheral(), advertisement_data,
+      [&](BlePeripheral, int, int, const std::vector<std::string>&,
+          mediums::AdvertisementReadResult& read_result) {
+        fetch_started.Notify();
+        release_fetch.WaitForNotification();
+        read_result.AddAdvertisement(/*slot=*/0, advertisement_bytes);
+        read_result.RecordLastReadStatus(/*succeeded=*/true);
+        fetch_done.Notify();
+      });
+
+  ASSERT_TRUE(fetch_started.WaitForNotificationWithTimeout(kWaitDuration));
+
+  // InstantOnLost arrives while the GATT fetch is in flight and before the
+  // peripheral is inserted into gatt_advertisement_infos_.
+  absl::StatusOr<InstantOnLostAdvertisement> on_lost_adv =
+      InstantOnLostAdvertisement::CreateFromHashes({on_lost_hash});
+  ASSERT_OK(on_lost_adv);
+  api::ble::BleAdvertisementData loss_data{};
+  loss_data.service_data.insert(
+      {bleutils::kCopresenceServiceUuid, ByteArray(on_lost_adv->ToBytes())});
+  ASSERT_TRUE(CallHandleOnLostAdvertisementLocked(loss_data));
+
+  release_fetch.Notify();
+  ASSERT_TRUE(fetch_done.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(WaitForFetchIdle(kWaitDuration));
+
+  EXPECT_EQ(discovered_count.load(), 0);
+
+  // Re-submitting the same advertisement header after the fenced fetch
+  // completes must re-fetch and discover the peripheral (verifying that the
+  // fenced header was evicted from advertisement_read_results_ and that
+  // IsFencedByLostHistory uses strict > rather than >=).
+  discovered_peripheral_tracker_->ProcessFoundBleAdvertisement(
+      CreateBlePeripheral(), advertisement_data,
+      [&](BlePeripheral, int, int, const std::vector<std::string>&,
+          mediums::AdvertisementReadResult& read_result) {
+        read_result.AddAdvertisement(/*slot=*/0, advertisement_bytes);
+        read_result.RecordLastReadStatus(/*succeeded=*/true);
+        second_fetch_done.Notify();
+      });
+
+  ASSERT_TRUE(second_fetch_done.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(rediscovered.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(WaitForFetchIdle(kWaitDuration));
+  EXPECT_EQ(discovered_count.load(), 1);
+}
+
+TEST_P(DiscoveredPeripheralTrackerTest,
+       LostHashHistoryEvictsOldestAndExpiresEntries) {
+  auto make_hash = [](int index) {
+    return std::string({static_cast<char>(index & 0xff),
+                        static_cast<char>((index >> 8) & 0xff), 0x11, 0x22});
+  };
+
+  constexpr int kTotalHashes = 1030;
+  for (int i = 0; i < kTotalHashes;
+       i += InstantOnLostAdvertisement::kMaxHashCount) {
+    std::list<std::string> batch;
+    for (int j = 0;
+         j < InstantOnLostAdvertisement::kMaxHashCount && i + j < kTotalHashes;
+         ++j) {
+      batch.push_back(make_hash(i + j));
+    }
+    absl::StatusOr<InstantOnLostAdvertisement> on_lost_adv =
+        InstantOnLostAdvertisement::CreateFromHashes(batch);
+    ASSERT_OK(on_lost_adv);
+    api::ble::BleAdvertisementData loss_data{};
+    loss_data.service_data.insert(
+        {bleutils::kCopresenceServiceUuid, ByteArray(on_lost_adv->ToBytes())});
+    ASSERT_TRUE(CallHandleOnLostAdvertisementLocked(loss_data));
+  }
+
+  // Cap is 1024; the 6 oldest hashes (0..5) must have been evicted.
+  EXPECT_EQ(GetLostHashHistorySize(), 1024u);
+  EXPECT_FALSE(HasLostHashHistoryEntry(make_hash(0)));
+  EXPECT_FALSE(HasLostHashHistoryEntry(make_hash(5)));
+  EXPECT_TRUE(HasLostHashHistoryEntry(make_hash(6)));
+  EXPECT_TRUE(HasLostHashHistoryEntry(make_hash(kTotalHashes - 1)));
+
+  // Advance past the 60s InstantOnLost timeout and trigger cleanup.
+  MediumEnvironment::Instance().FastForward(absl::Seconds(61));
+  absl::StatusOr<InstantOnLostAdvertisement> fresh_adv =
+      InstantOnLostAdvertisement::CreateFromHashes({make_hash(2000)});
+  ASSERT_OK(fresh_adv);
+  api::ble::BleAdvertisementData fresh_loss_data{};
+  fresh_loss_data.service_data.insert(
+      {bleutils::kCopresenceServiceUuid, ByteArray(fresh_adv->ToBytes())});
+  ASSERT_TRUE(CallHandleOnLostAdvertisementLocked(fresh_loss_data));
+
+  EXPECT_EQ(GetLostHashHistorySize(), 1u);
+  EXPECT_FALSE(HasLostHashHistoryEntry(make_hash(6)));
+  EXPECT_FALSE(HasLostHashHistoryEntry(make_hash(kTotalHashes - 1)));
+  EXPECT_TRUE(HasLostHashHistoryEntry(make_hash(2000)));
+}
+
+TEST_P(DiscoveredPeripheralTrackerTest,
+       InstantLostAdvertisementExpiresAfter60SecondsDespiteRecentSweep) {
+  ByteArray advertisement_hash = GenerateRandomAdvertisementHash();
+  std::vector<std::string> service_ids = {std::string(kServiceIdA)};
+  ByteArray header_bytes =
+      CreateBleAdvertisementHeader(advertisement_hash, service_ids);
+  BleAdvertisementHeader header(header_bytes);
+  ASSERT_TRUE(header.IsValid());
+
+  absl::Time now = SystemClock::ElapsedRealtime();
+  // Simulate a sweep that ran 5 seconds ago, while this entry is already
+  // 61 seconds old (past kInstantLostAdvertisementTimeout = 60s).
+  EXPECT_FALSE(CheckInstantLostWithSweepAndEntryTimes(
+      header, now - absl::Seconds(5), now - absl::Seconds(61)));
+}
+
+TEST_P(DiscoveredPeripheralTrackerTest,
+       B13GattFetchQueuesAreBoundedUnderHeaderFlood) {
+  std::vector<std::string> service_ids = {std::string(kServiceIdA)};
+  discovered_peripheral_tracker_->StartTracking(
+      std::string(kServiceIdA), /*include_dct_advertisement=*/false,
+      Pcp::kP2pPointToPoint, {}, /*fast_advertisement_service_uuid=*/{});
+
+  for (int i = 0; i < 50; ++i) {
+    ByteArray hash({static_cast<char>(i & 0xff),
+                    static_cast<char>((i >> 8) & 0xff), 0x33, 0x44});
+    ByteArray header_bytes = CreateBleAdvertisementHeader(hash, service_ids);
+    api::ble::BleAdvertisementData adv_data{};
+    adv_data.service_data.insert(
+        {bleutils::kCopresenceServiceUuid, header_bytes});
+    discovered_peripheral_tracker_->ProcessFoundBleAdvertisement(
+        CreateBlePeripheral(), adv_data,
+        [](BlePeripheral, int, int, const std::vector<std::string>&,
+           mediums::AdvertisementReadResult&) {});
+  }
+
+  EXPECT_LE(GetGattFetchTasksSize(), 32u);
+}
+
+TEST_P(DiscoveredPeripheralTrackerTest,
+       B13CongestionMonitorTransitionsAfterThreeCyclesAndCapsMemory) {
+  std::vector<bool> transitions;
+  discovered_peripheral_tracker_->SetCongestionCallback(
+      [&transitions](bool congested) { transitions.push_back(congested); });
+  SetCongestionCycleInterval(absl::Seconds(5));
+  absl::Time now = SystemClock::ElapsedRealtime();
+
+  // Feed 3 consecutive cycles with 150 unique advertisers each; per-cycle set
+  // must stay capped at 100 and congestion triggers on cycle 3.
+  for (int cycle = 1; cycle <= 3; ++cycle) {
+    for (uint64_t id = 1; id <= 150; ++id) {
+      ObserveCongestion(id);
+    }
+    EXPECT_EQ(GetCongestionCurrentCycleSize(), 100u);
+    now += absl::Seconds(5);
+    PollCongestion(now);
+    EXPECT_EQ(discovered_peripheral_tracker_->IsCongested(), cycle == 3);
+  }
+  EXPECT_THAT(transitions, testing::ElementsAre(true));
+
+  // Shift across a 10s pause so the next poll before shifted deadline is a
+  // no-op.
+  discovered_peripheral_tracker_->ShiftCongestionPause(absl::Seconds(10));
+  PollCongestion(now + absl::Seconds(5));
+  EXPECT_TRUE(discovered_peripheral_tracker_->IsCongested());
+
+  // 3 quiet cycles after pause return to clean environment.
+  now += absl::Seconds(10);
+  for (int cycle = 1; cycle <= 3; ++cycle) {
+    now += absl::Seconds(5);
+    PollCongestion(now);
+    EXPECT_EQ(discovered_peripheral_tracker_->IsCongested(), cycle < 3);
+  }
+  EXPECT_THAT(transitions, testing::ElementsAre(true, false));
+
+  // Reset clears congestion state cleanly.
+  discovered_peripheral_tracker_->ResetCongestionMonitor();
+  EXPECT_FALSE(discovered_peripheral_tracker_->IsCongested());
 }
 
 INSTANTIATE_TEST_SUITE_P(

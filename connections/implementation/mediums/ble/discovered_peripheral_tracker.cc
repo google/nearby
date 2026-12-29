@@ -67,7 +67,8 @@ constexpr absl::Duration kAdvertisementHeaderExpiry = absl::Seconds(15);
 DiscoveredPeripheralTracker::DiscoveredPeripheralTracker(
     bool is_extended_advertisement_available, bool start_fetch_executor)
     : is_extended_advertisement_available_(is_extended_advertisement_available),
-      start_fetch_executor_(start_fetch_executor) {}
+      start_fetch_executor_(start_fetch_executor),
+      congestion_monitor_(SystemClock::ElapsedRealtime()) {}
 
 DiscoveredPeripheralTracker::DiscoveredPeripheralTracker(
     bool is_extended_advertisement_available)
@@ -102,6 +103,85 @@ void DiscoveredPeripheralTracker::Shutdown() {
   if (executor_to_shutdown != nullptr) {
     executor_to_shutdown->Shutdown();
   }
+}
+
+std::optional<bool> DiscoveredPeripheralTracker::CongestionMonitor::Poll(
+    absl::Time now) {
+  if (now - last_cycle_ < cycle_interval_) {
+    return std::nullopt;
+  }
+  const size_t count = current_cycle_.size();
+  current_cycle_.clear();
+  if (history_.size() == kCongestedEnvironmentCycles) {
+    history_.pop_front();
+  }
+  history_.push_back(count);
+  last_cycle_ = now;
+  if (history_.size() < kCongestedEnvironmentCycles) {
+    return std::nullopt;
+  }
+  if (!congested_ &&
+      std::all_of(history_.begin(), history_.end(), [](size_t c) {
+        return c >= kCleanEnvironmentAdvertiserCap;
+      })) {
+    congested_ = true;
+    LOG(INFO) << "BLE discovery entering congested environment.";
+    return true;
+  }
+  if (congested_ &&
+      std::all_of(history_.begin(), history_.end(), [](size_t c) {
+        return c < kCleanEnvironmentAdvertiserCap;
+      })) {
+    congested_ = false;
+    LOG(INFO) << "BLE discovery returning to clean environment.";
+    return false;
+  }
+  return std::nullopt;
+}
+
+void DiscoveredPeripheralTracker::SetCongestionCallback(
+    CongestionCallback callback) {
+  absl::MutexLock lock(mutex_);
+  congestion_callback_ = std::move(callback);
+}
+
+bool DiscoveredPeripheralTracker::IsCongested() const {
+  absl::MutexLock lock(mutex_);
+  return congestion_monitor_.IsCongested();
+}
+
+void DiscoveredPeripheralTracker::ShiftCongestionPause(
+    absl::Duration pause_duration) {
+  absl::MutexLock lock(mutex_);
+  congestion_monitor_.ShiftPause(pause_duration);
+}
+
+void DiscoveredPeripheralTracker::ResetCongestionMonitor() {
+  absl::MutexLock lock(mutex_);
+  bool was_congested =
+      congestion_monitor_.Reset(SystemClock::ElapsedRealtime());
+  if (was_congested && congestion_callback_) {
+    congestion_callback_(false);
+  }
+}
+
+void DiscoveredPeripheralTracker::PollCongestionLocked(absl::Time now) {
+  std::optional<bool> transition = congestion_monitor_.Poll(now);
+  if (transition.has_value() && congestion_callback_) {
+    congestion_callback_(*transition);
+  }
+}
+
+void DiscoveredPeripheralTracker::EnqueueBoundedFetchTask(
+    std::deque<GattFetchTask>& queue, GattFetchTask task, absl::Time now) {
+  while (!queue.empty() &&
+         now - queue.front().scheduled_time > kAdvertisementHeaderExpiry) {
+    queue.pop_front();
+  }
+  while (queue.size() >= kMaxPendingGattFetchTasks) {
+    queue.pop_front();
+  }
+  queue.push_back(std::move(task));
 }
 
 void DiscoveredPeripheralTracker::StartTracking(
@@ -175,6 +255,14 @@ void DiscoveredPeripheralTracker::ProcessFoundBleAdvertisement(
     return;
   }
 
+  const absl::Time now = SystemClock::ElapsedRealtime();
+  if (std::optional<api::ble::BlePeripheral::UniqueId> unique_id =
+          peripheral.GetUniqueId();
+      unique_id.has_value()) {
+    congestion_monitor_.Observe(*unique_id);
+  }
+  PollCongestionLocked(now);
+
   if (HandleOnLostAdvertisementLocked(advertisement_data)) {
     return;
   }
@@ -227,7 +315,21 @@ bool DiscoveredPeripheralTracker::HandleOnLostAdvertisementLocked(
   }
 
   std::vector<BleAdvertisement> advertisements_to_clear;
+  RemoveExpiredInstantLostAdvertisements();
+  absl::Time now = SystemClock::ElapsedRealtime();
+  constexpr size_t kMaxLostHashHistorySize = 1024;
   for (const auto& hash : on_lost_advertisement->hashes()) {
+    ++lost_history_epoch_;
+    lost_hash_history_[hash] = {.timestamp = now, .epoch = lost_history_epoch_};
+    while (lost_hash_history_.size() > kMaxLostHashHistorySize) {
+      auto oldest = lost_hash_history_.begin();
+      for (auto it = std::next(oldest); it != lost_hash_history_.end(); ++it) {
+        if (it->second.epoch < oldest->second.epoch) {
+          oldest = it;
+        }
+      }
+      lost_hash_history_.erase(oldest);
+    }
     for (const auto& it : gatt_advertisement_infos_) {
       if (it.second.instant_on_lost_hash.string_data() == hash) {
         auto discovery_cb_it = service_id_infos_.find(it.second.service_id);
@@ -270,6 +372,7 @@ bool DiscoveredPeripheralTracker::HandleOnLostAdvertisementLocked(
 
 void DiscoveredPeripheralTracker::ProcessLostGattAdvertisements() {
   absl::MutexLock lock(mutex_);
+  PollCongestionLocked(SystemClock::ElapsedRealtime());
   int lost_count = 0;
 
   for (auto& it : service_id_infos_) {
@@ -455,7 +558,7 @@ BleAdvertisementHeader DiscoveredPeripheralTracker::HandleRawGattAdvertisements(
     BlePeripheral peripheral,
     const BleAdvertisementHeader& advertisement_header,
     const std::vector<const ByteArray*>& gatt_advertisement_bytes_list,
-    const Uuid& service_uuid) {
+    const Uuid& service_uuid, std::optional<uint64_t> fetch_epoch) {
   absl::flat_hash_map<std::string, BleAdvertisement>
       parsed_gatt_advertisements = ParseRawGattAdvertisements(
           gatt_advertisement_bytes_list, service_uuid);
@@ -463,9 +566,17 @@ BleAdvertisementHeader DiscoveredPeripheralTracker::HandleRawGattAdvertisements(
   // Update state for each GATT advertisement.
   BleAdvertisementSet ble_advertisement_set;
   BleAdvertisementHeader new_advertisement_header = advertisement_header;
+  bool fenced_any = false;
   for (const auto& item : parsed_gatt_advertisements) {
     const std::string& service_id = item.first;
     const BleAdvertisement& gatt_advertisement = item.second;
+    if (fetch_epoch.has_value() &&
+        IsFencedByLostHistory(gatt_advertisement, *fetch_epoch)) {
+      LOG(INFO) << "Skip fetched GATT advertisement because an InstantOnLost "
+                   "hint arrived after the fetch was enqueued.";
+      fenced_any = true;
+      continue;
+    }
     BleAdvertisementHeader old_advertisement_header;
 
     const auto gai_it = gatt_advertisement_infos_.find(gatt_advertisement);
@@ -549,6 +660,12 @@ BleAdvertisementHeader DiscoveredPeripheralTracker::HandleRawGattAdvertisements(
 
   // Insert the list of read GATT advertisements for this advertisement
   // header.
+  if (ble_advertisement_set.empty()) {
+    if (fenced_any) {
+      advertisement_read_results_.erase(new_advertisement_header);
+    }
+    return new_advertisement_header;
+  }
   gatt_advertisements_.insert(
       {new_advertisement_header, std::move(ble_advertisement_set)});
   return new_advertisement_header;
@@ -775,32 +892,44 @@ void DiscoveredPeripheralTracker::HandleAdvertisementHeader(
       for (auto& item : gatt_extended_fetch_tasks_) {
         if (item.advertisement_header == advertisement_header) {
           item.scheduled_time = SystemClock::ElapsedRealtime();
+          item.fetch_epoch = lost_history_epoch_;
           UpdateCommonStateForFoundBleAdvertisement(advertisement_header);
           return;
         }
       }
 
-      gatt_extended_fetch_tasks_.push_back({
-          .peripheral = peripheral,
-          .advertisement_header = advertisement_header,
-          .advertisement_fetcher = std::move(advertisement_fetcher),
-          .scheduled_time = SystemClock::ElapsedRealtime(),
-      });
+      const absl::Time now = SystemClock::ElapsedRealtime();
+      EnqueueBoundedFetchTask(
+          gatt_extended_fetch_tasks_,
+          {
+              .peripheral = peripheral,
+              .advertisement_header = advertisement_header,
+              .advertisement_fetcher = std::move(advertisement_fetcher),
+              .scheduled_time = now,
+              .fetch_epoch = lost_history_epoch_,
+          },
+          now);
     } else {
       for (auto& item : gatt_fetch_tasks_) {
         if (item.advertisement_header == advertisement_header) {
           item.scheduled_time = SystemClock::ElapsedRealtime();
+          item.fetch_epoch = lost_history_epoch_;
           UpdateCommonStateForFoundBleAdvertisement(advertisement_header);
           return;
         }
       }
 
-      gatt_fetch_tasks_.push_back({
-          .peripheral = peripheral,
-          .advertisement_header = advertisement_header,
-          .advertisement_fetcher = std::move(advertisement_fetcher),
-          .scheduled_time = SystemClock::ElapsedRealtime(),
-      });
+      const absl::Time now = SystemClock::ElapsedRealtime();
+      EnqueueBoundedFetchTask(
+          gatt_fetch_tasks_,
+          {
+              .peripheral = peripheral,
+              .advertisement_header = advertisement_header,
+              .advertisement_fetcher = std::move(advertisement_fetcher),
+              .scheduled_time = now,
+              .fetch_epoch = lost_history_epoch_,
+          },
+          now);
     }
     cond_.SignalAll();
   }
@@ -918,7 +1047,7 @@ DiscoveredPeripheralTracker::FetchRawAdvertisements(
 void DiscoveredPeripheralTracker::FetchRawAdvertisementsInThread(
     BlePeripheral peripheral,
     const BleAdvertisementHeader& advertisement_header,
-    AdvertisementFetcher advertisement_fetcher) {
+    AdvertisementFetcher advertisement_fetcher, uint64_t fetch_epoch) {
   std::vector<std::string> service_ids;
 
   {
@@ -966,7 +1095,7 @@ void DiscoveredPeripheralTracker::FetchRawAdvertisementsInThread(
 
     HandleRawGattAdvertisements(peripheral, advertisement_header,
                                 gatt_advertisement_bytes_list,
-                                /*service_uuid=*/{});
+                                /*service_uuid=*/{}, fetch_epoch);
     UpdateCommonStateForFoundBleAdvertisement(advertisement_header);
     VLOG(1) << ": Completed to handle GATT advertisement header with hash "
             << absl::BytesToHexString(
@@ -1025,7 +1154,8 @@ void DiscoveredPeripheralTracker::GattFetchingLoop() {
               << " is expired, skip to fetch raw advertisement.";
     } else {
       FetchRawAdvertisementsInThread(task.peripheral, task.advertisement_header,
-                                     std::move(task.advertisement_fetcher));
+                                     std::move(task.advertisement_fetcher),
+                                     task.fetch_epoch);
     }
     // Clear in progress header after the task is done.
     {
@@ -1083,8 +1213,37 @@ bool DiscoveredPeripheralTracker::IsLegacyDeviceAdvertisementData(
 bool DiscoveredPeripheralTracker::IsInstantLostAdvertisement(
     const BleAdvertisementHeader& advertisement_header) {
   RemoveExpiredInstantLostAdvertisements();
-  return lost_advertisment_infos_.contains(
+  auto it = lost_advertisment_infos_.find(
       std::string(advertisement_header.GetAdvertisementHash()));
+  if (it == lost_advertisment_infos_.end()) {
+    return false;
+  }
+  if (SystemClock::ElapsedRealtime() - it->second >=
+      kInstantLostAdvertisementTimeout) {
+    lost_advertisment_infos_.erase(it);
+    return false;
+  }
+  return true;
+}
+
+bool DiscoveredPeripheralTracker::IsFencedByLostHistory(
+    const BleAdvertisement& gatt_advertisement, uint64_t fetch_epoch) {
+  RemoveExpiredInstantLostAdvertisements();
+  if (lost_history_epoch_ <= fetch_epoch) {
+    return false;
+  }
+  ByteArray on_lost_hash = bleutils::GenerateAdvertisementHash(
+      gatt_advertisement.ByteArrayWithExtraField());
+  auto it = lost_hash_history_.find(std::string(on_lost_hash));
+  if (it == lost_hash_history_.end()) {
+    return false;
+  }
+  if (SystemClock::ElapsedRealtime() - it->second.timestamp >=
+      kInstantLostAdvertisementTimeout) {
+    lost_hash_history_.erase(it);
+    return false;
+  }
+  return it->second.epoch > fetch_epoch;
 }
 
 void DiscoveredPeripheralTracker::AddInstantLostAdvertisement(
@@ -1092,14 +1251,25 @@ void DiscoveredPeripheralTracker::AddInstantLostAdvertisement(
   LOG(INFO) << "Add instant lost advertisement header with hash "
             << absl::BytesToHexString(
                    advertisement_header.GetAdvertisementHash().AsStringView());
+  constexpr size_t kMaxLostAdvertisementInfos = 1024;
   lost_advertisment_infos_[std::string(
       advertisement_header.GetAdvertisementHash())] =
       SystemClock::ElapsedRealtime();
+  while (lost_advertisment_infos_.size() > kMaxLostAdvertisementInfos) {
+    auto oldest = lost_advertisment_infos_.begin();
+    for (auto it = std::next(oldest); it != lost_advertisment_infos_.end();
+         ++it) {
+      if (it->second < oldest->second) {
+        oldest = it;
+      }
+    }
+    lost_advertisment_infos_.erase(oldest);
+  }
 }
 
 void DiscoveredPeripheralTracker::RemoveExpiredInstantLostAdvertisements() {
   absl::Time now = SystemClock::ElapsedRealtime();
-  if (now - last_lost_info_update_time_ < kInstantLostAdvertisementTimeout) {
+  if (now - last_lost_info_update_time_ < absl::Seconds(1)) {
     return;
   }
 
@@ -1116,6 +1286,10 @@ void DiscoveredPeripheralTracker::RemoveExpiredInstantLostAdvertisements() {
       ++it;
     }
   }
+
+  absl::erase_if(lost_hash_history_, [now](const auto& entry) {
+    return now - entry.second.timestamp >= kInstantLostAdvertisementTimeout;
+  });
 
   last_lost_info_update_time_ = now;
   LOG(INFO) << "Removed " << count << " expired lost advertisements.";

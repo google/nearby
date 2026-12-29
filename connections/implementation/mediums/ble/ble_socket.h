@@ -17,11 +17,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/exception.h"
@@ -76,8 +78,20 @@ class BleInputStream : public InputStream {
  */
 class BleOutputStream : public OutputStream {
  public:
-  BleOutputStream(OutputStream& source, const ByteArray& service_id_hash)
-      : source_(source), service_id_hash_(service_id_hash) {}
+  enum class TransportMode {
+    kGatt,
+    kL2cap,
+  };
+
+  static constexpr std::int64_t kDefaultL2capMaxUnackedBytes = 300 * 1024;
+  static constexpr absl::Duration kDefaultL2capAckWaitTimeout =
+      absl::Seconds(2);
+
+  BleOutputStream(OutputStream& source, const ByteArray& service_id_hash,
+                  TransportMode transport_mode)
+      : source_(source),
+        service_id_hash_(service_id_hash),
+        transport_mode_(transport_mode) {}
 
   /**
    * Writes data to the stream by first creating a self-delimited packet.
@@ -97,7 +111,10 @@ class BleOutputStream : public OutputStream {
    * service and demultiplex the connection.
    *
    * The resulting serialized `BlePacket` is then written to the `source_`
-   * stream.
+   * stream. For `TransportMode::kL2cap`, when `kRefactorBleL2cap` is enabled,
+   * this also tracks unacknowledged bytes and blocks once `max_unacked_bytes_`
+   * is exceeded until acknowledged via `OnPacketAcknowledgement()`, closed, or
+   * the ACK wait timeout expires.
    *
    * @param data The raw `absl::string_view` payload to write to the stream.
    * @return `Exception::kSuccess` if the write operation succeeds, or an
@@ -142,10 +159,42 @@ class BleOutputStream : public OutputStream {
    */
   Exception WritePayloadLength(int payload_length);
 
+  /**
+   * Records a `PACKET_ACKNOWLEDGEMENT` control frame received from the peer.
+   *
+   * Marks `remote_supports_ack_` as `true`, reduces `unacked_bytes_` by
+   * `received_size` (clamped at zero, ignoring non-positive values or closed
+   * streams), and wakes any writer waiting in `WaitForAckWindow()` once
+   * `unacked_bytes_` falls within `max_unacked_bytes_`.
+   *
+   * @param received_size The acknowledged payload size in bytes.
+   */
+  void OnPacketAcknowledgement(int received_size)
+      ABSL_LOCKS_EXCLUDED(ack_mutex_);
+
+  void SetL2capFlowControlForTesting(std::int64_t max_unacked_bytes,
+                                     absl::Duration ack_wait_timeout)
+      ABSL_LOCKS_EXCLUDED(ack_mutex_);
+
  private:
+  bool ReserveUnackedBytes(std::int64_t bytes) ABSL_LOCKS_EXCLUDED(ack_mutex_);
+  void ReleaseUnackedBytes(std::int64_t bytes) ABSL_LOCKS_EXCLUDED(ack_mutex_);
+  void WaitForAckWindow() ABSL_LOCKS_EXCLUDED(ack_mutex_);
+
   OutputStream& source_;
   const ByteArray service_id_hash_;
+  const TransportMode transport_mode_;
   int payload_length_ = 0;
+
+  absl::Mutex ack_mutex_;
+  absl::CondVar ack_cond_;
+  bool is_closed_ ABSL_GUARDED_BY(ack_mutex_) = false;
+  std::int64_t unacked_bytes_ ABSL_GUARDED_BY(ack_mutex_) = 0;
+  std::optional<bool> remote_supports_ack_ ABSL_GUARDED_BY(ack_mutex_);
+  std::int64_t max_unacked_bytes_ ABSL_GUARDED_BY(ack_mutex_) =
+      kDefaultL2capMaxUnackedBytes;
+  absl::Duration ack_wait_timeout_ ABSL_GUARDED_BY(ack_mutex_) =
+      kDefaultL2capAckWaitTimeout;
 };
 
 /**
@@ -180,7 +229,8 @@ class BleSocket final {
         service_id_hash,
         std::make_unique<BleInputStream>(ble_socket.GetInputStream()),
         std::make_unique<BleOutputStream>(ble_socket.GetOutputStream(),
-                                          service_id_hash),
+                                          service_id_hash,
+                                          BleOutputStream::TransportMode::kGatt),
         std::move(ble_socket)));
   }
 
@@ -189,10 +239,15 @@ class BleSocket final {
     return std::unique_ptr<BleSocket>(new BleSocket(
         service_id_hash,
         std::make_unique<BleInputStream>(l2cap_socket.GetInputStream()),
-        std::make_unique<BleOutputStream>(l2cap_socket.GetOutputStream(),
-                                          service_id_hash),
+        std::make_unique<BleOutputStream>(
+            l2cap_socket.GetOutputStream(), service_id_hash,
+            BleOutputStream::TransportMode::kL2cap),
         std::move(l2cap_socket)));
   }
+
+  void SetL2capFlowControlForTesting(std::int64_t max_unacked_bytes,
+                                     absl::Duration ack_wait_timeout)
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
   ~BleSocket();
 
@@ -398,15 +453,15 @@ class BleSocket final {
   Exception SendL2capPacketLocked(const ByteArray& packet_byte)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  void RunOnSocketThread(Runnable runnable);
+  bool RunOnSocketThread(Runnable runnable);
   ::location::nearby::proto::connections::Medium GetMediumLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   Exception CloseLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   mutable absl::Mutex mutex_;
-  SingleThreadExecutor serial_executor_;
 
   const ByteArray service_id_hash_;
+  bool closed_ ABSL_GUARDED_BY(mutex_) = false;
   std::shared_ptr<mediums::BleInputStream> ble_input_stream_
       ABSL_GUARDED_BY(mutex_) = nullptr;
   std::shared_ptr<mediums::BleOutputStream> ble_output_stream_
@@ -414,6 +469,10 @@ class BleSocket final {
   nearby::BleSocket ble_socket_ ABSL_GUARDED_BY(mutex_) = nearby::BleSocket();
   nearby::BleL2capSocket l2cap_socket_ ABSL_GUARDED_BY(mutex_) =
       nearby::BleL2capSocket();
+
+  // Must be declared last so queued tasks finish before socket members are
+  // destroyed.
+  SingleThreadExecutor serial_executor_;
 };
 
 }  // namespace mediums

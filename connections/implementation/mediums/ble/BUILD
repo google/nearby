@@ -71,6 +71,7 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -84,12 +85,16 @@ cc_test(
         "//internal/flags:nearby_flags",
         "//internal/platform:base",
         "//internal/platform:comm",
+        "//internal/platform:types",
         "//internal/platform:util",
         "//internal/platform/implementation:comm",
         "//internal/platform/implementation/g3",  # buildcleaner: keep
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
     ],
@@ -141,6 +146,7 @@ cc_library(
         "//internal/platform:util",
         "//internal/platform:uuid",
         "//internal/platform/implementation:comm",
+        "//internal/platform/implementation:platform",
         "//internal/platform/implementation:types",
         "//proto/mediums:ble_frames_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
@@ -186,6 +192,7 @@ cc_test(
         "//internal/platform:types",
         "//internal/platform:uuid",
         "//internal/platform/implementation:comm",
+        "//internal/platform/implementation:platform",
         "//internal/platform/implementation/g3",  # buildcleaner: keep
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/hash:hash_testing",

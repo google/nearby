@@ -16,6 +16,7 @@
 #define CORE_INTERNAL_MEDIUMS_BLE_DISCOVERED_PERIPHERAL_TRACKER_H_
 
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -57,6 +58,12 @@ class DiscoveredPeripheralTracker {
   static constexpr std::array<char, 23> kDummyAdvertisementValue = {
       0x51, 0x43, 0x41, 0x41, 0x41, 0x42, 0x41, 0x43, 0x41, 0x41, 0x41, 0x44,
       0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41};
+  static constexpr size_t kMaxPendingGattFetchTasks = 32;
+  static constexpr size_t kCleanEnvironmentAdvertiserCap = 100;
+  static constexpr size_t kCongestedEnvironmentCycles = 3;
+  static constexpr absl::Duration kCongestionCycleInterval = absl::Seconds(5);
+
+  using CongestionCallback = absl::AnyInvocable<void(bool congested)>;
   // GATT advertisement fetcher.
   // Fetches relevant GATT advertisements for the peripheral found in {@link
   // DiscoveredPeripheralTracker#ProcessFoundBleAdvertisement(}.
@@ -111,6 +118,13 @@ class DiscoveredPeripheralTracker {
   // Shuts down the GATT fetching thread.
   void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_);
 
+  void SetCongestionCallback(CongestionCallback callback)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+  bool IsCongested() const ABSL_LOCKS_EXCLUDED(mutex_);
+  void ShiftCongestionPause(absl::Duration pause_duration)
+      ABSL_LOCKS_EXCLUDED(mutex_);
+  void ResetCongestionMonitor() ABSL_LOCKS_EXCLUDED(mutex_);
+
   void StartFetchExecutorForTesting() {
     absl::MutexLock lock(mutex_);
     StartFetchExecutorIfNeeded();
@@ -163,6 +177,48 @@ class DiscoveredPeripheralTracker {
     BleAdvertisementHeader advertisement_header;
     AdvertisementFetcher advertisement_fetcher;
     absl::Time scheduled_time;
+    uint64_t fetch_epoch = 0;
+  };
+
+  struct LostHashInfo {
+    absl::Time timestamp;
+    uint64_t epoch;
+  };
+
+  class CongestionMonitor {
+   public:
+    explicit CongestionMonitor(absl::Time now) : last_cycle_(now) {}
+
+    void Observe(uint64_t advertiser_id) {
+      if (current_cycle_.size() < kCleanEnvironmentAdvertiserCap) {
+        current_cycle_.insert(advertiser_id);
+      }
+    }
+
+    std::optional<bool> Poll(absl::Time now);
+    void ShiftPause(absl::Duration pause_duration) {
+      last_cycle_ += pause_duration;
+    }
+    bool Reset(absl::Time now) {
+      current_cycle_.clear();
+      history_.clear();
+      last_cycle_ = now;
+      bool was_congested = congested_;
+      congested_ = false;
+      return was_congested;
+    }
+    bool IsCongested() const { return congested_; }
+    size_t CurrentCycleSizeForTesting() const { return current_cycle_.size(); }
+    void SetCycleIntervalForTesting(absl::Duration interval) {
+      cycle_interval_ = interval;
+    }
+
+   private:
+    absl::flat_hash_set<uint64_t> current_cycle_;
+    std::deque<size_t> history_;
+    absl::Time last_cycle_;
+    absl::Duration cycle_interval_ = kCongestionCycleInterval;
+    bool congested_ = false;
   };
 
   friend class DiscoveredPeripheralTrackerTest;
@@ -221,7 +277,9 @@ class DiscoveredPeripheralTracker {
       BlePeripheral peripheral,
       const BleAdvertisementHeader& advertisement_header,
       const std::vector<const ByteArray*>& gatt_advertisement_bytes_list,
-      const Uuid& service_uuid) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+      const Uuid& service_uuid,
+      std::optional<uint64_t> fetch_epoch = std::nullopt)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Returns a map of service IDs to GATT advertisements who belong to a tracked
   // service ID.
@@ -285,7 +343,7 @@ class DiscoveredPeripheralTracker {
   void FetchRawAdvertisementsInThread(
       BlePeripheral peripheral,
       const BleAdvertisementHeader& advertisement_header,
-      AdvertisementFetcher advertisement_fetcher);
+      AdvertisementFetcher advertisement_fetcher, uint64_t fetch_epoch);
 
   // The main loop for the GATT fetching thread.
   void GattFetchingLoop();
@@ -313,18 +371,28 @@ class DiscoveredPeripheralTracker {
   bool IsInstantLostAdvertisement(
       const BleAdvertisementHeader& advertisement_header)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  bool IsFencedByLostHistory(const BleAdvertisement& gatt_advertisement,
+                             uint64_t fetch_epoch)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void AddInstantLostAdvertisement(
       const BleAdvertisementHeader& advertisement_header)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void RemoveExpiredInstantLostAdvertisements()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  absl::Mutex mutex_;
+  void PollCongestionLocked(absl::Time now)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  static void EnqueueBoundedFetchTask(std::deque<GattFetchTask>& queue,
+                                      GattFetchTask task, absl::Time now);
+
+  mutable absl::Mutex mutex_;
   const bool is_extended_advertisement_available_;
   const bool start_fetch_executor_;
 
   absl::Time medium_start_scanning_time_ ABSL_GUARDED_BY(mutex_) =
       absl::InfiniteFuture();
+  CongestionMonitor congestion_monitor_ ABSL_GUARDED_BY(mutex_);
+  CongestionCallback congestion_callback_ ABSL_GUARDED_BY(mutex_);
 
   // ------------ SERVICE ID MAPS ------------
   // Entries in these maps all follow the same lifecycle. Entries are added in
@@ -384,6 +452,9 @@ class DiscoveredPeripheralTracker {
   // Maps an advertisement header's hash with the time it's reported lost.
   // Ignores subsequent discovery events for the same advertisement header.
   absl::flat_hash_map<std::string, absl::Time> lost_advertisment_infos_
+      ABSL_GUARDED_BY(mutex_);
+  uint64_t lost_history_epoch_ ABSL_GUARDED_BY(mutex_) = 0;
+  absl::flat_hash_map<std::string, LostHashInfo> lost_hash_history_
       ABSL_GUARDED_BY(mutex_);
   absl::Time last_lost_info_update_time_ ABSL_GUARDED_BY(mutex_) =
       absl::InfinitePast();
