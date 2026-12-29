@@ -21,10 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "connections/implementation/flags/nearby_connections_feature_flags.h"
-#include "internal/flags/nearby_flags.h"
 #include "internal/platform/implementation/ble.h"
-#import "internal/platform/implementation/apple/Flags/GNCFeatureFlags.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEGATTCharacteristic.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEGATTClient.h"
 #import "internal/platform/implementation/apple/ble_utils.h"
@@ -110,14 +107,6 @@
   _fakeGNCBLEGATTClient = [[GNCFakeGNCBLEGATTClient alloc] init];
   _gattClient =
       std::make_unique<nearby::apple::GattClient>((GNCBLEGATTClient *)_fakeGNCBLEGATTClient);
-}
-
-- (void)tearDown {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::
-          kEnableGattClientDisconnection,
-      false);
-  [super tearDown];
 }
 
 - (void)testDiscoverServiceAndCharacteristicsSuccess {
@@ -210,22 +199,9 @@
   XCTAssertFalse(result);
 }
 
-- (void)testDisconnectWhenFlagEnabled {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::
-          kEnableGattClientDisconnection,
-      YES);
+- (void)testDisconnect {
   _gattClient->Disconnect();
   XCTAssertTrue(_fakeGNCBLEGATTClient.disconnectCalled);
-}
-
-- (void)testDisconnectWhenFlagDisabled {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::
-          kEnableGattClientDisconnection,
-      NO);
-  _gattClient->Disconnect();
-  XCTAssertFalse(_fakeGNCBLEGATTClient.disconnectCalled);
 }
 
 @end

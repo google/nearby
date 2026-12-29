@@ -2198,333 +2198,303 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 }
 
 - (void)testGATTDisconnectDoesNotCancelConnectionWhileL2CAPIsActive {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableGattClientDisconnection,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
-    GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
-        [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
-    peripheral.channelInputStream = fakeStreams.inputStream;
-    peripheral.channelOutputStream = fakeStreams.outputStream;
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:fakePeripheralManager
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
+  peripheral.channelInputStream = fakeStreams.inputStream;
+  peripheral.channelOutputStream = fakeStreams.outputStream;
 
-    __block GNCBLEGATTClient *gattClient = nil;
-    XCTestExpectation *gattExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
-    XCTestExpectation *disconnectExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
-    [medium connectToGATTServerForPeripheral:peripheral
-        disconnectionHandler:^{
-          [disconnectExpectation fulfill];
-        }
-        completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
-          gattClient = client;
-          [gattExpectation fulfill];
-        }];
-    [self waitForExpectations:@[ gattExpectation ] timeout:3];
+  __block GNCBLEGATTClient *gattClient = nil;
+  XCTestExpectation *gattExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
+  XCTestExpectation *disconnectExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
+  [medium connectToGATTServerForPeripheral:peripheral
+      disconnectionHandler:^{
+        [disconnectExpectation fulfill];
+      }
+      completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+        gattClient = client;
+        [gattExpectation fulfill];
+      }];
+  [self waitForExpectations:@[ gattExpectation ] timeout:3];
 
-    __block GNCBLEL2CAPStream *l2capStream = nil;
-    XCTestExpectation *l2capExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
-    [medium openL2CAPChannelWithPSM:123
-                         peripheral:peripheral
-                  completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
-                                      NSError *_Nullable error) {
-                    XCTAssertNil(error);
-                    XCTAssertNotNil(stream);
-                    l2capStream = stream;
-                    [l2capExpectation fulfill];
-                  }];
-    [self waitForExpectations:@[ l2capExpectation ] timeout:3];
+  __block GNCBLEL2CAPStream *l2capStream = nil;
+  XCTestExpectation *l2capExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
+  [medium openL2CAPChannelWithPSM:123
+                       peripheral:peripheral
+                completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
+                                    NSError *_Nullable error) {
+                  XCTAssertNil(error);
+                  XCTAssertNotNil(stream);
+                  l2capStream = stream;
+                  [l2capExpectation fulfill];
+                }];
+  [self waitForExpectations:@[ l2capExpectation ] timeout:3];
 
-    // Disconnecting GATT while L2CAP is open must not cancel the shared LE connection.
-    [gattClient disconnect];
-    XCTestExpectation *drainExpectation = [[XCTestExpectation alloc] initWithDescription:@"Drain"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-                     [drainExpectation fulfill];
-                   });
-    [self waitForExpectations:@[ drainExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
+  // Disconnecting GATT while L2CAP is open must not cancel the shared LE connection.
+  [gattClient disconnect];
+  XCTestExpectation *drainExpectation = [[XCTestExpectation alloc] initWithDescription:@"Drain"];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [drainExpectation fulfill];
+                 });
+  [self waitForExpectations:@[ drainExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
 
-    // Closing the L2CAP stream once GATT is done must cancel the peripheral connection.
-    [l2capStream close];
-    [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
-  }
+  // Closing the L2CAP stream once GATT is done must cancel the peripheral connection.
+  [l2capStream close];
+  [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
 }
 
 - (void)testL2CAPDisconnectDoesNotCancelConnectionWhileGATTIsActive {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableGattClientDisconnection,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
-    GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
-        [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
-    peripheral.channelInputStream = fakeStreams.inputStream;
-    peripheral.channelOutputStream = fakeStreams.outputStream;
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:fakePeripheralManager
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
+  peripheral.channelInputStream = fakeStreams.inputStream;
+  peripheral.channelOutputStream = fakeStreams.outputStream;
 
-    __block GNCBLEGATTClient *gattClient = nil;
-    XCTestExpectation *gattExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
-    XCTestExpectation *disconnectExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
-    [medium connectToGATTServerForPeripheral:peripheral
-        disconnectionHandler:^{
-          [disconnectExpectation fulfill];
-        }
-        completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
-          gattClient = client;
-          [gattExpectation fulfill];
-        }];
-    [self waitForExpectations:@[ gattExpectation ] timeout:3];
+  __block GNCBLEGATTClient *gattClient = nil;
+  XCTestExpectation *gattExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
+  XCTestExpectation *disconnectExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
+  [medium connectToGATTServerForPeripheral:peripheral
+      disconnectionHandler:^{
+        [disconnectExpectation fulfill];
+      }
+      completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+        gattClient = client;
+        [gattExpectation fulfill];
+      }];
+  [self waitForExpectations:@[ gattExpectation ] timeout:3];
 
-    __block GNCBLEL2CAPStream *l2capStream = nil;
-    XCTestExpectation *l2capExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
-    [medium openL2CAPChannelWithPSM:123
-                         peripheral:peripheral
-                  completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
-                                      NSError *_Nullable error) {
-                    l2capStream = stream;
-                    [l2capExpectation fulfill];
-                  }];
-    [self waitForExpectations:@[ l2capExpectation ] timeout:3];
+  __block GNCBLEL2CAPStream *l2capStream = nil;
+  XCTestExpectation *l2capExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
+  [medium openL2CAPChannelWithPSM:123
+                       peripheral:peripheral
+                completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
+                                    NSError *_Nullable error) {
+                  l2capStream = stream;
+                  [l2capExpectation fulfill];
+                }];
+  [self waitForExpectations:@[ l2capExpectation ] timeout:3];
 
-    // Closing L2CAP while GATT is active must not cancel the shared LE connection.
-    [l2capStream close];
-    XCTestExpectation *drainExpectation = [[XCTestExpectation alloc] initWithDescription:@"Drain"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-                     [drainExpectation fulfill];
-                   });
-    [self waitForExpectations:@[ drainExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
+  // Closing L2CAP while GATT is active must not cancel the shared LE connection.
+  [l2capStream close];
+  XCTestExpectation *drainExpectation = [[XCTestExpectation alloc] initWithDescription:@"Drain"];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [drainExpectation fulfill];
+                 });
+  [self waitForExpectations:@[ drainExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
 
-    // Disconnecting GATT once L2CAP is closed must cancel the peripheral connection.
-    [gattClient disconnect];
-    [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
-  }
+  // Disconnecting GATT once L2CAP is closed must cancel the peripheral connection.
+  [gattClient disconnect];
+  [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
 }
 
 - (void)testOpenL2CAPChannelWithNilStreamClearsActiveClaimAndCancelsConnection {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableGattClientDisconnection,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
-    // Leave channelInputStream/channelOutputStream nil so GNCBLEL2CAPClient invokes the
-    // completion handler with (nil, nil) without calling requestDisconnectionHandler.
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:fakePeripheralManager
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  // Leave channelInputStream/channelOutputStream nil so GNCBLEL2CAPClient invokes the
+  // completion handler with (nil, nil) without calling requestDisconnectionHandler.
 
-    __block GNCBLEGATTClient *gattClient = nil;
-    XCTestExpectation *gattExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
-    XCTestExpectation *disconnectExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
-    [medium connectToGATTServerForPeripheral:peripheral
-        disconnectionHandler:^{
-          [disconnectExpectation fulfill];
-        }
-        completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
-          gattClient = client;
-          [gattExpectation fulfill];
-        }];
-    [self waitForExpectations:@[ gattExpectation ] timeout:3];
+  __block GNCBLEGATTClient *gattClient = nil;
+  XCTestExpectation *gattExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
+  XCTestExpectation *disconnectExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
+  [medium connectToGATTServerForPeripheral:peripheral
+      disconnectionHandler:^{
+        [disconnectExpectation fulfill];
+      }
+      completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+        gattClient = client;
+        [gattExpectation fulfill];
+      }];
+  [self waitForExpectations:@[ gattExpectation ] timeout:3];
 
-    XCTestExpectation *l2capExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"L2CAP completed with nil stream"];
-    [medium openL2CAPChannelWithPSM:123
-                         peripheral:peripheral
-                  completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
-                                      NSError *_Nullable error) {
-                    XCTAssertNil(stream);
-                    XCTAssertNil(error);
-                    [l2capExpectation fulfill];
-                  }];
-    [self waitForExpectations:@[ l2capExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
+  XCTestExpectation *l2capExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"L2CAP completed with nil stream"];
+  [medium openL2CAPChannelWithPSM:123
+                       peripheral:peripheral
+                completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
+                                    NSError *_Nullable error) {
+                  XCTAssertNil(stream);
+                  XCTAssertNil(error);
+                  [l2capExpectation fulfill];
+                }];
+  [self waitForExpectations:@[ l2capExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
 
-    // Disconnecting GATT must cancel the peripheral connection since no L2CAP claim should remain.
-    [gattClient disconnect];
-    [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
+  // Disconnecting GATT must cancel the peripheral connection since no L2CAP claim should remain.
+  [gattClient disconnect];
+  [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
 
-    // Without an active GATT claim, completing with (nil, nil) must immediately cancel the
-    // peripheral connection.
-    XCTestExpectation *standaloneL2capExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Standalone L2CAP completed with nil stream"];
-    [medium openL2CAPChannelWithPSM:123
-                         peripheral:peripheral
-                  completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
-                                      NSError *_Nullable error) {
-                    XCTAssertNil(stream);
-                    XCTAssertNil(error);
-                    [standaloneL2capExpectation fulfill];
-                  }];
-    [self waitForExpectations:@[ standaloneL2capExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 2u);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.lastObject, peripheral);
-  }
+  // Without an active GATT claim, completing with (nil, nil) must immediately cancel the
+  // peripheral connection.
+  XCTestExpectation *standaloneL2capExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Standalone L2CAP completed with nil stream"];
+  [medium openL2CAPChannelWithPSM:123
+                       peripheral:peripheral
+                completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
+                                    NSError *_Nullable error) {
+                  XCTAssertNil(stream);
+                  XCTAssertNil(error);
+                  [standaloneL2capExpectation fulfill];
+                }];
+  [self waitForExpectations:@[ standaloneL2capExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 2u);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.lastObject, peripheral);
 }
 
 - (void)testDeallocatedGATTClientWithoutDisconnectDoesNotBlockL2CAPCancelConnection {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableGattClientDisconnection,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
-    GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
-        [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
-    peripheral.channelInputStream = fakeStreams.inputStream;
-    peripheral.channelOutputStream = fakeStreams.outputStream;
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:fakePeripheralManager
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
+  peripheral.channelInputStream = fakeStreams.inputStream;
+  peripheral.channelOutputStream = fakeStreams.outputStream;
 
-    __block GNCBLEGATTClient *gattClient = nil;
-    __weak __block GNCBLEGATTClient *weakGattClient = nil;
-    XCTestExpectation *gattExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
-    XCTestExpectation *disconnectExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
-    @autoreleasepool {
-      [medium connectToGATTServerForPeripheral:peripheral
-          disconnectionHandler:^{
-            [disconnectExpectation fulfill];
-          }
-          completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
-            XCTAssertNil(error);
-            gattClient = client;
-            weakGattClient = client;
-            [gattExpectation fulfill];
-          }];
-      [self waitForExpectations:@[ gattExpectation ] timeout:3];
-    }
-    XCTAssertNotNil(gattClient);
-
-    __block GNCBLEL2CAPStream *l2capStream = nil;
-    XCTestExpectation *l2capExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
-    [medium openL2CAPChannelWithPSM:123
-                         peripheral:peripheral
-                  completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
-                                      NSError *_Nullable error) {
-                    XCTAssertNil(error);
-                    XCTAssertNotNil(stream);
-                    l2capStream = stream;
-                    [l2capExpectation fulfill];
-                  }];
-    [self waitForExpectations:@[ l2capExpectation ] timeout:3];
-
-    // Deallocate the GATT client without calling -disconnect (e.g. early error return).
-    @autoreleasepool {
-      gattClient = nil;
-    }
-    XCTAssertNil(weakGattClient);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
-
-    // Closing the L2CAP stream must now cancel the peripheral connection because no live GATT
-    // client remains.
-    [l2capStream close];
-    [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
-
-    [fakeStreams tearDown];
-  }
-}
-
-- (void)testLateGATTConnectDroppedWithoutDisconnectDoesNotBlockL2CAPCancelConnection {
-  for (NSNumber *enabled in @[ @NO, @YES ]) {
-    nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        nearby::connections::config_package_nearby::nearby_connections_feature::
-            kEnableGattClientDisconnection,
-        enabled.boolValue);
-    GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
-    fakeCentralManager.shouldPendConnectPeripheral = YES;
-    GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
-    GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
-                                                      peripheralManager:fakePeripheralManager
-                                                                  queue:dispatch_get_main_queue()];
-    GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
-    GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
-        [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
-    peripheral.channelInputStream = fakeStreams.inputStream;
-    peripheral.channelOutputStream = fakeStreams.outputStream;
-
-    __weak __block GNCBLEGATTClient *weakGattClient = nil;
-    XCTestExpectation *lateGattExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Late GATT connected"];
-    XCTestExpectation *disconnectExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
+  __block GNCBLEGATTClient *gattClient = nil;
+  __weak __block GNCBLEGATTClient *weakGattClient = nil;
+  XCTestExpectation *gattExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"GATT connected"];
+  XCTestExpectation *disconnectExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
+  @autoreleasepool {
     [medium connectToGATTServerForPeripheral:peripheral
         disconnectionHandler:^{
           [disconnectExpectation fulfill];
         }
         completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
-          // Simulate a caller whose higher-level wait already timed out and drops client without
-          // calling -disconnect.
           XCTAssertNil(error);
+          gattClient = client;
           weakGattClient = client;
-          [lateGattExpectation fulfill];
+          [gattExpectation fulfill];
         }];
-
-    __block GNCBLEL2CAPStream *l2capStream = nil;
-    XCTestExpectation *l2capExpectation =
-        [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
-    [medium openL2CAPChannelWithPSM:123
-                         peripheral:peripheral
-                  completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
-                                      NSError *_Nullable error) {
-                    XCTAssertNil(error);
-                    XCTAssertNotNil(stream);
-                    l2capStream = stream;
-                    [l2capExpectation fulfill];
-                  }];
-
-    @autoreleasepool {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-          [fakeCentralManager simulateCentralManagerDidConnectPeripheral:peripheral];
-        }
-      });
-      [self waitForExpectations:@[ lateGattExpectation, l2capExpectation ] timeout:3];
-    }
-    XCTAssertNil(weakGattClient);
-
-    [l2capStream close];
-    [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
-    XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
-
-    [fakeStreams tearDown];
+    [self waitForExpectations:@[ gattExpectation ] timeout:3];
   }
+  XCTAssertNotNil(gattClient);
+
+  __block GNCBLEL2CAPStream *l2capStream = nil;
+  XCTestExpectation *l2capExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
+  [medium openL2CAPChannelWithPSM:123
+                       peripheral:peripheral
+                completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
+                                    NSError *_Nullable error) {
+                  XCTAssertNil(error);
+                  XCTAssertNotNil(stream);
+                  l2capStream = stream;
+                  [l2capExpectation fulfill];
+                }];
+  [self waitForExpectations:@[ l2capExpectation ] timeout:3];
+
+  // Deallocate the GATT client without calling -disconnect (e.g. early error return).
+  @autoreleasepool {
+    gattClient = nil;
+  }
+  XCTAssertNil(weakGattClient);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 0u);
+
+  // Closing the L2CAP stream must now cancel the peripheral connection because no live GATT
+  // client remains.
+  [l2capStream close];
+  [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
+
+  [fakeStreams tearDown];
+}
+
+- (void)testLateGATTConnectDroppedWithoutDisconnectDoesNotBlockL2CAPCancelConnection {
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  fakeCentralManager.shouldPendConnectPeripheral = YES;
+  GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:fakePeripheralManager
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  GNCBLEL2CAPFakeInputOutputStream *fakeStreams =
+      [[GNCBLEL2CAPFakeInputOutputStream alloc] initWithBufferSize:1];
+  peripheral.channelInputStream = fakeStreams.inputStream;
+  peripheral.channelOutputStream = fakeStreams.outputStream;
+
+  __weak __block GNCBLEGATTClient *weakGattClient = nil;
+  XCTestExpectation *lateGattExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Late GATT connected"];
+  XCTestExpectation *disconnectExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"Peripheral disconnected"];
+  [medium connectToGATTServerForPeripheral:peripheral
+      disconnectionHandler:^{
+        [disconnectExpectation fulfill];
+      }
+      completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+        // Simulate a caller whose higher-level wait already timed out and drops client without
+        // calling -disconnect.
+        XCTAssertNil(error);
+        weakGattClient = client;
+        [lateGattExpectation fulfill];
+      }];
+
+  __block GNCBLEL2CAPStream *l2capStream = nil;
+  XCTestExpectation *l2capExpectation =
+      [[XCTestExpectation alloc] initWithDescription:@"L2CAP opened"];
+  [medium openL2CAPChannelWithPSM:123
+                       peripheral:peripheral
+                completionHandler:^(GNCBLEL2CAPStream *_Nullable stream,
+                                    NSError *_Nullable error) {
+                  XCTAssertNil(error);
+                  XCTAssertNotNil(stream);
+                  l2capStream = stream;
+                  [l2capExpectation fulfill];
+                }];
+
+  @autoreleasepool {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      @autoreleasepool {
+        [fakeCentralManager simulateCentralManagerDidConnectPeripheral:peripheral];
+      }
+    });
+    [self waitForExpectations:@[ lateGattExpectation, l2capExpectation ] timeout:3];
+  }
+  XCTAssertNil(weakGattClient);
+
+  [l2capStream close];
+  [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.count, 1u);
+  XCTAssertEqual(fakeCentralManager.canceledPeripherals.firstObject, peripheral);
+
+  [fakeStreams tearDown];
 }
 
 - (void)testSecondL2CAPAttemptFailureDoesNotCancelExistingActiveL2CAPStream {
