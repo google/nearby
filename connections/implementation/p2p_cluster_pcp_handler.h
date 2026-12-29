@@ -284,14 +284,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                                     const std::string& service_id);
   void AwdlServiceLostHandler(ClientProxy* client, NsdServiceInfo service_info,
                               const std::string& service_id);
-  void AwdlConnectionAcceptedHandler(ClientProxy* client,
-                                     NearbyDevice::Type device_type,
-                                     const std::string& service_id,
-                                     std::unique_ptr<EndpointChannel> channel);
-  ErrorOr<location::nearby::proto::connections::Medium> StartAwdlAdvertising(
-      ClientProxy* client, const std::string& service_id,
-      const std::string& local_endpoint_id,
-      const ByteArray& local_endpoint_info, WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartAwdlDiscovery(
       ClientProxy* client, const std::string& service_id);
 
