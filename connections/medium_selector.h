@@ -18,8 +18,7 @@
 
 #include "proto/connections_enums.pb.h"
 
-namespace nearby {
-namespace connections {
+namespace nearby::connections {
 
 using Medium = ::location::nearby::proto::connections::Medium;
 
@@ -82,6 +81,33 @@ struct BooleanMediumSelector {
     return *this;
   }
 
+  constexpr bool IsAllowed(Medium medium) const {
+    switch (medium) {
+      case Medium::AWDL:
+        return awdl;
+      case Medium::WIFI_LAN:
+        return wifi_lan;
+      case Medium::WIFI_AWARE_R4:
+        return IsWifiAwareEnabled();
+      case Medium::WIFI_AWARE:
+        return wifi_aware;
+      case Medium::WIFI_DIRECT:
+        return wifi_direct;
+      case Medium::WIFI_HOTSPOT:
+        return wifi_hotspot;
+      case Medium::WEB_RTC:
+        return web_rtc;
+      case Medium::WEB_RTC_NON_CELLULAR:
+        return web_rtc_no_cellular;
+      case Medium::BLUETOOTH:
+        return bluetooth;
+      case Medium::BLE:
+        return ble;
+      default:
+        return false;
+    }
+  }
+
   std::vector<Medium> GetMediums(bool value) const {
     std::vector<Medium> mediums;
     // Mediums are sorted in order of decreasing preference.
@@ -108,7 +134,6 @@ struct BooleanMediumSelector {
   }
 };
 
-}  // namespace connections
-}  // namespace nearby
+}  // namespace nearby::connections
 
 #endif  // CORE_MEDIUM_SELECTOR_H_

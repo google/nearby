@@ -46,6 +46,7 @@
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
 #include "connections/implementation/mediums/wifi_lan.h"
 #include "connections/implementation/pcp.h"
+#include "connections/implementation/pcp_medium.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/medium_selector.h"
@@ -319,6 +320,9 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   WifiLan& wifi_lan_medium_;
   WifiAwareInterface& wifi_aware_medium_;
   mediums::WebRtc& webrtc_medium_;
+  // Non-owning pointers to the mediums above, ordered by advertising priority
+  // (AWDL, WIFI_LAN, WIFI_AWARE_R4, BLUETOOTH, BLE).
+  std::vector<PcpMedium*> pcp_mediums_;
   InjectedBluetoothDeviceStore& injected_bluetooth_device_store_;
   // Maintains a map of client_id to service_id for bluetooth classic
   // discoverer.

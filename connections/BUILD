@@ -114,6 +114,7 @@ cc_test(
     srcs = [
         "core_test.cc",
         "listeners_test.cc",
+        "medium_selector_test.cc",
         "payload_test.cc",
         "status_test.cc",
         "strategy_test.cc",
@@ -130,6 +131,7 @@ cc_test(
         "//internal/platform:logging",
         "//internal/platform:types",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
+        "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@com_github_protobuf_matchers//protobuf-matchers",

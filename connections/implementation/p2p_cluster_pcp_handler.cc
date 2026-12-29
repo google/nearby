@@ -54,6 +54,7 @@
 #include "connections/implementation/mediums/wifi_lan_endpoint_channel.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_handler.h"
+#include "connections/implementation/pcp_medium.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/implementation/wifi_lan_service_info.h"
@@ -112,6 +113,8 @@ P2pClusterPcpHandler::P2pClusterPcpHandler(
       wifi_lan_medium_(mediums->GetWifiLan()),
       wifi_aware_medium_(mediums->GetWifiAware()),
       webrtc_medium_(mediums->GetWebRtc()),
+      pcp_mediums_{&awdl_medium_, &wifi_lan_medium_, &wifi_aware_medium_,
+                   &bluetooth_medium_, &ble_medium_},
       injected_bluetooth_device_store_(injected_bluetooth_device_store) {}
 
 P2pClusterPcpHandler::~P2pClusterPcpHandler() {
@@ -166,111 +169,28 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
       .device_type = NearbyDevice::Type::kConnectionsDevice,
   };
 
-  // AWDL
-  if (advertising_options.allowed.awdl && awdl_medium_.IsPcpEnabled()) {
-    ErrorOr<Medium> awdl_result = awdl_medium_.StartPcpAdvertising(
+  for (PcpMedium* pcp_medium : pcp_mediums_) {
+    const Medium medium = pcp_medium->GetMedium();
+    if (!advertising_options.allowed.IsAllowed(medium) ||
+        !pcp_medium->IsPcpEnabled()) {
+      continue;
+    }
+    ErrorOr<Medium> result = pcp_medium->StartPcpAdvertising(
         *client, advertising_params,
         absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
                          this));
-
-    Medium awdl_medium = UNKNOWN_MEDIUM;
-    if (awdl_result.has_value()) {
-      awdl_medium = awdl_result.value();
-    }
-    if (awdl_medium != UNKNOWN_MEDIUM) {
-      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: Awdl added";
-      mediums_started_successfully.push_back(awdl_medium);
+    if (result.has_value() && result.value() != UNKNOWN_MEDIUM) {
+      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: "
+              << location::nearby::proto::connections::Medium_Name(
+                     result.value())
+              << " added";
+      mediums_started_successfully.push_back(result.value());
     }
     operation_result_with_mediums.push_back(
         GetOperationResultWithMediumByResultCode(
-            client, AWDL, /*update_index=*/0,
-            awdl_result.has_error()
-                ? awdl_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
-  }
-
-  // WifiLan
-  if (advertising_options.allowed.wifi_lan) {
-    ErrorOr<Medium> wifi_lan_result = wifi_lan_medium_.StartPcpAdvertising(
-        *client, advertising_params,
-        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
-                         this));
-    Medium wifi_lan_medium = UNKNOWN_MEDIUM;
-    if (wifi_lan_result.has_value()) {
-      wifi_lan_medium = wifi_lan_result.value();
-    }
-    if (wifi_lan_medium != UNKNOWN_MEDIUM) {
-      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: WifiLan added";
-      mediums_started_successfully.push_back(wifi_lan_medium);
-    }
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client, WIFI_LAN, /*update_index=*/0,
-            wifi_lan_result.has_error()
-                ? wifi_lan_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
-  }
-
-  // WifiAware
-  if (advertising_options.allowed.wifi_aware_r4 &&
-      wifi_aware_medium_.IsPcpEnabled()) {
-    ErrorOr<Medium> wifi_aware_result = wifi_aware_medium_.StartPcpAdvertising(
-        *client, advertising_params,
-        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
-                         this));
-    Medium wifi_aware_medium = UNKNOWN_MEDIUM;
-    if (wifi_aware_result.has_value()) {
-      wifi_aware_medium = wifi_aware_result.value();
-    }
-    if (wifi_aware_medium != UNKNOWN_MEDIUM) {
-      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: WifiAware added";
-      mediums_started_successfully.push_back(wifi_aware_medium);
-    }
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client, WIFI_AWARE_R4, /*update_index=*/0,
-            wifi_aware_result.has_error()
-                ? wifi_aware_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
-  }
-
-  if (advertising_options.allowed.bluetooth) {
-    ErrorOr<Medium> bluetooth_result = bluetooth_medium_.StartPcpAdvertising(
-        *client, advertising_params,
-        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
-                         this));
-    Medium bluetooth_medium = UNKNOWN_MEDIUM;
-    if (bluetooth_result.has_value()) {
-      bluetooth_medium = bluetooth_result.value();
-    }
-    if (bluetooth_medium != UNKNOWN_MEDIUM) {
-      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: BT added";
-      mediums_started_successfully.push_back(bluetooth_medium);
-    }
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client, BLUETOOTH,
-            /*update_index=*/0,
-            bluetooth_result.has_error()
-                ? bluetooth_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
-  }
-
-  if (advertising_options.allowed.ble) {
-    ErrorOr<Medium> ble_result = ble_medium_.StartPcpAdvertising(
-        *client, advertising_params,
-        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
-                         this));
-    if (ble_result.has_value() && ble_result.value() != UNKNOWN_MEDIUM) {
-      VLOG(1) << "P2pClusterPcpHandler::StartAdvertisingImpl: Ble added";
-      mediums_started_successfully.push_back(ble_result.value());
-    }
-
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client, BLE, /*update_index=*/0,
-            ble_result.has_error()
-                ? ble_result.error().operation_result_code().value()
+            client, medium, /*update_index=*/0,
+            result.has_error()
+                ? result.error().operation_result_code().value()
                 : OperationResultCode::DETAIL_SUCCESS));
   }
 
@@ -299,16 +219,9 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
 
 Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
-  bluetooth_medium_.StopPcpAdvertising(*client);
-
-  wifi_lan_medium_.StopPcpAdvertising(*client);
-
-  ble_medium_.StopPcpAdvertising(*client);
-
-  wifi_aware_medium_.StopPcpAdvertising(*client);
-
-  awdl_medium_.StopPcpAdvertising(*client);
-
+  for (PcpMedium* pcp_medium : pcp_mediums_) {
+    pcp_medium->StopPcpAdvertising(*client);
+  }
   return {Status::kSuccess};
 }
 
@@ -1254,21 +1167,10 @@ ConnectResult P2pClusterPcpHandler::ConnectImpl(
         .status = {Status::kError},
     };
   }
-  switch (endpoint->medium) {
-    case BLUETOOTH:
-      return bluetooth_medium_.ConnectToEndpoint(*client, *endpoint);
-    case BLE:
-      return ble_medium_.ConnectToEndpoint(*client, *endpoint);
-    case WIFI_LAN:
-      return wifi_lan_medium_.ConnectToEndpoint(*client, *endpoint);
-    case WIFI_AWARE_R4:
-      return wifi_aware_medium_.ConnectToEndpoint(*client, *endpoint);
-    case AWDL:
-      return awdl_medium_.ConnectToEndpoint(*client, *endpoint);
-    case WEB_RTC:
-      break;
-    default:
-      break;
+  for (PcpMedium* pcp_medium : pcp_mediums_) {
+    if (pcp_medium->GetMedium() == endpoint->medium) {
+      return pcp_medium->ConnectToEndpoint(*client, *endpoint);
+    }
   }
 
   return ConnectResult{

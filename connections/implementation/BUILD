@@ -379,6 +379,7 @@ cc_library(
         ":endpoint_manager",
         ":offline_frames",
         ":payload_manager_internal",
+        ":pcp_medium",
         ":pcp_medium_types",
         ":service_id_constants",
         ":types",

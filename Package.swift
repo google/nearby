@@ -368,6 +368,7 @@ let package = Package(
         "internal/test/BUILD",
         // tests
         "connections/listeners_test.cc",
+        "connections/medium_selector_test.cc",
         "connections/strategy_test.cc",
         "connections/implementation/offline_frames_test.cc",
         "connections/implementation/offline_service_controller_test.cc",
