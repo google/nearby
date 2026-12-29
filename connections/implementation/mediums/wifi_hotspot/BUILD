@@ -57,7 +57,6 @@ cc_library(
         "//internal/platform:logging",
         "//internal/platform:types",
         "//internal/platform/flags:platform_flags",
-        "//internal/platform/implementation:platform",
         "//internal/platform/implementation:wifi_utils",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",

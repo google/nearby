@@ -46,6 +46,8 @@ class WifiAwareStub : public WifiAwareInterface {
   WifiAwareStub& operator=(WifiAwareStub&&) = delete;
 
   bool IsAvailable() const override { return false; }
+  bool IsPublisherAvailable() const override { return false; }
+  bool IsSubscriberAvailable() const override { return false; }
 
   ErrorOr<bool> StartAdvertising(
       const std::string& service_id, absl::string_view channel_name,

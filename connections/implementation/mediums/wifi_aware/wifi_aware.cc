@@ -65,6 +65,16 @@ bool WifiAware::IsAvailable() const {
   return IsAvailableLocked();
 }
 
+bool WifiAware::IsPublisherAvailable() const {
+  absl::MutexLock lock(mutex_);
+  return IsAvailableLocked() && medium_.IsPublisherSupported();
+}
+
+bool WifiAware::IsSubscriberAvailable() const {
+  absl::MutexLock lock(mutex_);
+  return IsAvailableLocked() && medium_.IsSubscriberSupported();
+}
+
 bool WifiAware::IsAvailableLocked() const {
   if (!NearbyFlags::GetInstance().GetBoolFlag(
           config_package_nearby::nearby_connections_feature::

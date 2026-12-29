@@ -1100,6 +1100,8 @@ cc_test(
     deps = [
         ":wifi_hotspot",
         ":wlan_client",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
         "@com_github_protobuf_matchers//protobuf-matchers",
         "@googletest//:gtest_main",
     ],

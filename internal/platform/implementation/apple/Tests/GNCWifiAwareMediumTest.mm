@@ -143,6 +143,11 @@ static const int kTestPort = 5678;
   XCTAssertEqualObjects(_fakeNWFramework.stoppedDiscoveryServiceType, kTestServiceType);
 }
 
+- (void)testRoleCapabilities {
+  XCTAssertFalse(_wifiAwareMedium->IsPublisherSupported());
+  XCTAssertTrue(_wifiAwareMedium->IsSubscriberSupported());
+}
+
 #if TARGET_OS_IOS && !defined(GITHUB_BUILD)
 
 - (void)testSocketDestructorClosesAndReleasesUnderlyingWrapper {

@@ -132,6 +132,13 @@ class WifiAwareMedium final {
                       DiscoveredServiceCallback callback);
   bool StopDiscovery(absl::string_view service_type);
 
+  bool IsPublisherSupported() const {
+    return IsValid() && impl_->IsPublisherSupported();
+  }
+  bool IsSubscriberSupported() const {
+    return IsValid() && impl_->IsSubscriberSupported();
+  }
+
   bool IsPublishing() { return IsValid() && impl_->IsPublishing(); }
   bool StartPublishing(const std::string& service_name) {
     return IsValid() && impl_->StartPublishing(service_name);

@@ -88,6 +88,11 @@ const char kIPAddress[] = "192.168.1.2";
   XCTAssertTrue(_hotspotMedium->ListenForService(1234) == nullptr);
 }
 
+- (void)testRoleCapabilities {
+  XCTAssertFalse(_hotspotMedium->IsAPSupported());
+  XCTAssertTrue(_hotspotMedium->IsClientSupported());
+}
+
 - (void)testConnectToService {
   nearby::CancellationFlag cancellationFlag;
   std::unique_ptr<nearby::api::WifiHotspotSocket> socket =

@@ -20,6 +20,7 @@
 
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/implementation/wifi_aware.h"
+#include "internal/platform/medium_environment.h"
 #include "internal/platform/wifi_aware_service_info.h"
 
 namespace nearby::g3 {
@@ -48,6 +49,9 @@ class WifiAwareMedium : public api::WifiAwareMedium {
     return false;
   }
   bool StopDiscovery(const std::string& service_type) override { return false; }
+  bool IsPublisherSupported() const override {
+    return MediumEnvironment::Instance().IsWifiAwarePublisherSupported();
+  }
   bool IsPublishing() override { return false; }
   bool StartPublishing(const std::string& service_name) override {
     return false;

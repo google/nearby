@@ -49,6 +49,8 @@ class WifiAwareInterface : public PcpMedium {
   }
 
   virtual bool IsAvailable() const = 0;
+  virtual bool IsPublisherAvailable() const { return IsAvailable(); }
+  virtual bool IsSubscriberAvailable() const { return IsAvailable(); }
 
   virtual ErrorOr<bool> StartAdvertising(
       const std::string& service_id, absl::string_view channel_name,

@@ -86,6 +86,9 @@ class WifiAwareMedium {
   // Stops the discovery of nearby WifiAware services.
   virtual bool StopDiscovery(const std::string& service_type) = 0;
 
+  virtual bool IsPublisherSupported() const { return true; }
+  virtual bool IsSubscriberSupported() const { return true; }
+
   virtual bool IsPublishing() = 0;
   // Starts publishing the Wi-Fi Aware service `service_name` (e.g.
   // "_664E3DA99F18._tcp"). Incoming connections for it are then accepted via

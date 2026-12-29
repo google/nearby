@@ -1646,11 +1646,13 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleFlagDisabled) {
           kEnableDynamicRoleSwitch,
       false);
   ClientProxy::MediumsAvailability availability;
+  availability.is_awdl_available = true;
   availability.is_wifi_direct_go_available = true;
   availability.is_wifi_direct_gc_available = true;
   availability.is_wifi_hotspot_ap_available = true;
   availability.is_wifi_hotspot_client_available = true;
-  availability.is_wifi_aware_available = true;
+  availability.is_wifi_aware_publisher_available = true;
+  availability.is_wifi_aware_subscriber_available = true;
 
   location::nearby::connections::MediumRole role =
       client1()->GetLocalMediumRole(availability);
@@ -1664,41 +1666,65 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleFlagDisabled) {
   EXPECT_FALSE(role.support_wifi_aware_subscriber());
 }
 
-// Verifies that on Apple OS, GetLocalMediumRole enables Wi-Fi Aware subscriber
-// (and disables publisher) when Wi-Fi Aware is available.
-TEST_F(ClientProxyTest, GetLocalMediumRoleAppleOs) {
+// Verifies that GetLocalMediumRole reflects platform capabilities directly
+// without branching on local OS type.
+TEST_F(ClientProxyTest, GetLocalMediumRoleReflectsCapabilitiesRegardlessOfOs) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
       true);
   client1()->SetLocalOsType(location::nearby::connections::OsInfo::APPLE);
   ClientProxy::MediumsAvailability availability;
-  availability.is_wifi_aware_available = true;
+  availability.is_awdl_available = true;
+  availability.is_wifi_hotspot_ap_available = false;
+  availability.is_wifi_hotspot_client_available = true;
+  availability.is_wifi_aware_publisher_available = false;
+  availability.is_wifi_aware_subscriber_available = true;
 
   location::nearby::connections::MediumRole role =
       client1()->GetLocalMediumRole(availability);
   EXPECT_TRUE(role.support_awdl_publisher());
   EXPECT_TRUE(role.support_awdl_subscriber());
   EXPECT_TRUE(role.support_wifi_hotspot_client());
-  // Apple can subscribe to a Wi-Fi Aware R4 service when Wi-Fi Aware is
-  // available, but never publishes one.
   EXPECT_TRUE(role.support_wifi_aware_subscriber());
+  EXPECT_FALSE(role.has_support_wifi_aware_publisher());
   EXPECT_FALSE(role.support_wifi_aware_publisher());
+  EXPECT_FALSE(role.has_support_wifi_direct_group_owner());
   EXPECT_FALSE(role.support_wifi_direct_group_owner());
+  EXPECT_FALSE(role.has_support_wifi_direct_group_client());
   EXPECT_FALSE(role.support_wifi_direct_group_client());
+  EXPECT_FALSE(role.has_support_wifi_hotspot_host());
   EXPECT_FALSE(role.support_wifi_hotspot_host());
+
+  // Changing local OS type with the same capabilities yields the same roles.
+  client1()->SetLocalOsType(location::nearby::connections::OsInfo::LINUX);
+  location::nearby::connections::MediumRole linux_role =
+      client1()->GetLocalMediumRole(availability);
+  EXPECT_TRUE(linux_role.support_awdl_publisher());
+  EXPECT_TRUE(linux_role.support_awdl_subscriber());
+  EXPECT_TRUE(linux_role.support_wifi_hotspot_client());
+  EXPECT_TRUE(linux_role.support_wifi_aware_subscriber());
+  EXPECT_FALSE(linux_role.has_support_wifi_aware_publisher());
+  EXPECT_FALSE(linux_role.support_wifi_aware_publisher());
+  EXPECT_FALSE(linux_role.has_support_wifi_direct_group_owner());
+  EXPECT_FALSE(linux_role.support_wifi_direct_group_owner());
+  EXPECT_FALSE(linux_role.has_support_wifi_direct_group_client());
+  EXPECT_FALSE(linux_role.support_wifi_direct_group_client());
+  EXPECT_FALSE(linux_role.has_support_wifi_hotspot_host());
+  EXPECT_FALSE(linux_role.support_wifi_hotspot_host());
 }
 
-// Verifies that on Apple OS, GetLocalMediumRole disables Wi-Fi Aware subscriber
-// support when Wi-Fi Aware is unavailable.
-TEST_F(ClientProxyTest, GetLocalMediumRoleAppleOsWifiAwareUnavailable) {
+// Verifies that GetLocalMediumRole disables Wi-Fi Aware subscriber and
+// publisher support when Wi-Fi Aware is unavailable.
+TEST_F(ClientProxyTest, GetLocalMediumRoleWifiAwareUnavailable) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
       true);
   client1()->SetLocalOsType(location::nearby::connections::OsInfo::APPLE);
   ClientProxy::MediumsAvailability availability;
-  availability.is_wifi_aware_available = false;
+  availability.is_wifi_aware_publisher_available = false;
+  availability.is_wifi_aware_subscriber_available = false;
 
   location::nearby::connections::MediumRole role =
       client1()->GetLocalMediumRole(availability);
@@ -1706,10 +1732,9 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleAppleOsWifiAwareUnavailable) {
   EXPECT_FALSE(role.support_wifi_aware_publisher());
 }
 
-// Verifies that on non-Apple OS without an active P2P connection,
-// GetLocalMediumRole enables Wi-Fi Aware publisher and subscriber support when
-// Wi-Fi Aware is available.
-TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsNoP2pConnection) {
+// Verifies that without an active P2P connection, GetLocalMediumRole enables
+// hosting and client roles based on capability availability.
+TEST_F(ClientProxyTest, GetLocalMediumRoleNoP2pConnection) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
@@ -1720,10 +1745,13 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsNoP2pConnection) {
   availability.is_wifi_direct_gc_available = true;
   availability.is_wifi_hotspot_ap_available = true;
   availability.is_wifi_hotspot_client_available = true;
-  availability.is_wifi_aware_available = true;
+  availability.is_wifi_aware_publisher_available = true;
+  availability.is_wifi_aware_subscriber_available = true;
 
   location::nearby::connections::MediumRole role =
       client1()->GetLocalMediumRole(availability);
+  EXPECT_FALSE(role.support_awdl_publisher());
+  EXPECT_FALSE(role.support_awdl_subscriber());
   EXPECT_TRUE(role.support_wifi_direct_group_owner());
   EXPECT_TRUE(role.support_wifi_direct_group_client());
   EXPECT_TRUE(role.support_wifi_hotspot_host());
@@ -1732,10 +1760,9 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsNoP2pConnection) {
   EXPECT_TRUE(role.support_wifi_aware_subscriber());
 }
 
-// Verifies that on non-Apple OS without an active P2P connection,
-// GetLocalMediumRole disables Wi-Fi Aware publisher and subscriber support when
-// Wi-Fi Aware is unavailable.
-TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsWifiAwareUnavailable) {
+// Verifies that without an active P2P connection, GetLocalMediumRole disables
+// Wi-Fi Aware publisher and subscriber support when Wi-Fi Aware is unavailable.
+TEST_F(ClientProxyTest, GetLocalMediumRoleWifiAwareUnavailableWithOtherMediums) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
@@ -1746,7 +1773,8 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsWifiAwareUnavailable) {
   availability.is_wifi_direct_gc_available = true;
   availability.is_wifi_hotspot_ap_available = true;
   availability.is_wifi_hotspot_client_available = true;
-  availability.is_wifi_aware_available = false;
+  availability.is_wifi_aware_publisher_available = false;
+  availability.is_wifi_aware_subscriber_available = false;
 
   location::nearby::connections::MediumRole role =
       client1()->GetLocalMediumRole(availability);
@@ -1758,10 +1786,9 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsWifiAwareUnavailable) {
   EXPECT_FALSE(role.support_wifi_aware_subscriber());
 }
 
-// Verifies that on non-Apple OS with an active P2P connection,
-// GetLocalMediumRole disables Wi-Fi Aware publisher and subscriber support even
-// when Wi-Fi Aware is available.
-TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsWithP2pConnection) {
+// Verifies that with an active P2P connection, GetLocalMediumRole disables
+// hosting and Wi-Fi Aware roles even when available.
+TEST_F(ClientProxyTest, GetLocalMediumRoleWithP2pConnection) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
@@ -1780,7 +1807,8 @@ TEST_F(ClientProxyTest, GetLocalMediumRoleNonAppleOsWithP2pConnection) {
   availability.is_wifi_direct_gc_available = true;
   availability.is_wifi_hotspot_ap_available = true;
   availability.is_wifi_hotspot_client_available = true;
-  availability.is_wifi_aware_available = true;
+  availability.is_wifi_aware_publisher_available = true;
+  availability.is_wifi_aware_subscriber_available = true;
 
   location::nearby::connections::MediumRole role =
       client1()->GetLocalMediumRole(availability);

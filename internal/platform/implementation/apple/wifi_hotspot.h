@@ -98,6 +98,10 @@ class WifiHotspotMedium : public api::WifiHotspotMedium {
    */
   bool IsInterfaceValid() const override { return true; }
 
+  // Apple platforms only support joining a Wi-Fi Hotspot as a client (STA),
+  // not hosting a SoftAP.
+  bool IsAPSupported() const override { return false; }
+
   /**
    * @brief Connects to a Wifi Hotspot.
    *

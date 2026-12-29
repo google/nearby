@@ -22,6 +22,7 @@
 #include <cguid.h>
 // clang-format on
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -32,6 +33,8 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -48,13 +51,16 @@ namespace nearby::windows {
 namespace {
 constexpr absl::Duration kConnectTimeout = absl::Seconds(15);
 constexpr absl::string_view kHotspotProfileName = "_QS_peer_hotspot_";
+constexpr size_t kMaxSsidLength = 32;
+constexpr size_t kMinWpa2PassphraseLength = 8;
+constexpr size_t kMaxWpa2PassphraseLength = 63;
 constexpr char kProfileTemplate[] =
     R"(<?xml version="1.0"?>
 <WLANProfile xmlns = "http://www.microsoft.com/networking/WLAN/profile/v1" >
 <name>%s</name>
 <SSIDConfig>
 <SSID>
-<name>%s</name>
+<hex>%s</hex>
 </SSID>
 </SSIDConfig>
 <connectionType>ESS</connectionType>
@@ -74,6 +80,47 @@ constexpr char kProfileTemplate[] =
 </security>
 </MSM>
 </WLANProfile>)";
+
+bool IsValidWpa2Passphrase(absl::string_view password) {
+  if (password.size() < kMinWpa2PassphraseLength ||
+      password.size() > kMaxWpa2PassphraseLength) {
+    return false;
+  }
+  for (char c : password) {
+    if (!absl::ascii_isprint(static_cast<unsigned char>(c))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string XmlEscape(absl::string_view input) {
+  std::string escaped;
+  escaped.reserve(input.size());
+  for (char c : input) {
+    switch (c) {
+      case '&':
+        escaped.append("&amp;");
+        break;
+      case '<':
+        escaped.append("&lt;");
+        break;
+      case '>':
+        escaped.append("&gt;");
+        break;
+      case '"':
+        escaped.append("&quot;");
+        break;
+      case '\'':
+        escaped.append("&apos;");
+        break;
+      default:
+        escaped.push_back(c);
+        break;
+    }
+  }
+  return escaped;
+}
 
 std::string ReasonCodeToString(DWORD reason_code) {
   std::wstring reason_str;
@@ -208,10 +255,20 @@ void WifiHotspotNative::WlanNotificationCallback(
   }
 }
 
-std::wstring WifiHotspotNative::BuildWlanProfile(absl::string_view ssid,
-                                                 absl::string_view password) {
-  std::string profile =
-      absl::StrFormat(kProfileTemplate, kHotspotProfileName, ssid, password);
+std::optional<std::wstring> WifiHotspotNative::BuildWlanProfile(
+    absl::string_view ssid, absl::string_view password) const {
+  if (ssid.empty() || ssid.size() > kMaxSsidLength) {
+    LOG(ERROR) << "Invalid SSID length: " << ssid.size();
+    return std::nullopt;
+  }
+  if (!IsValidWpa2Passphrase(password)) {
+    LOG(ERROR) << "Invalid WPA2 passphrase.";
+    return std::nullopt;
+  }
+  std::string ssid_hex = absl::AsciiStrToUpper(absl::BytesToHexString(ssid));
+  std::string escaped_password = XmlEscape(password);
+  std::string profile = absl::StrFormat(kProfileTemplate, kHotspotProfileName,
+                                        ssid_hex, escaped_password);
   return string_utils::StringToWideString(profile);
 }
 
@@ -335,11 +392,15 @@ bool WifiHotspotNative::UnregisterWlanNotificationCallback() {
 bool WifiHotspotNative::SetWlanProfile(GUID interface_guid,
                                        absl::string_view ssid,
                                        absl::string_view password) {
-  std::wstring profile = BuildWlanProfile(ssid, password);
+  std::optional<std::wstring> profile = BuildWlanProfile(ssid, password);
+  if (!profile.has_value()) {
+    LOG(ERROR) << "Failed to build WLAN profile.";
+    return false;
+  }
   DWORD reason = 0;
   DWORD result =
       WlanSetProfile(wlan_client_.GetHandle(), &interface_guid,
-                     WLAN_PROFILE_USER, profile.data(),
+                     WLAN_PROFILE_USER, profile->data(),
                      /*strAllUserProfileSecurity=*/nullptr, /*bOverwrite=*/TRUE,
                      /*pReserved=*/nullptr, /*pdwReasonCode*/ &reason);
   if (result != ERROR_SUCCESS) {

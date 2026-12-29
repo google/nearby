@@ -61,7 +61,6 @@ namespace {
 using ::location::nearby::connections::BandwidthUpgradeNegotiationFrame;
 using ::location::nearby::connections::MediumRole;
 using ::location::nearby::connections::OfflineFrame;
-using ::location::nearby::connections::OsInfo;
 using ::location::nearby::connections::V1Frame;
 using ::location::nearby::proto::connections::BandwidthUpgradeErrorStage;
 using ::location::nearby::proto::connections::BandwidthUpgradeResult;
@@ -1987,8 +1986,6 @@ std::vector<Medium> BwuManager::StripOutUnavailableMediums(
     ClientProxy* client, const std::string& endpoint_id,
     const std::vector<Medium>& mediums) const {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-  const MediumRole local_medium_role = GetLocalMediumRole(client);
-  const bool is_apple = GetLocalOsInfo(client).type() == OsInfo::APPLE;
   std::vector<Medium> available_mediums;
   for (Medium m : mediums) {
     bool available = false;
@@ -2002,37 +1999,24 @@ std::vector<Medium> BwuManager::StripOutUnavailableMediums(
           break;
         case Medium::WIFI_AWARE:
         case Medium::WIFI_AWARE_R4: {
-          const bool remote_is_android =
-              client->GetRemoteOsInfo(endpoint_id).value_or(OsInfo()).type() ==
-              OsInfo::ANDROID;
-          bool can_host_publisher = mediums_->GetWifiAware().IsAvailable() &&
-                                    (!is_dynamic_role_switch_enabled_ ||
-                                     (!is_apple || !remote_is_android));
-          bool can_switch_role =
-              mediums_->GetWifiAware().IsAvailable() &&
-              local_medium_role.support_wifi_aware_subscriber() &&
-              CanSwitchRoleForMedium(client, endpoint_id, m);
-          available = can_host_publisher || can_switch_role;
+          bool can_host_publisher =
+              is_dynamic_role_switch_enabled_
+                  ? mediums_->GetWifiAware().IsPublisherAvailable()
+                  : mediums_->GetWifiAware().IsAvailable();
+          available =
+              can_host_publisher || CanSwitchRoleForMedium(client, endpoint_id, m);
           break;
         }
         case Medium::WIFI_DIRECT: {
-          bool can_host_go = mediums_->GetWifiDirect().IsGOAvailable() &&
-                             (!is_dynamic_role_switch_enabled_ || !is_apple);
-          bool can_switch_role =
-              mediums_->GetWifiDirect().IsGCAvailable() &&
-              local_medium_role.support_wifi_direct_group_client() &&
-              CanSwitchRoleForMedium(client, endpoint_id, Medium::WIFI_DIRECT);
-          available = can_host_go || can_switch_role;
+          available = mediums_->GetWifiDirect().IsGOAvailable() ||
+                      CanSwitchRoleForMedium(client, endpoint_id,
+                                             Medium::WIFI_DIRECT);
           break;
         }
         case Medium::WIFI_HOTSPOT: {
-          bool can_host_ap = mediums_->GetWifiHotspot().IsAPAvailable() &&
-                             (!is_dynamic_role_switch_enabled_ || !is_apple);
-          bool can_switch_role =
-              mediums_->GetWifiHotspot().IsClientAvailable() &&
-              local_medium_role.support_wifi_hotspot_client() &&
-              CanSwitchRoleForMedium(client, endpoint_id, Medium::WIFI_HOTSPOT);
-          available = can_host_ap || can_switch_role;
+          available = mediums_->GetWifiHotspot().IsAPAvailable() ||
+                      CanSwitchRoleForMedium(client, endpoint_id,
+                                             Medium::WIFI_HOTSPOT);
           break;
         }
         case Medium::WEB_RTC:
@@ -2135,78 +2119,77 @@ void BwuManager::RetryUpgradesAfterDelay(ClientProxy* client,
 
 bool BwuManager::NeedToSwitchRole(
     ClientProxy* client, const std::string& endpoint_id, Medium medium,
-    const location::nearby::connections::MediumRole& medium_role,
-    const location::nearby::connections::OsInfo& remote_os_info) const {
+    const location::nearby::connections::MediumRole& remote_medium_role) const {
   NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
   if (!is_dynamic_role_switch_enabled_ || client->IsUsingP2pMedium()) {
     return false;
   }
-  // On called by receiver device, check if the sender device can host the
-  // upgrade medium or not
-  if (GetLocalOsInfo(client).type() == OsInfo::APPLE) {
-    switch (medium) {
-      case Medium::WIFI_HOTSPOT:
-        return medium_role.support_wifi_hotspot_host();
-      case Medium::WIFI_AWARE:
-      case Medium::WIFI_AWARE_R4: {
-        // Apple can only take the Wi-Fi Aware R4 subscriber role: its publisher
-        // path advertises a bootstrapping method set (PIN_CODE_DISPLAY only)
-        // that an Android subscriber cannot negotiate against, so first-time
-        // pairing always fails. Hand the publisher role to the peer instead,
-        // but only when all three of the following hold:
-        //   1. the peer is Android,
-        //   2. the peer advertised that it can publish, and
-        //   3. the peer is the discoverer (i.e. we are the advertiser, so the
-        //      default host would have been us). In the other direction the
-        //      peer is already the publisher and switching would only force a
-        //      redundant re-publish on a new port.
-        const bool peer_is_android = remote_os_info.type() == OsInfo::ANDROID;
-        // The peer's MediumRole is a snapshot taken when it wrote its
-        // ConnectionRequestFrame and is never refreshed. An Android peer that
-        // was momentarily hosting a Wi-Fi Direct group or hotspot at that
-        // moment (e.g. for another receiver's Instant Connection during a
-        // group share) reports only that host role and clears its Wi-Fi Aware
-        // bits, even though it can publish once that resource is released.
-        // If the peer still lists Wi-Fi Aware as a shared upgrade medium,
-        // treat such a transient role as "may publish" and let the peer decide:
-        // it re-validates its current role when processing
-        // UPGRADE_PATH_REQUEST and replies with UPGRADE_FAILURE if it cannot
-        // host, which falls back to the regular retry path (b/573491029).
-        const bool peer_role_is_transient =
-            peer_is_android && IsTransientHostingRole(medium_role) &&
-            client->GetUpgradeMediums(endpoint_id).IsWifiAwareEnabled();
-        const bool peer_can_publish =
-            medium_role.support_wifi_aware_publisher() ||
-            peer_role_is_transient;
-        const bool we_are_advertiser =
-            client->IsIncomingConnection(endpoint_id);
-        LOG(INFO) << "NeedToSwitchRole(WIFI_AWARE_R4) for endpoint "
-                  << endpoint_id << ": peer_is_android=" << peer_is_android
-                  << ", peer_can_publish=" << peer_can_publish
-                  << " (peer_role_is_transient=" << peer_role_is_transient
-                  << "), we_are_advertiser=" << we_are_advertiser;
-        return peer_is_android && peer_can_publish && we_are_advertiser;
-      }
-      default:
-        break;
+  const MediumRole local_medium_role = GetLocalMediumRole(client);
+  switch (medium) {
+    case Medium::WIFI_HOTSPOT: {
+      const bool local_supports_client =
+          local_medium_role.support_wifi_hotspot_client();
+      const bool local_supports_host =
+          local_medium_role.support_wifi_hotspot_host();
+      const bool remote_supports_host =
+          remote_medium_role.support_wifi_hotspot_host();
+      LOG(INFO) << "NeedToSwitchRole(WIFI_HOTSPOT) for endpoint " << endpoint_id
+                << ": local_supports_client=" << local_supports_client
+                << ", local_supports_host=" << local_supports_host
+                << ", remote_supports_host=" << remote_supports_host;
+      return local_supports_client && !local_supports_host &&
+             remote_supports_host;
     }
+    case Medium::WIFI_DIRECT: {
+      const bool local_supports_gc =
+          local_medium_role.support_wifi_direct_group_client();
+      const bool local_supports_go =
+          local_medium_role.support_wifi_direct_group_owner();
+      const bool remote_supports_go =
+          remote_medium_role.support_wifi_direct_group_owner();
+      LOG(INFO) << "NeedToSwitchRole(WIFI_DIRECT) for endpoint " << endpoint_id
+                << ": local_supports_gc=" << local_supports_gc
+                << ", local_supports_go=" << local_supports_go
+                << ", remote_supports_go=" << remote_supports_go;
+      return local_supports_gc && !local_supports_go && remote_supports_go;
+    }
+    case Medium::WIFI_AWARE:
+    case Medium::WIFI_AWARE_R4: {
+      const bool local_supports_subscriber =
+          local_medium_role.support_wifi_aware_subscriber();
+      const bool local_supports_publisher =
+          local_medium_role.support_wifi_aware_publisher();
+      // The peer's MediumRole is a snapshot taken when it wrote its
+      // ConnectionRequestFrame and is never refreshed. A peer that was
+      // momentarily hosting a Wi-Fi Direct group or hotspot at that moment
+      // (e.g. for another receiver's Instant Connection during a group share)
+      // reports only that host role and clears its Wi-Fi Aware bits, even
+      // though it can publish once that resource is released. If the peer still
+      // lists Wi-Fi Aware as a shared upgrade medium, treat such a transient
+      // role as "may publish" and let the peer decide: it re-validates its
+      // current role when processing UPGRADE_PATH_REQUEST and replies with
+      // UPGRADE_FAILURE if it cannot host, which falls back to the regular
+      // retry path (b/573491029).
+      const bool peer_role_is_transient =
+          IsTransientHostingRole(remote_medium_role) &&
+          client->GetUpgradeMediums(endpoint_id).IsWifiAwareEnabled();
+      const bool remote_can_publish =
+          remote_medium_role.support_wifi_aware_publisher() ||
+          peer_role_is_transient;
+      const bool we_are_advertiser = client->IsIncomingConnection(endpoint_id);
+      LOG(INFO) << "NeedToSwitchRole(WIFI_AWARE_R4) for endpoint "
+                << endpoint_id
+                << ": local_supports_subscriber=" << local_supports_subscriber
+                << ", local_supports_publisher=" << local_supports_publisher
+                << ", remote_can_publish=" << remote_can_publish
+                << " (peer_role_is_transient=" << peer_role_is_transient
+                << "), we_are_advertiser=" << we_are_advertiser;
+      return local_supports_subscriber && !local_supports_publisher &&
+             remote_can_publish && we_are_advertiser;
+    }
+    default:
+      return false;
   }
-  if (medium == Medium::WIFI_DIRECT) {
-    const MediumRole local_medium_role = GetLocalMediumRole(client);
-    const bool local_supports_gc =
-        local_medium_role.support_wifi_direct_group_client();
-    const bool local_supports_go =
-        local_medium_role.support_wifi_direct_group_owner();
-    const bool remote_supports_go =
-        medium_role.support_wifi_direct_group_owner();
-    LOG(INFO) << "NeedToSwitchRole(WIFI_DIRECT) for endpoint " << endpoint_id
-              << ": local_supports_gc=" << local_supports_gc
-              << ", local_supports_go=" << local_supports_go
-              << ", remote_supports_go=" << remote_supports_go;
-    return local_supports_gc && !local_supports_go && remote_supports_go;
-  }
-
-  return false;
 }
 
 bool BwuManager::CanSwitchRoleForMedium(ClientProxy* client,
@@ -2220,9 +2203,7 @@ bool BwuManager::CanSwitchRoleForMedium(ClientProxy* client,
   if (!medium_role.has_value()) {
     return false;
   }
-  auto remote_os_info = client->GetRemoteOsInfo(endpoint_id);
-  return NeedToSwitchRole(client, endpoint_id, medium, medium_role.value(),
-                          remote_os_info.value_or(OsInfo()));
+  return NeedToSwitchRole(client, endpoint_id, medium, medium_role.value());
 }
 
 // Filters the requested upgrade mediums to those the local device can host for
@@ -2318,6 +2299,8 @@ bool BwuManager::CanHost(
 location::nearby::connections::MediumRole BwuManager::GetLocalMediumRole(
     ClientProxy* client) const {
   ClientProxy::MediumsAvailability mediums_availability;
+  mediums_availability.is_awdl_available =
+      config_.allow_upgrade_to.awdl && mediums_->GetAwdl().IsAvailable();
   mediums_availability.is_wifi_direct_go_available =
       mediums_->GetWifiDirect().IsGOAvailable();
   mediums_availability.is_wifi_direct_gc_available =
@@ -2325,16 +2308,13 @@ location::nearby::connections::MediumRole BwuManager::GetLocalMediumRole(
   mediums_availability.is_wifi_hotspot_ap_available =
       mediums_->GetWifiHotspot().IsAPAvailable();
   mediums_availability.is_wifi_hotspot_client_available =
+      mediums_->GetWifi().IsAvailable() &&
       mediums_->GetWifiHotspot().IsClientAvailable();
-  mediums_availability.is_wifi_aware_available =
-      mediums_->GetWifiAware().IsAvailable();
+  mediums_availability.is_wifi_aware_publisher_available =
+      mediums_->GetWifiAware().IsPublisherAvailable();
+  mediums_availability.is_wifi_aware_subscriber_available =
+      mediums_->GetWifiAware().IsSubscriberAvailable();
   return client->GetLocalMediumRole(mediums_availability);
-}
-
-location::nearby::connections::OsInfo BwuManager::GetLocalOsInfo(
-    ClientProxy* client) const {
-  NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
-  return client->GetLocalOsInfo();
 }
 
 absl::Duration BwuManager::CalculateNextRetryDelay(

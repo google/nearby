@@ -1899,34 +1899,32 @@ location::nearby::connections::MediumRole ClientProxy::GetLocalMediumRole(
   }
 
   absl::MutexLock lock(mutex_);
-  if (local_os_info_.type() == OsInfo::APPLE) {
+  const bool is_using_p2p = IsUsingP2pMediumLocked();
+  // Only set proto2 optional bool fields when true so older peers checking
+  // field presence (hasSupport*()) do not misinterpret explicit false values.
+  if (mediums_availability.is_awdl_available) {
     medium_role.set_support_awdl_publisher(true);
     medium_role.set_support_awdl_subscriber(true);
-    // Apple always supports wifi hotspot client role since they can always
-    // join a hotspot.
-    medium_role.set_support_wifi_hotspot_client(true);
-    // Apple supports the Wi-Fi Aware R4 subscriber role only; it never takes
-    // the publisher role (see BwuManager::NeedToSwitchRole). Advertising this
-    // lets the peer's CanHost() check decide on the right capability instead of
-    // falling back to the hotspot client bit.
-    medium_role.set_support_wifi_aware_subscriber(
-        mediums_availability.is_wifi_aware_available);
-    return medium_role;
   }
-
-  const bool is_using_p2p = IsUsingP2pMediumLocked();
-  medium_role.set_support_wifi_direct_group_owner(
-      mediums_availability.is_wifi_direct_go_available && !is_using_p2p);
-  medium_role.set_support_wifi_direct_group_client(
-      mediums_availability.is_wifi_direct_gc_available);
-  medium_role.set_support_wifi_hotspot_host(
-      mediums_availability.is_wifi_hotspot_ap_available && !is_using_p2p);
-  medium_role.set_support_wifi_hotspot_client(
-      mediums_availability.is_wifi_hotspot_client_available);
-  medium_role.set_support_wifi_aware_publisher(
-      mediums_availability.is_wifi_aware_available && !is_using_p2p);
-  medium_role.set_support_wifi_aware_subscriber(
-      mediums_availability.is_wifi_aware_available && !is_using_p2p);
+  if (mediums_availability.is_wifi_direct_go_available && !is_using_p2p) {
+    medium_role.set_support_wifi_direct_group_owner(true);
+  }
+  if (mediums_availability.is_wifi_direct_gc_available) {
+    medium_role.set_support_wifi_direct_group_client(true);
+  }
+  if (mediums_availability.is_wifi_hotspot_ap_available && !is_using_p2p) {
+    medium_role.set_support_wifi_hotspot_host(true);
+  }
+  if (mediums_availability.is_wifi_hotspot_client_available) {
+    medium_role.set_support_wifi_hotspot_client(true);
+  }
+  if (mediums_availability.is_wifi_aware_publisher_available && !is_using_p2p) {
+    medium_role.set_support_wifi_aware_publisher(true);
+  }
+  if (mediums_availability.is_wifi_aware_subscriber_available &&
+      !is_using_p2p) {
+    medium_role.set_support_wifi_aware_subscriber(true);
+  }
   LOG(INFO) << "medium_role: " << medium_role.DebugString();
   return medium_role;
 }

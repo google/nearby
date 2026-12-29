@@ -32,9 +32,7 @@
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
 #include "internal/platform/flags/nearby_platform_feature_flags.h"
-#include "internal/platform/implementation/platform.h"
 #include "internal/platform/logging.h"
-#include "internal/platform/os_name.h"
 #include "internal/platform/service_address.h"
 #include "internal/platform/wifi_credential.h"
 #include "internal/platform/wifi_hotspot.h"
@@ -67,13 +65,7 @@ bool WifiHotspot::IsAPAvailable() const {
 }
 
 bool WifiHotspot::IsAPAvailableLocked() const {
-  if (api::ImplementationPlatform::GetCurrentOS() == api::OSName::kApple) {
-    // Apple platforms only support joining a remote Wi-Fi Hotspot as a client
-    // (STA) and do not support hosting a SoftAP server.
-    return false;
-  }
-  if (medium_.IsValid()) return medium_.IsInterfaceValid();
-  return false;
+  return medium_.IsValid() && medium_.IsAPSupported();
 }
 
 bool WifiHotspot::IsClientAvailable() const {
@@ -82,7 +74,9 @@ bool WifiHotspot::IsClientAvailable() const {
   return IsClientAvailableLocked();
 }
 
-bool WifiHotspot::IsClientAvailableLocked() const { return medium_.IsValid(); }
+bool WifiHotspot::IsClientAvailableLocked() const {
+  return medium_.IsValid() && medium_.IsClientSupported();
+}
 
 bool WifiHotspot::IsHotspotStarted() {
   absl::MutexLock lock(mutex_);

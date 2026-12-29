@@ -394,6 +394,15 @@ class MediumEnvironment {
   void SetWifiDirectGoSupported(bool supported);
   bool IsWifiDirectGoSupported() const;
 
+  // Sets whether Wi-Fi Hotspot AP (SoftAP) mode is supported. It is true by
+  // default.
+  void SetWifiHotspotApSupported(bool supported);
+  bool IsWifiHotspotApSupported() const;
+
+  // Sets whether Wi-Fi Aware publisher role is supported. It is true by
+  // default.
+  void SetWifiAwarePublisherSupported(bool supported);
+  bool IsWifiAwarePublisherSupported() const;
   // Sets whether ListenForService() fails on simulated Wi-Fi Hotspot mediums,
   // as if the platform couldn't open a server socket. It is false by default.
   void SetFailWifiHotspotListenForService(bool fail);
@@ -541,6 +550,8 @@ class MediumEnvironment {
   bool ble_extended_advertisements_available_ = false;
   std::atomic_bool ble_l2cap_available_ = false;
   bool wifi_direct_go_supported_ = true;
+  std::atomic_bool wifi_hotspot_ap_supported_ = true;
+  std::atomic<bool> wifi_aware_publisher_supported_ = true;
   std::atomic_bool fail_wifi_hotspot_listen_for_service_ = false;
   std::atomic_bool fail_wifi_direct_listen_for_service_ = false;
   bool fail_ble_start_scanning_ ABSL_GUARDED_BY(mutex_) = false;

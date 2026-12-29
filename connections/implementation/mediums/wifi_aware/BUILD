@@ -120,8 +120,11 @@ cc_test(
         "//connections/implementation:pcp_medium_types",
         "//connections/implementation:service_id_constants",
         "//connections/implementation:types",
+        "//connections/implementation/flags:connections_flags",
         "//connections/implementation/mediums:utils",
+        "//internal/flags:nearby_flags",
         "//internal/platform:base",
+        "//internal/platform:test_util",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "//proto:connections_enums_cc_proto",
         "@com_github_protobuf_matchers//protobuf-matchers",

@@ -122,6 +122,10 @@ bool WifiHotspotMedium::IsInterfaceValid() const {
   return false;
 }
 
+bool WifiHotspotMedium::IsClientSupported() const {
+  return wifi_hotspot_native_.GetInterfaceGuid() != GUID_NULL;
+}
+
 std::unique_ptr<api::WifiHotspotSocket> WifiHotspotMedium::ConnectToService(
     const ServiceAddress& service_address,
     CancellationFlag* cancellation_flag) {

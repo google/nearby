@@ -64,6 +64,7 @@ class WifiHotspotMedium : public api::WifiHotspotMedium {
 
   // If the WiFi Adaptor supports to start a Hotspot interface.
   bool IsInterfaceValid() const override;
+  bool IsClientSupported() const override;
 
   // Discoverer connects to server socket
   std::unique_ptr<api::WifiHotspotSocket> ConnectToService(

@@ -103,6 +103,10 @@ class WifiAwareMedium : public api::WifiAwareMedium {
   bool StartDiscovery(const std::string& service_type, DiscoveredServiceCallback callback) override;
   bool StopDiscovery(const std::string& service_type) override;
 
+  // Apple's Wi-Fi Aware publisher path only advertises PIN_CODE_DISPLAY
+  // bootstrapping, so Apple only takes the subscriber role during BWU.
+  bool IsPublisherSupported() const override { return false; }
+
   bool IsPublishing() override;
   bool StartPublishing(const std::string& service_name) override;
   bool StopPublishing() override;

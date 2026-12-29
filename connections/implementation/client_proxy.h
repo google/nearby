@@ -383,11 +383,13 @@ class ClientProxy final {
       absl::string_view endpoint_id) const ABSL_LOCKS_EXCLUDED(mutex_);
 
   struct MediumsAvailability {
+    bool is_awdl_available = false;
     bool is_wifi_direct_go_available = false;
     bool is_wifi_direct_gc_available = false;
     bool is_wifi_hotspot_ap_available = false;
     bool is_wifi_hotspot_client_available = false;
-    bool is_wifi_aware_available = false;
+    bool is_wifi_aware_publisher_available = false;
+    bool is_wifi_aware_subscriber_available = false;
   };
 
   location::nearby::connections::MediumRole GetLocalMediumRole(

@@ -65,6 +65,8 @@ class WifiAware : public WifiAwareInterface {
 
   // Returns true, if WifiAware communications are supported by a platform.
   bool IsAvailable() const override ABSL_LOCKS_EXCLUDED(mutex_);
+  bool IsPublisherAvailable() const override ABSL_LOCKS_EXCLUDED(mutex_);
+  bool IsSubscriberAvailable() const override ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Enables WifiAware advertising.
   ErrorOr<bool> StartAdvertising(

@@ -82,8 +82,8 @@ class WifiHotspotNative {
 
   static void WlanNotificationCallback(
       PWLAN_NOTIFICATION_DATA wlan_notification_data, PVOID context);
-  std::wstring BuildWlanProfile(absl::string_view ssid,
-                                absl::string_view password);
+  std::optional<std::wstring> BuildWlanProfile(
+      absl::string_view ssid, absl::string_view password) const;
   bool ConnectToWifiNetworkInternal(GUID interface_guid,
                                     const std::string& profile_name)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);

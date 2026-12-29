@@ -23,10 +23,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "gmock/gmock.h"
+#include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "internal/platform/implementation/windows/wlan_client.h"
 
 namespace nearby::windows {
@@ -37,9 +43,25 @@ class WifiHotspotNativeTest : public ::testing::Test {
       WlanClient::WlanApi wlan_api) {
     return WifiHotspotNative(std::move(wlan_api));
   }
+
+  static std::optional<std::wstring> BuildWlanProfile(
+      const WifiHotspotNative& hotspot_native, absl::string_view ssid,
+      absl::string_view password) {
+    return hotspot_native.BuildWlanProfile(ssid, password);
+  }
+
+  static bool SetWlanProfile(WifiHotspotNative& hotspot_native,
+                             GUID interface_guid, absl::string_view ssid,
+                             absl::string_view password) {
+    absl::MutexLock lock(hotspot_native.mutex_);
+    return hotspot_native.SetWlanProfile(interface_guid, ssid, password);
+  }
 };
 
 namespace {
+
+using ::testing::HasSubstr;
+using ::testing::Not;
 
 constexpr GUID kGuid1 = {
     0x11111111, 0x2222, 0x3333, {0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0, 1}};
@@ -198,6 +220,86 @@ TEST_F(WifiHotspotNativeTest, ReturnsNullWhenNoInterfaceQualifies) {
 
   interfaces.clear();
   EXPECT_EQ(hotspot_native.GetInterfaceGuid(), GUID_NULL);
+}
+
+TEST_F(WifiHotspotNativeTest, BuildWlanProfileEncodesSsidAsHex) {
+  WifiHotspotNative hotspot_native = CreateWifiHotspotNative({
+      .open_handle = [](DWORD, PVOID, PDWORD, PHANDLE) -> DWORD {
+        return ERROR_SERVICE_NOT_ACTIVE;
+      },
+      .close_handle = [](HANDLE, PVOID) -> DWORD { return ERROR_SUCCESS; },
+  });
+
+  std::optional<std::wstring> profile =
+      BuildWlanProfile(hotspot_native, "DIRECT-AB", "pass1234");
+  ASSERT_TRUE(profile.has_value());
+  EXPECT_THAT(*profile, HasSubstr(L"<hex>4449524543542D4142</hex>"));
+  EXPECT_THAT(*profile, HasSubstr(L"<keyMaterial>pass1234</keyMaterial>"));
+}
+
+TEST_F(WifiHotspotNativeTest, BuildWlanProfileEscapesXmlCharacters) {
+  WifiHotspotNative hotspot_native = CreateWifiHotspotNative({
+      .open_handle = [](DWORD, PVOID, PDWORD, PHANDLE) -> DWORD {
+        return ERROR_SERVICE_NOT_ACTIVE;
+      },
+      .close_handle = [](HANDLE, PVOID) -> DWORD { return ERROR_SUCCESS; },
+  });
+
+  std::optional<std::wstring> profile =
+      BuildWlanProfile(hotspot_native, "A<B>&\"'C", "p&<\"'>1234");
+  ASSERT_TRUE(profile.has_value());
+  // SSID is encoded strictly as hex, never raw XML text.
+  EXPECT_THAT(*profile, HasSubstr(L"<hex>413C423E26222743</hex>"));
+  EXPECT_THAT(*profile, Not(HasSubstr(L"A<B>")));
+  EXPECT_THAT(*profile,
+              HasSubstr(
+                  L"<keyMaterial>p&amp;&lt;&quot;&apos;&gt;1234</keyMaterial>"));
+}
+
+TEST_F(WifiHotspotNativeTest, BuildWlanProfileValidatesSsidAndPassphrase) {
+  WifiHotspotNative hotspot_native = CreateWifiHotspotNative({
+      .open_handle = [](DWORD, PVOID, PDWORD, PHANDLE) -> DWORD {
+        return ERROR_SERVICE_NOT_ACTIVE;
+      },
+      .close_handle = [](HANDLE, PVOID) -> DWORD { return ERROR_SUCCESS; },
+  });
+
+  // Invalid SSID lengths: empty and > 32 bytes.
+  EXPECT_EQ(BuildWlanProfile(hotspot_native, "", "validpass"), std::nullopt);
+  EXPECT_EQ(BuildWlanProfile(hotspot_native, std::string(33, 'a'), "validpass"),
+            std::nullopt);
+  EXPECT_TRUE(
+      BuildWlanProfile(hotspot_native, std::string(32, 'a'), "validpass")
+          .has_value());
+
+  // Invalid passphrases: < 8 chars, > 63 chars, control or non-ASCII bytes.
+  EXPECT_EQ(BuildWlanProfile(hotspot_native, "TestSsid", "1234567"),
+            std::nullopt);
+  EXPECT_EQ(
+      BuildWlanProfile(hotspot_native, "TestSsid", std::string(64, 'p')),
+      std::nullopt);
+  EXPECT_EQ(BuildWlanProfile(hotspot_native, "TestSsid", "pass\n1234"),
+            std::nullopt);
+  EXPECT_EQ(BuildWlanProfile(hotspot_native, "TestSsid",
+                             absl::string_view("pass\0" "1234", 9)),
+            std::nullopt);
+  EXPECT_EQ(BuildWlanProfile(hotspot_native, "TestSsid", "pass\x80" "1234"),
+            std::nullopt);
+  EXPECT_TRUE(
+      BuildWlanProfile(hotspot_native, "TestSsid", std::string(63, 'p'))
+          .has_value());
+}
+
+TEST_F(WifiHotspotNativeTest, SetWlanProfileReturnsFalseOnInvalidCredentials) {
+  WifiHotspotNative hotspot_native = CreateWifiHotspotNative({
+      .open_handle = [](DWORD, PVOID, PDWORD, PHANDLE) -> DWORD {
+        return ERROR_SERVICE_NOT_ACTIVE;
+      },
+      .close_handle = [](HANDLE, PVOID) -> DWORD { return ERROR_SUCCESS; },
+  });
+
+  EXPECT_FALSE(SetWlanProfile(hotspot_native, kGuid1, "", "validpass"));
+  EXPECT_FALSE(SetWlanProfile(hotspot_native, kGuid1, "TestSsid", "short"));
 }
 
 }  // namespace

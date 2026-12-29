@@ -20,12 +20,15 @@
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "connections/implementation/client_proxy.h"
+#include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/service_id_constants.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/status.h"
+#include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/medium_environment.h"
 #include "internal/platform/wifi_aware_service_info.h"
 #include "proto/connections_enums.pb.h"
 
@@ -111,6 +114,32 @@ TEST(WifiAwareTest, ConnectToEndpointReturnsWifiAwareErrorWhenUnavailable) {
             location::nearby::proto::connections::OperationResultCode::
                 MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE);
   EXPECT_EQ(result.endpoint_channel, nullptr);
+}
+
+TEST(WifiAwareTest, PublisherAndSubscriberAvailabilityRespectFlagAndPlatform) {
+  MediumEnvironment& env = MediumEnvironment::Instance();
+  env.Stop();
+  env.Start({.wifi_aware_enabled = true});
+  WifiAware wifi_aware;
+
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableWifiAware,
+      false);
+  EXPECT_FALSE(wifi_aware.IsPublisherAvailable());
+  EXPECT_FALSE(wifi_aware.IsSubscriberAvailable());
+
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableWifiAware,
+      true);
+  EXPECT_TRUE(wifi_aware.IsPublisherAvailable());
+  EXPECT_TRUE(wifi_aware.IsSubscriberAvailable());
+
+  env.SetWifiAwarePublisherSupported(false);
+  EXPECT_FALSE(wifi_aware.IsPublisherAvailable());
+  EXPECT_TRUE(wifi_aware.IsSubscriberAvailable());
+
+  NearbyFlags::GetInstance().ResetOverridedValues();
+  env.Stop();
 }
 
 }  // namespace

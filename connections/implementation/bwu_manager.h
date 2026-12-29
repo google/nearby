@@ -345,8 +345,7 @@ class BwuManager : public EndpointManager::FrameProcessor {
 
   bool NeedToSwitchRole(
       ClientProxy* client, const std::string& endpoint_id, Medium medium,
-      const location::nearby::connections::MediumRole& medium_role,
-      const location::nearby::connections::OsInfo& remote_os_info) const
+      const location::nearby::connections::MediumRole& remote_medium_role) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
   bool CanSwitchRoleForMedium(ClientProxy* client,
                               const std::string& endpoint_id,
@@ -363,10 +362,6 @@ class BwuManager : public EndpointManager::FrameProcessor {
       const location::nearby::connections::MediumRole& local_medium_role,
       const location::nearby::connections::MediumRole& remote_medium_role,
       Medium medium) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
-
-  virtual location::nearby::connections::OsInfo GetLocalOsInfo(
-      ClientProxy* client) const
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(serial_executor_);
 
   Config config_;
 
