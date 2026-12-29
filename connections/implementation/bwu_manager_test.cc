@@ -119,6 +119,7 @@ class BwuManagerBaseTest : public ::testing::Test {
 };
 
 TEST_F(BwuManagerBaseTest, InitiateBwu_NeedToSwitchRole_Success) {
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(false);
   ClientProxy client;
   EndpointChannelManager ecm;
   EndpointManager em(&ecm);
@@ -128,9 +129,9 @@ TEST_F(BwuManagerBaseTest, InitiateBwu_NeedToSwitchRole_Success) {
   absl::flat_hash_map<Medium, std::unique_ptr<BwuHandler>> handlers;
   auto bwu_manager = std::make_unique<BwuManager>(mediums, em, ecm,
                                                   std::move(handlers), config);
-  client.SetLocalOsType(OsInfo::APPLE);
   auto channel1 = std::make_unique<FakeEndpointChannel>(
       Medium::BLUETOOTH, std::string(kServiceIdA));
+  FakeEndpointChannel* channel1_ptr = channel1.get();
   MediumRole medium_role;
   medium_role.set_support_wifi_hotspot_host(true);
   client.OnConnectionInitiated(
@@ -148,6 +149,16 @@ TEST_F(BwuManagerBaseTest, InitiateBwu_NeedToSwitchRole_Success) {
   bwu_manager->InitiateBwuForEndpoint(&client, std::string(kEndpointId1),
                                       Medium::WIFI_HOTSPOT);
   EXPECT_FALSE(bwu_manager->IsUpgradeOngoing(std::string(kEndpointId1)));
+  ASSERT_EQ(channel1_ptr->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> written_frame =
+      parser::FromBytes(channel1_ptr->GetWrittenFrames()[0]);
+  ASSERT_TRUE(written_frame.ok());
+  const auto& bwu_frame =
+      written_frame.result().v1().bandwidth_upgrade_negotiation();
+  EXPECT_EQ(bwu_frame.event_type(),
+            BandwidthUpgradeNegotiationFrame::UPGRADE_PATH_REQUEST);
+  EXPECT_EQ(bwu_frame.upgrade_path_info().medium(),
+            BandwidthUpgradeNegotiationFrame::UpgradePathInfo::WIFI_HOTSPOT);
 
   ecm.UnregisterChannelForEndpoint(kEndpointId1,
                                    DisconnectionReason::LOCAL_DISCONNECTION,
@@ -2026,12 +2037,14 @@ TEST_F(BwuManagerBaseTest,
                                    Medium::WIFI_HOTSPOT, Medium::BLE));
 }
 
-// Verifies that auto-selecting an upgrade medium (UNKNOWN_MEDIUM) on an Apple
-// device strips out WIFI_DIRECT, retains WIFI_HOTSPOT when the remote peer
-// supports hosting a hotspot, and sends an UPGRADE_PATH_REQUEST frame with the
-// local medium role's wifi_hotspot_client capability set.
+// Verifies that auto-selecting an upgrade medium (UNKNOWN_MEDIUM) on a device
+// without Wi-Fi Direct GO or Wi-Fi Hotspot AP support strips out WIFI_DIRECT,
+// retains WIFI_HOTSPOT when the remote peer supports hosting a hotspot, and
+// sends an UPGRADE_PATH_REQUEST frame with wifi_hotspot_client set.
 TEST_F(BwuManagerTest,
-       InitiateBwuAutoSelectMediumAppleRoleSwitchSendsUpgradePathRequest) {
+       InitiateBwuAutoSelectMediumHotspotRoleSwitchSendsUpgradePathRequest) {
+  MediumEnvironment::Instance().SetWifiDirectGoSupported(false);
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(false);
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
@@ -2040,15 +2053,15 @@ TEST_F(BwuManagerTest,
                                       .wifi_direct = true};
   ReinitBwuManager(allowed);
 
-  client_.SetLocalOsType(OsInfo::APPLE);
+  client_.SetLocalOsType(OsInfo::WINDOWS);
   MediumRole remote_medium_role;
   remote_medium_role.set_support_wifi_hotspot_host(true);
   FakeEndpointChannel* channel_ptr =
       CreateConnectedEndpoint(kEndpointId1, remote_medium_role, allowed);
 
   // Call InitiateBwuForEndpoint without specifying a medium (UNKNOWN_MEDIUM).
-  // ChooseBestUpgradeMedium should strip out WIFI_DIRECT on Apple, keep
-  // WIFI_HOTSPOT via CanSwitchRoleForMedium, and send UPGRADE_PATH_REQUEST.
+  // ChooseBestUpgradeMedium should strip out WIFI_DIRECT, keep WIFI_HOTSPOT via
+  // CanSwitchRoleForMedium, and send UPGRADE_PATH_REQUEST.
   bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
 
   EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
@@ -2072,11 +2085,76 @@ TEST_F(BwuManagerTest,
   UnRegisterChannelForEndpoint(kEndpointId1);
 }
 
-// Verifies that on an Apple device when the remote peer is also STA-only and
-// cannot host a Wi-Fi Hotspot, WIFI_DIRECT and WIFI_HOTSPOT are stripped out
-// during initial auto-selection (UNKNOWN_MEDIUM) without starting an upgrade.
+// Verifies that when both local and remote devices support hosting a Wi-Fi
+// Hotspot, the local device hosts directly rather than switching roles.
 TEST_F(BwuManagerTest,
-       InitiateBwuAutoSelectMediumAppleNoRoleSwitchStripsDirectAndHotspot) {
+       InitiateBwuAutoSelectMediumHotspotApSupportedHostsLocally) {
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(true);
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kEnableDynamicRoleSwitch,
+      true);
+  const BooleanMediumSelector allowed{.wifi_hotspot = true};
+  ReinitBwuManager(allowed);
+
+  client_.SetLocalOsType(OsInfo::WINDOWS);
+  MediumRole remote_medium_role;
+  remote_medium_role.set_support_wifi_hotspot_host(true);
+  remote_medium_role.set_support_wifi_hotspot_client(true);
+  FakeEndpointChannel* channel_ptr =
+      CreateConnectedEndpoint(kEndpointId1, remote_medium_role, allowed);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+
+  EXPECT_TRUE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_EQ(fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().size(),
+            1u);
+  ASSERT_EQ(channel_ptr->GetWrittenFrames().size(), 1u);
+  ExceptionOr<OfflineFrame> written_frame =
+      parser::FromBytes(channel_ptr->GetWrittenFrames()[0]);
+  ASSERT_TRUE(written_frame.ok());
+  EXPECT_EQ(
+      written_frame.result().v1().bandwidth_upgrade_negotiation().event_type(),
+      BandwidthUpgradeNegotiationFrame::UPGRADE_PATH_AVAILABLE);
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+// Verifies that when dynamic role switching is disabled and the local device
+// does not support Wi-Fi Hotspot AP, WIFI_HOTSPOT is stripped even if the peer
+// supports hosting.
+TEST_F(BwuManagerTest,
+       InitiateBwuAutoSelectMediumHotspotApUnsupportedRoleSwitchDisabled) {
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(false);
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::
+          kEnableDynamicRoleSwitch,
+      false);
+  const BooleanMediumSelector allowed{.wifi_hotspot = true};
+  ReinitBwuManager(allowed);
+
+  MediumRole remote_medium_role;
+  remote_medium_role.set_support_wifi_hotspot_host(true);
+  FakeEndpointChannel* channel_ptr =
+      CreateConnectedEndpoint(kEndpointId1, remote_medium_role, allowed);
+
+  bwu_manager_->InitiateBwuForEndpoint(&client_, std::string(kEndpointId1));
+
+  EXPECT_FALSE(bwu_manager_->IsUpgradeOngoing(std::string(kEndpointId1)));
+  EXPECT_TRUE(
+      fake_wifi_hotspot_bwu_handler_->handle_initialize_calls().empty());
+  EXPECT_TRUE(channel_ptr->GetWrittenFrames().empty());
+
+  UnRegisterChannelForEndpoint(kEndpointId1);
+}
+
+// Verifies that when neither local nor remote device can host a Wi-Fi Direct
+// group or Wi-Fi Hotspot, WIFI_DIRECT and WIFI_HOTSPOT are stripped out during
+// initial auto-selection (UNKNOWN_MEDIUM) without starting an upgrade.
+TEST_F(BwuManagerTest,
+       InitiateBwuAutoSelectMediumNoRoleSwitchStripsDirectAndHotspot) {
+  MediumEnvironment::Instance().SetWifiDirectGoSupported(false);
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(false);
   SetSupportMultipleBwuMediums(true);
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
@@ -2086,7 +2164,7 @@ TEST_F(BwuManagerTest,
                                       .wifi_direct = true};
   ReinitBwuManager(allowed);
 
-  client_.SetLocalOsType(OsInfo::APPLE);
+  client_.SetLocalOsType(OsInfo::WINDOWS);
   MediumRole remote_medium_role;
   remote_medium_role.set_support_wifi_hotspot_host(false);
   remote_medium_role.set_support_wifi_hotspot_client(true);
@@ -2104,11 +2182,12 @@ TEST_F(BwuManagerTest,
   UnRegisterChannelForEndpoint(kEndpointId1);
 }
 
-// Verifies that on an Apple device when WIFI_LAN upgrade fails and the remote
-// peer cannot host a Wi-Fi Hotspot, TryNextBestUpgradeMediums strips out
-// WIFI_HOTSPOT rather than attempting to start a local SoftAP.
+// Verifies that when WIFI_LAN upgrade fails and neither device can host a
+// Wi-Fi Hotspot, TryNextBestUpgradeMediums strips out WIFI_HOTSPOT rather than
+// attempting to start a local SoftAP.
 TEST_F(BwuManagerTest,
-       ProcessUpgradeFailureEventAppleNoRoleSwitchSkipsHotspotFallback) {
+       ProcessUpgradeFailureEventNoRoleSwitchSkipsHotspotFallback) {
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(false);
   SetSupportMultipleBwuMediums(true);
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
@@ -2117,7 +2196,7 @@ TEST_F(BwuManagerTest,
   const BooleanMediumSelector allowed{.wifi_lan = true, .wifi_hotspot = true};
   ReinitBwuManager(allowed);
 
-  client_.SetLocalOsType(OsInfo::APPLE);
+  client_.SetLocalOsType(OsInfo::WINDOWS);
   MediumRole remote_medium_role;
   remote_medium_role.set_support_wifi_hotspot_host(false);
   remote_medium_role.set_support_wifi_hotspot_client(true);
@@ -2281,12 +2360,13 @@ TEST_F(BwuManagerTest,
   UnRegisterChannelForEndpoint(kEndpointId2);
 }
 
-// Verifies that an Apple Advertiser (incoming connection) accepts and processes
-// an incoming WIFI_HOTSPOT UPGRADE_PATH_AVAILABLE frame after initiating a
-// role switch via UPGRADE_PATH_REQUEST when dynamic role switching is enabled
-// and the remote peer hosts the hotspot.
+// Verifies that a client-only Advertiser (incoming connection) accepts and
+// processes an incoming WIFI_HOTSPOT UPGRADE_PATH_AVAILABLE frame after
+// initiating a role switch via UPGRADE_PATH_REQUEST when dynamic role
+// switching is enabled and the remote peer hosts the hotspot.
 TEST_F(BwuManagerTest,
-       ProcessBwuPathAvailableEventAppleAdvertiserWithRoleSwitchSucceeds) {
+       ProcessBwuPathAvailableEventHotspotAdvertiserWithRoleSwitchSucceeds) {
+  MediumEnvironment::Instance().SetWifiHotspotApSupported(false);
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::
           kEnableDynamicRoleSwitch,
@@ -2294,7 +2374,7 @@ TEST_F(BwuManagerTest,
   const BooleanMediumSelector allowed{.wifi_hotspot = true};
   ReinitBwuManager(allowed);
 
-  client_.SetLocalOsType(OsInfo::APPLE);
+  client_.SetLocalOsType(OsInfo::WINDOWS);
   MediumRole remote_medium_role;
   remote_medium_role.set_support_wifi_hotspot_host(true);
   FakeEndpointChannel* channel_ptr = CreateConnectedEndpoint(

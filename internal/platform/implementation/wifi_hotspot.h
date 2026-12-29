@@ -82,6 +82,13 @@ class WifiHotspotMedium {
   // If the WiFi Adaptor supports to start a Hotspot interface.
   virtual bool IsInterfaceValid() const = 0;
 
+  // Returns true if the platform supports hosting a Wi-Fi Hotspot (SoftAP).
+  virtual bool IsAPSupported() const { return IsInterfaceValid(); }
+
+  // Returns true if the platform supports connecting to a Wi-Fi Hotspot as a
+  // client (STA).
+  virtual bool IsClientSupported() const { return true; }
+
   // Connects to a WifiHotspot service by ip address and port.
   // On success, returns a new WifiHotspotSocket.
   // On error, returns nullptr.

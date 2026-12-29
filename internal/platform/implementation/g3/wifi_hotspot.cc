@@ -136,6 +136,10 @@ WifiHotspotMedium::~WifiHotspotMedium() {
   env.UnregisterWifiHotspotMedium(*this);
 }
 
+bool WifiHotspotMedium::IsAPSupported() const {
+  return MediumEnvironment::Instance().IsWifiHotspotApSupported();
+}
+
 bool WifiHotspotMedium::StartWifiHotspot(
     HotspotCredentials* hotspot_credentials) {
   absl::MutexLock lock(mutex_);

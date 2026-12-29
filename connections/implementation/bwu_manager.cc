@@ -2026,13 +2026,9 @@ std::vector<Medium> BwuManager::StripOutUnavailableMediums(
           break;
         }
         case Medium::WIFI_HOTSPOT: {
-          bool can_host_ap = mediums_->GetWifiHotspot().IsAPAvailable() &&
-                             (!is_dynamic_role_switch_enabled_ || !is_apple);
-          bool can_switch_role =
-              mediums_->GetWifiHotspot().IsClientAvailable() &&
-              local_medium_role.support_wifi_hotspot_client() &&
-              CanSwitchRoleForMedium(client, endpoint_id, Medium::WIFI_HOTSPOT);
-          available = can_host_ap || can_switch_role;
+          available = mediums_->GetWifiHotspot().IsAPAvailable() ||
+                      CanSwitchRoleForMedium(client, endpoint_id,
+                                             Medium::WIFI_HOTSPOT);
           break;
         }
         case Medium::WEB_RTC:
@@ -2145,8 +2141,6 @@ bool BwuManager::NeedToSwitchRole(
   // upgrade medium or not
   if (GetLocalOsInfo(client).type() == OsInfo::APPLE) {
     switch (medium) {
-      case Medium::WIFI_HOTSPOT:
-        return medium_role.support_wifi_hotspot_host();
       case Medium::WIFI_AWARE:
       case Medium::WIFI_AWARE_R4: {
         // Apple can only take the Wi-Fi Aware R4 subscriber role: its publisher
@@ -2190,6 +2184,20 @@ bool BwuManager::NeedToSwitchRole(
       default:
         break;
     }
+  }
+  if (medium == Medium::WIFI_HOTSPOT) {
+    const MediumRole local_medium_role = GetLocalMediumRole(client);
+    const bool local_supports_client =
+        local_medium_role.support_wifi_hotspot_client();
+    const bool local_supports_host =
+        local_medium_role.support_wifi_hotspot_host();
+    const bool remote_supports_host = medium_role.support_wifi_hotspot_host();
+    LOG(INFO) << "NeedToSwitchRole(WIFI_HOTSPOT) for endpoint " << endpoint_id
+              << ": local_supports_client=" << local_supports_client
+              << ", local_supports_host=" << local_supports_host
+              << ", remote_supports_host=" << remote_supports_host;
+    return local_supports_client && !local_supports_host &&
+           remote_supports_host;
   }
   if (medium == Medium::WIFI_DIRECT) {
     const MediumRole local_medium_role = GetLocalMediumRole(client);
@@ -2325,6 +2333,7 @@ location::nearby::connections::MediumRole BwuManager::GetLocalMediumRole(
   mediums_availability.is_wifi_hotspot_ap_available =
       mediums_->GetWifiHotspot().IsAPAvailable();
   mediums_availability.is_wifi_hotspot_client_available =
+      mediums_->GetWifi().IsAvailable() &&
       mediums_->GetWifiHotspot().IsClientAvailable();
   mediums_availability.is_wifi_aware_available =
       mediums_->GetWifiAware().IsAvailable();

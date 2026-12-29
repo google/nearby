@@ -90,6 +90,7 @@ void MediumEnvironment::Stop() {
     LOG(INFO) << "MediumEnvironment::Stop()";
     Sync(false);
     ble_l2cap_available_.store(false, std::memory_order_relaxed);
+    wifi_hotspot_ap_supported_.store(true, std::memory_order_relaxed);
     absl::MutexLock lock(mutex_);
     fail_ble_start_scanning_ = false;
     if (config_.use_simulated_clock) {
@@ -119,6 +120,7 @@ void MediumEnvironment::Reset() {
     peer_connection_latency_ = absl::ZeroDuration();
     ble_l2cap_available_.store(false, std::memory_order_relaxed);
     wifi_direct_go_supported_ = true;
+    wifi_hotspot_ap_supported_.store(true, std::memory_order_relaxed);
     fail_wifi_hotspot_listen_for_service_ = false;
     fail_wifi_direct_listen_for_service_ = false;
   });
@@ -1424,6 +1426,14 @@ void MediumEnvironment::SetWifiDirectGoSupported(bool supported) {
 
 bool MediumEnvironment::IsWifiDirectGoSupported() const {
   return wifi_direct_go_supported_;
+}
+
+void MediumEnvironment::SetWifiHotspotApSupported(bool supported) {
+  wifi_hotspot_ap_supported_.store(supported, std::memory_order_relaxed);
+}
+
+bool MediumEnvironment::IsWifiHotspotApSupported() const {
+  return wifi_hotspot_ap_supported_.load(std::memory_order_relaxed);
 }
 
 void MediumEnvironment::SetFailWifiHotspotListenForService(bool fail) {

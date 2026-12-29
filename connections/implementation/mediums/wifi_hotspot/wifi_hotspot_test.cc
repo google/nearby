@@ -88,6 +88,17 @@ TEST_F(WifiHotspotTest, CanStartStopHotspot) {
   }
 }
 
+TEST_F(WifiHotspotTest, ApUnsupportedDisablesHostingButKeepsClientAvailable) {
+  env_.SetWifiHotspotApSupported(false);
+  auto wifi_hotspot = std::make_unique<WifiHotspot>();
+
+  EXPECT_FALSE(wifi_hotspot->IsAPAvailable());
+  EXPECT_TRUE(wifi_hotspot->IsClientAvailable());
+  EXPECT_FALSE(wifi_hotspot->StartWifiHotspot());
+  EXPECT_FALSE(
+      wifi_hotspot->StartAcceptingConnections(std::string(kServiceID), {}));
+}
+
 // Verifies that StartAcceptingConnections rejects an empty service_id.
 TEST_F(WifiHotspotTest, StartAcceptingConnectionsFailsWithEmptyServiceId) {
   auto wifi_hotspot = std::make_unique<WifiHotspot>();

@@ -191,6 +191,16 @@ class WifiHotspotMedium {
     return impl_->IsInterfaceValid();
   }
 
+  bool IsAPSupported() const {
+    CHECK(impl_);
+    return impl_->IsAPSupported();
+  }
+
+  bool IsClientSupported() const {
+    CHECK(impl_);
+    return impl_->IsClientSupported();
+  }
+
   bool IsValid() const { return impl_ != nullptr; }
 
   // since impl_ could be nullptr if platform hasn't implemented this Medium,
