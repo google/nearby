@@ -94,21 +94,6 @@ using ::location::nearby::proto::connections::Medium::WIFI_AWARE_R4;
 using ::location::nearby::proto::connections::Medium::WIFI_LAN;
 using ::nearby::analytics::OperationResultWithMedium;
 
-// Wi-Fi Aware may only be used as a PCP medium (advertising, discovery,
-// listening for incoming connections) when both the medium itself and its PCP
-// usage are enabled. Clients that request WIFI_AWARE_R4 in their
-// AdvertisingOptions/DiscoveryOptions/ConnectionListeningOptions are ignored
-// otherwise; the medium remains usable for bandwidth upgrades under
-// kEnableWifiAware alone.
-bool IsWifiAwarePcpEnabled() {
-  return NearbyFlags::GetInstance().GetBoolFlag(
-             config_package_nearby::nearby_connections_feature::
-                 kEnableWifiAware) &&
-         NearbyFlags::GetInstance().GetBoolFlag(
-             config_package_nearby::nearby_connections_feature::
-                 kEnableAwarePcp);
-}
-
 }  // namespace
 
 ByteArray P2pClusterPcpHandler::GenerateHash(const std::string& source,
@@ -239,10 +224,12 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartAdvertisingImpl(
   }
 
   // WifiAware
-  if (advertising_options.allowed.wifi_aware_r4 && IsWifiAwarePcpEnabled()) {
-    ErrorOr<Medium> wifi_aware_result =
-        StartWifiAwareAdvertising(client, service_id, local_endpoint_id,
-                                  local_endpoint_info, web_rtc_state);
+  if (advertising_options.allowed.wifi_aware_r4 &&
+      wifi_aware_medium_.IsPcpEnabled()) {
+    ErrorOr<Medium> wifi_aware_result = wifi_aware_medium_.StartPcpAdvertising(
+        *client, advertising_params,
+        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                         this));
     Medium wifi_aware_medium = UNKNOWN_MEDIUM;
     if (wifi_aware_result.has_value()) {
       wifi_aware_medium = wifi_aware_result.value();
@@ -371,13 +358,7 @@ Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
         client->GetAdvertisingServiceId());
   }
 
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::
-              kEnableWifiAware)) {
-    wifi_aware_medium_.StopAdvertising(client->GetAdvertisingServiceId());
-    wifi_aware_medium_.StopAcceptingConnections(
-        client->GetAdvertisingServiceId());
-  }
+  wifi_aware_medium_.StopPcpAdvertising(*client);
 
   awdl_medium_.StopPcpAdvertising(*client);
 
@@ -1201,7 +1182,8 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
   }
 
   // WifiAware
-  if (discovery_options.allowed.wifi_aware_r4 && IsWifiAwarePcpEnabled()) {
+  if (discovery_options.allowed.wifi_aware_r4 &&
+      wifi_aware_medium_.IsPcpEnabled()) {
     ErrorOr<Medium> wifi_aware_result =
         StartWifiAwareDiscovery(client, service_id);
     Medium wifi_aware_medium = UNKNOWN_MEDIUM;
@@ -1467,7 +1449,8 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
   }
 
   // wifi aware
-  if (options.enable_wifi_aware_listening && IsWifiAwarePcpEnabled() &&
+  if (options.enable_wifi_aware_listening &&
+      wifi_aware_medium_.IsPcpEnabled() &&
       !wifi_aware_medium_.IsAcceptingConnections(std::string(service_id))) {
     ErrorOr<bool> wifi_aware_result =
         wifi_aware_medium_.StartAcceptingConnections(
@@ -1702,7 +1685,7 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
     }
   }
   // wifi aware
-  if (IsWifiAwarePcpEnabled() && new_mediums.wifi_aware_r4 &&
+  if (wifi_aware_medium_.IsPcpEnabled() && new_mediums.wifi_aware_r4 &&
       !advertising_options.low_power) {
     if (old_mediums.wifi_aware_r4 && !needs_restart) {
       restarted_mediums.push_back(WIFI_AWARE_R4);
@@ -1711,9 +1694,11 @@ P2pClusterPcpHandler::UpdateAdvertisingOptionsImpl(
               client, WIFI_AWARE_R4, update_index,
               OperationResultCode::DETAIL_SUCCESS));
     } else {
-      ErrorOr<Medium> wifi_aware_result = StartWifiAwareAdvertising(
-          client, service_id, local_endpoint_id,
-          ByteArray(std::string(local_endpoint_info)), web_rtc_state);
+      ErrorOr<Medium> wifi_aware_result =
+          wifi_aware_medium_.StartPcpAdvertising(
+              *client, advertising_params,
+              absl::bind_front(
+                  &P2pClusterPcpHandler::OnMediumIncomingConnection, this));
       if (wifi_aware_result.has_value() &&
           wifi_aware_result.value() != UNKNOWN_MEDIUM) {
         restarted_mediums.push_back(WIFI_AWARE_R4);
@@ -1941,7 +1926,7 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
     }
   }
   // wifi aware
-  if (IsWifiAwarePcpEnabled() && new_mediums.wifi_aware_r4 &&
+  if (wifi_aware_medium_.IsPcpEnabled() && new_mediums.wifi_aware_r4 &&
       !discovery_options.low_power) {
     should_start_discovery = true;
     if (!needs_restart && old_mediums.wifi_aware_r4) {
@@ -2667,71 +2652,6 @@ void P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler(
         OnIncomingConnection(client, remote_service_name_byte,
                              std::move(channel), WIFI_AWARE_R4, device_type);
       });
-}
-
-ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareAdvertising(
-    ClientProxy* client, absl::string_view service_id,
-    absl::string_view local_endpoint_id, const ByteArray& local_endpoint_info,
-    WebRtcState web_rtc_state) {
-  // Start listening for connections before advertising in case a connection
-  // request comes in very quickly.
-  LOG(INFO) << "P2pClusterPcpHandler::StartWifiAwareAdvertising: service="
-            << service_id << ": start";
-  // Generate a WifiLanServiceInfo with which to become WifiAware discoverable.
-  const ByteArray service_id_hash = GenerateHash(
-      std::string(service_id), WifiLanServiceInfo::kServiceIdHashLength);
-  WifiLanServiceInfo service_info{kWifiLanServiceInfoVersion,
-                                  GetPcp(),
-                                  local_endpoint_id,
-                                  service_id_hash,
-                                  local_endpoint_info,
-                                  ByteArray{},
-                                  web_rtc_state};
-  WifiAwareServiceInfo wifi_aware_service_info(
-      static_cast<NsdServiceInfo>(service_info));
-  if (!wifi_aware_service_info.IsValid()) {
-    LOG(WARNING) << "In StartWifiAwareAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " failed to generate WifiAwareServiceInfo {version="
-                 << static_cast<int>(kWifiLanServiceInfoVersion)
-                 << ", pcp=" << PcpToStrategy(GetPcp()).GetName()
-                 << ", endpoint_id=" << local_endpoint_id
-                 << ", service_id_hash="
-                 << absl::BytesToHexString(service_id_hash.data())
-                 << ", endpoint_info="
-                 << absl::BytesToHexString(local_endpoint_info.data()) << "}.";
-    return {Error(
-        OperationResultCode::NEARBY_WIFI_AWARE_ADVERTISE_TO_BYTES_FAILURE)};
-  }
-  LOG(INFO) << "In StartWifiAwareAdvertising("
-            << absl::BytesToHexString(local_endpoint_info.data())
-            << "), client=" << client->GetClientId()
-            << " generated WifiAwareServiceInfo "
-            << wifi_aware_service_info.GetServiceName()
-            << " with service_id=" << service_id;
-
-  ErrorOr<bool> wifi_aware_result = wifi_aware_medium_.StartAdvertising(
-      std::string(service_id), /*channel_name=*/local_endpoint_id,
-      wifi_aware_service_info,
-      absl::bind_front(
-          &P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler, this,
-          client, NearbyDevice::Type::kConnectionsDevice));
-  if (wifi_aware_result.has_error()) {
-    LOG(WARNING) << "In StartWifiAwareAdvertising("
-                 << absl::BytesToHexString(local_endpoint_info.data())
-                 << "), client=" << client->GetClientId()
-                 << " couldn't advertise with WifiAwareServiceInfo "
-                 << wifi_aware_service_info.GetServiceName();
-    return {Error(wifi_aware_result.error().operation_result_code().value_or(
-        OperationResultCode::DETAIL_UNKNOWN))};
-  }
-  VLOG(1) << "In StartWifiAwareAdvertising("
-          << absl::BytesToHexString(local_endpoint_info.data())
-          << "), client=" << client->GetClientId()
-          << " advertised with WifiAwareServiceInfo "
-          << wifi_aware_service_info.GetServiceName();
-  return {WIFI_AWARE_R4};
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartWifiAwareDiscovery(

@@ -113,16 +113,29 @@ class WifiAware : public WifiAwareInterface {
 
   // Starts a worker thread, creates a WifiAware socket, associates it with a
   // service id, and publishes GenerateServiceName(service_id).
-  ErrorOr<bool> StartAcceptingConnections(const std::string& service_id,
-                                          absl::string_view channel_name,
-                                          AcceptedConnectionCallback callback)
-      ABSL_LOCKS_EXCLUDED(mutex_);
+  ErrorOr<bool> StartAcceptingConnections(
+      const std::string& service_id, absl::string_view channel_name,
+      AcceptedConnectionCallback callback) override ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Closes socket corresponding to a service id.
   bool StopAcceptingConnections(const std::string& service_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   bool IsAcceptingConnections(const std::string& service_id) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // PCP usage (advertising, discovery, and listening for incoming connections)
+  // requires both kEnableWifiAware and kEnableAwarePcp. StopPcpAdvertising()
+  // gates on kEnableWifiAware alone, and bandwidth upgrades remain enabled
+  // under kEnableWifiAware alone.
+  bool IsPcpEnabled() const override;
+
+  ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
+      ClientProxy& client, const PcpAdvertisingParams& params,
+      IncomingConnectionCallback on_incoming) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpAdvertising(ClientProxy& client) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,

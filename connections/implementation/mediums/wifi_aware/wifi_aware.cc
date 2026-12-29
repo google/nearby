@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 
+#include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
@@ -30,6 +31,7 @@
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_endpoint_channel.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/byte_array.h"
@@ -37,6 +39,7 @@
 #include "internal/platform/expected.h"
 #include "internal/platform/implementation/upgrade_address_info.h"
 #include "internal/platform/logging.h"
+#include "internal/platform/nsd_service_info.h"
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
 #include "proto/connections_enums.pb.h"
@@ -321,6 +324,106 @@ bool WifiAware::StopSubscribing() {
 void WifiAware::SetExpectedPeerId(absl::string_view peer_id) {
   absl::MutexLock lock(mutex_);
   medium_.SetExpectedPeerId(std::string(peer_id));
+}
+
+bool WifiAware::IsPcpEnabled() const {
+  return NearbyFlags::GetInstance().GetBoolFlag(
+             config_package_nearby::nearby_connections_feature::
+                 kEnableWifiAware) &&
+         NearbyFlags::GetInstance().GetBoolFlag(
+             config_package_nearby::nearby_connections_feature::
+                 kEnableAwarePcp);
+}
+
+ErrorOr<location::nearby::proto::connections::Medium>
+WifiAware::StartPcpAdvertising(ClientProxy& client,
+                               const PcpAdvertisingParams& params,
+                               IncomingConnectionCallback on_incoming) {
+  LOG(INFO) << "WifiAware::StartPcpAdvertising: service=" << params.service_id
+            << ": start";
+  const ByteArray service_id_hash = Utils::Sha256Hash(
+      params.service_id, WifiLanServiceInfo::kServiceIdHashLength);
+  WifiLanServiceInfo service_info{WifiLanServiceInfo::Version::kV1,
+                                  params.pcp,
+                                  params.local_endpoint_id,
+                                  service_id_hash,
+                                  params.local_endpoint_info,
+                                  ByteArray{},
+                                  params.web_rtc_state};
+  WifiAwareServiceInfo wifi_aware_service_info(
+      static_cast<NsdServiceInfo>(service_info));
+  if (!wifi_aware_service_info.IsValid()) {
+    LOG(WARNING) << "In WifiAware::StartPcpAdvertising("
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "), client=" << client.GetClientId()
+                 << " failed to generate WifiAwareServiceInfo {version="
+                 << static_cast<int>(WifiLanServiceInfo::Version::kV1)
+                 << ", pcp=" << static_cast<int>(params.pcp)
+                 << ", endpoint_id=" << params.local_endpoint_id
+                 << ", service_id_hash="
+                 << absl::BytesToHexString(service_id_hash.AsStringView())
+                 << ", endpoint_info="
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "}.";
+    return {
+        Error(location::nearby::proto::connections::OperationResultCode::
+                  NEARBY_WIFI_AWARE_ADVERTISE_TO_BYTES_FAILURE)};
+  }
+  LOG(INFO) << "In WifiAware::StartPcpAdvertising("
+            << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+            << "), client=" << client.GetClientId()
+            << " generated WifiAwareServiceInfo "
+            << wifi_aware_service_info.GetServiceName()
+            << " with service_id=" << params.service_id;
+
+  ErrorOr<bool> wifi_aware_result = StartAdvertising(
+      params.service_id, /*channel_name=*/params.local_endpoint_id,
+      wifi_aware_service_info,
+      [client_ptr = &client, device_type = params.device_type,
+       on_incoming = std::move(on_incoming)](
+          const std::string& service_id,
+          std::unique_ptr<EndpointChannel> channel) {
+        if (!on_incoming) {
+          if (channel != nullptr) {
+            channel->Close();
+          }
+          return;
+        }
+        ByteArray remote_service_name_byte{channel->GetName()};
+        on_incoming(client_ptr, std::move(remote_service_name_byte),
+                    std::move(channel),
+                    location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+                    device_type);
+      });
+  if (wifi_aware_result.has_error()) {
+    LOG(WARNING) << "In WifiAware::StartPcpAdvertising("
+                 << absl::BytesToHexString(
+                        params.local_endpoint_info.AsStringView())
+                 << "), client=" << client.GetClientId()
+                 << " couldn't advertise with WifiAwareServiceInfo "
+                 << wifi_aware_service_info.GetServiceName();
+    return {Error(wifi_aware_result.error().operation_result_code().value_or(
+        location::nearby::proto::connections::OperationResultCode::
+            DETAIL_UNKNOWN))};
+  }
+  VLOG(1) << "In WifiAware::StartPcpAdvertising("
+          << absl::BytesToHexString(params.local_endpoint_info.AsStringView())
+          << "), client=" << client.GetClientId()
+          << " advertised with WifiAwareServiceInfo "
+          << wifi_aware_service_info.GetServiceName();
+  return {location::nearby::proto::connections::Medium::WIFI_AWARE_R4};
+}
+
+void WifiAware::StopPcpAdvertising(ClientProxy& client) {
+  if (!NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::
+              kEnableWifiAware)) {
+    return;
+  }
+  StopAdvertising(client.GetAdvertisingServiceId());
+  StopAcceptingConnections(client.GetAdvertisingServiceId());
 }
 
 ConnectResult WifiAware::ConnectToEndpoint(ClientProxy& client,

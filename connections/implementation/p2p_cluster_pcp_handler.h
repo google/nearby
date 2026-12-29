@@ -184,8 +184,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       BluetoothDeviceName::Version::kV1;
   static constexpr BleAdvertisement::Version kBleAdvertisementVersion =
       BleAdvertisement::Version::kV1;
-  static constexpr WifiLanServiceInfo::Version kWifiLanServiceInfoVersion =
-      WifiLanServiceInfo::Version::kV1;
 
   static ByteArray GenerateHash(const std::string& source, size_t size);
   static bool ShouldAdvertiseBluetoothMacOverBle(PowerLevel power_level);
@@ -297,11 +295,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   void WifiAwareConnectionAcceptedHandler(
       ClientProxy* client, NearbyDevice::Type device_type,
       absl::string_view service_id, std::unique_ptr<EndpointChannel> channel);
-  ErrorOr<location::nearby::proto::connections::Medium>
-  StartWifiAwareAdvertising(ClientProxy* client, absl::string_view service_id,
-                            absl::string_view local_endpoint_id,
-                            const ByteArray& local_endpoint_info,
-                            WebRtcState web_rtc_state);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiAwareDiscovery(
       ClientProxy* client, absl::string_view service_id);
 
