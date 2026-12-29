@@ -357,8 +357,7 @@ Status P2pClusterPcpHandler::StopAdvertisingImpl(ClientProxy* client) {
   bluetooth_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
   ble_medium_.StopAdvertising(client->GetAdvertisingServiceId());
   ble_medium_.StopAcceptingConnections(client->GetAdvertisingServiceId());
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableBleL2cap)) {
+  if (ble_medium_.IsL2capAvailable()) {
     ble_medium_.StopAcceptingL2capConnections(
         client->GetAdvertisingServiceId());
   }
@@ -1383,9 +1382,7 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
   // ble
   // TODO(mingshiouwu): Add unit test for ble_l2cap flow
   bool accepting_ble_connections_success = false;
-  if (options.enable_ble_listening &&
-      NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
+  if (options.enable_ble_listening && ble_medium_.IsL2capAvailable() &&
       !ble_medium_.IsAcceptingL2capConnections(std::string(service_id))) {
     if (refactor_ble_l2cap) {
       if (!ble_medium_.StartAcceptingL2capConnections(
@@ -2259,9 +2256,7 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartBleAdvertising(
     }
     // TODO: b/419654808 - Add more tests for StartAcceptingL2capConnections
     // below.
-    if (NearbyFlags::GetInstance().GetBoolFlag(
-            config_package_nearby::nearby_connections_feature::
-                kEnableBleL2cap)) {
+    if (ble_medium_.IsL2capAvailable()) {
       if (refactor_ble_l2cap) {
         ble_l2cap_result = ble_medium_.StartAcceptingL2capConnections(
             service_id,

@@ -1051,6 +1051,10 @@ std::unique_ptr<api::ble::BleL2capSocket> BleMedium::ConnectOverL2cap(
   return socket;
 }
 
+bool BleMedium::IsL2capSupported() const {
+  return MediumEnvironment::Instance().IsBleL2capAvailable();
+}
+
 bool BleMedium::WaitForPendingL2capConnection(absl::string_view service_id) {
   std::shared_ptr<BleL2capServerSocket> server_socket;
   {

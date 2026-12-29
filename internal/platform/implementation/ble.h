@@ -612,6 +612,9 @@ class BleMedium {
     return nullptr;
   }
 
+  // Returns true if the platform supports BLE L2CAP sockets.
+  virtual bool IsL2capSupported() const { return false; }
+
   // Requests if support extended advertisement.
   virtual bool IsExtendedAdvertisementsAvailable() = 0;
 

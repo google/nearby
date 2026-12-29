@@ -560,6 +560,8 @@ class BleMedium final {
                                   const BlePeripheral& peripheral,
                                   CancellationFlag* cancellation_flag);
 
+  bool IsL2capSupported() const;
+
   bool IsExtendedAdvertisementsAvailable();
 
   bool IsValid() const { return impl_ != nullptr; }

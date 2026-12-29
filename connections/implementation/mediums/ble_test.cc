@@ -2247,12 +2247,10 @@ TEST_F(
 TEST_F(BleTest, ConnectToEndpointGattSucceeds) {
   for (bool refactor_ble_l2cap : {false, true}) {
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-        false);
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
         refactor_ble_l2cap);
     env_.Start();
+    env_.SetBleL2capAvailable(false);
     absl::Notification accept_notification;
     BleSocket server_socket_v1;
     std::unique_ptr<mediums::BleSocket> server_socket_v2;
@@ -2335,9 +2333,6 @@ TEST_F(BleTest, ConnectToEndpointGattSucceeds) {
 TEST_F(BleTest, ConnectToEndpointL2capSucceeds) {
   for (bool refactor_ble_l2cap : {false, true}) {
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-        true);
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
         refactor_ble_l2cap);
     env_.Start();
@@ -2416,9 +2411,6 @@ TEST_F(BleTest, ConnectToEndpointL2capSucceeds) {
 
 TEST_F(BleTest, ConnectToEndpointL2capFallsBackToGatt) {
   for (bool refactor_ble_l2cap : {false, true}) {
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-        true);
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
         refactor_ble_l2cap);

@@ -195,7 +195,8 @@ class P2pClusterPcpHandlerTest : public testing::Test {
         client, endpoint_id, {.endpoint_info = endpoint_info}, options);
   }
 
-  void RunCanConnectHelper(BooleanMediumSelector selector);
+  void RunCanConnectHelper(BooleanMediumSelector selector,
+                           bool enable_l2cap = false);
 
   ClientProxy client_a_;
   ClientProxy client_b_;
@@ -205,8 +206,9 @@ class P2pClusterPcpHandlerTest : public testing::Test {
 };
 
 void P2pClusterPcpHandlerTest::RunCanConnectHelper(
-    BooleanMediumSelector selector) {
+    BooleanMediumSelector selector, bool enable_l2cap) {
   env_.Start();
+  env_.SetBleL2capAvailable(enable_l2cap);
   std::string endpoint_name_a{"endpoint_name"};
   Mediums mediums_a;
   Mediums mediums_b;
@@ -422,10 +424,8 @@ TEST_F(P2pClusterPcpHandlerTest,
 
 TEST_F(P2pClusterPcpHandlerTest,
        StartAdvertisingFailsWhenBleAcceptFailsAndL2capDisabled) {
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      false);
   env_.Start();
+  env_.SetBleL2capAvailable(false);
   Mediums mediums;
   EndpointChannelManager ecm;
   EndpointManager em(&ecm);
@@ -460,9 +460,6 @@ class P2pClusterPcpHandlerTestWithParam
         config_package_nearby::nearby_connections_feature::kEnableAwdl, true);
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kEnableDct, true);
-    NearbyFlags::GetInstance().OverrideBoolFlagValue(
-        config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-        true);
     NearbyFlags::GetInstance().OverrideBoolFlagValue(
         config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
         false);
@@ -554,6 +551,7 @@ TEST_P(P2pClusterPcpHandlerTestWithParam, CanAdvertiseWithBleL2capRefactor) {
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
       true);
   env_.Start();
+  env_.SetBleL2capAvailable(true);
   std::string endpoint_name{"endpoint_name"};
   Mediums mediums_a;
   EndpointChannelManager ecm_a;
@@ -1923,44 +1921,34 @@ INSTANTIATE_TEST_SUITE_P(ParametrisedPcpHandlerTest,
 
 TEST_F(P2pClusterPcpHandlerTest, BleConnect_L2cap_Refactor) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::kEnableBleL2cap, true);
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
       true);
 
-  RunCanConnectHelper({.ble = true});
+  RunCanConnectHelper({.ble = true}, /*enable_l2cap=*/true);
 }
 
 TEST_F(P2pClusterPcpHandlerTest, BleConnect_NoL2cap_Refactor) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      false);
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
       true);
 
-  RunCanConnectHelper({.ble = true});
+  RunCanConnectHelper({.ble = true}, /*enable_l2cap=*/false);
 }
 
 TEST_F(P2pClusterPcpHandlerTest, BleConnect_NoL2cap_NoRefactor) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      false);
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
       false);
 
-  RunCanConnectHelper({.ble = true});
+  RunCanConnectHelper({.ble = true}, /*enable_l2cap=*/false);
 }
 
 TEST_F(P2pClusterPcpHandlerTest, BleConnect_L2cap_NoRefactor) {
   NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      config_package_nearby::nearby_connections_feature::kEnableBleL2cap, true);
-  NearbyFlags::GetInstance().OverrideBoolFlagValue(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
       false);
 
-  RunCanConnectHelper({.ble = true});
+  RunCanConnectHelper({.ble = true}, /*enable_l2cap=*/true);
 }
 
 TEST_F(P2pClusterPcpHandlerTest,

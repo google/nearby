@@ -1850,8 +1850,7 @@ ConnectResult Ble::ConnectToEndpoint(ClientProxy& client,
   std::shared_ptr<CancellationFlag> cancellation_flag =
       client.GetCancellationFlag(endpoint.endpoint_id);
 
-  if (NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
+  if (IsL2capAvailable() &&
       peripheral.GetPsm() !=
           mediums::BleAdvertisementHeader::kDefaultPsmValue) {
     if (refactor_ble_l2cap) {

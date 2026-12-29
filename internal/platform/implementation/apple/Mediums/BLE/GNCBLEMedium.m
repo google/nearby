@@ -427,33 +427,31 @@ static NSError *AlreadyScanningError() {
       strongSelf->_gattDisconnectionHandlers[identifier] = disconnectionHandler;
       strongSelf->_gattConnectionCompletionHandlers[identifier] = completionHandler;
     }
-    if (GNCFeatureFlags.bleL2capEnabled) {
-      __weak GNCQueuedGATTConnectionAttempt *weakQueuedAttempt = queuedAttempt;
-      [strongSelf
-          scheduleTimeoutInMap:strongSelf->_gattConnectionTimeoutBlocks
-                 forPeripheral:remotePeripheral
-                       timeout:strongSelf->_peripheralConnectTimeout
-               timeoutCallback:^(NSError *error) {
-                 __strong __typeof__(self) innerSelf = weakSelf;
-                 if (!innerSelf) {
-                   return;
+    __weak GNCQueuedGATTConnectionAttempt *weakQueuedAttempt = queuedAttempt;
+    [strongSelf
+        scheduleTimeoutInMap:strongSelf->_gattConnectionTimeoutBlocks
+               forPeripheral:remotePeripheral
+                     timeout:strongSelf->_peripheralConnectTimeout
+             timeoutCallback:^(NSError *error) {
+               __strong __typeof__(self) innerSelf = weakSelf;
+               if (!innerSelf) {
+                 return;
+               }
+               GNCQueuedGATTConnectionAttempt *strongQueuedAttempt = weakQueuedAttempt;
+               if (strongQueuedAttempt &&
+                   innerSelf->_queuedGATTConnectionAttempts[identifier] == strongQueuedAttempt) {
+                 [innerSelf->_queuedGATTConnectionAttempts removeObjectForKey:identifier];
+                 if (!innerSelf->_l2capOpenAttempts[identifier]) {
+                   [innerSelf->_queuedConnectPeripherals removeObjectForKey:identifier];
                  }
-                 GNCQueuedGATTConnectionAttempt *strongQueuedAttempt = weakQueuedAttempt;
-                 if (strongQueuedAttempt &&
-                     innerSelf->_queuedGATTConnectionAttempts[identifier] == strongQueuedAttempt) {
-                   [innerSelf->_queuedGATTConnectionAttempts removeObjectForKey:identifier];
-                   if (!innerSelf->_l2capOpenAttempts[identifier]) {
-                     [innerSelf->_queuedConnectPeripherals removeObjectForKey:identifier];
-                   }
-                   completionHandler(nil, error);
-                   return;
-                 }
-                 [innerSelf->_gattConnectionCompletionHandlers removeObjectForKey:identifier];
-                 [innerSelf->_gattDisconnectionHandlers removeObjectForKey:identifier];
-                 [innerSelf cancelPeripheralConnectionIfUnused:remotePeripheral];
                  completionHandler(nil, error);
-               }];
-    }
+                 return;
+               }
+               [innerSelf->_gattConnectionCompletionHandlers removeObjectForKey:identifier];
+               [innerSelf->_gattDisconnectionHandlers removeObjectForKey:identifier];
+               [innerSelf cancelPeripheralConnectionIfUnused:remotePeripheral];
+               completionHandler(nil, error);
+             }];
     if (!queuedAttempt) {
       [strongSelf->_centralManager connectPeripheral:remotePeripheral options:@{}];
     }

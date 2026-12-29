@@ -629,9 +629,6 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 }
 
 - (void)testConnectToGATTServerTimeoutCancelsConnectionAndClearsHandler {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      true);
   GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
   fakeCentralManager.shouldPendConnectPeripheral = YES;
   GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
@@ -703,9 +700,6 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 }
 
 - (void)testConnectToGATTServerWithNilCompletionHandlerCancelsTimeoutOnConnect {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      true);
   GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
   GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
   GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
@@ -1041,9 +1035,6 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 }
 
 - (void)testDisconnectFailsPendingGATTAndL2CAPHandlersWithFallbackErrorAndClearsState {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      true);
   GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
   fakeCentralManager.shouldPendConnectPeripheral = YES;
   GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
@@ -1855,9 +1846,6 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 }
 
 - (void)testGATTConnectTimeoutClearsDisconnectionHandlerForSubsequentL2CAPSession {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      true);
   GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
   fakeCentralManager.shouldPendConnectPeripheral = YES;
   GNCFakePeripheralManager *fakePeripheralManager = [[GNCFakePeripheralManager alloc] init];
@@ -1918,9 +1906,6 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 }
 
 - (void)testAdapterPoweredOffAndResettingClearsCancelingStateAndFailsPendingAttempts {
-  nearby::NearbyFlags::GetInstance().OverrideBoolFlagValue(
-      nearby::connections::config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
-      true);
   for (NSNumber *unavailableState in @[ @(CBManagerStatePoweredOff), @(CBManagerStateResetting) ]) {
     GNCMediumAsyncCancelFakeCentralManager *fakeCentralManager =
         [[GNCMediumAsyncCancelFakeCentralManager alloc] init];

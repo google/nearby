@@ -171,6 +171,14 @@ class BleMedium : public api::ble::BleMedium {
       api::ble::BlePeripheral::UniqueId peripheral_id,
       CancellationFlag *cancellation_flag) override;
 
+  bool IsL2capSupported() const override {
+#if TARGET_OS_IOS
+    return true;
+#else
+    return false;
+#endif
+  }
+
   // Returns whether the hardware supports BOTH advertising extensions and extended scans.
   //
   // This is currently always false for all Apple hardware.

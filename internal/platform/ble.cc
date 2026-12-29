@@ -278,6 +278,10 @@ BleL2capSocket BleMedium::ConnectOverL2cap(
                               *id, cancellation_flag));
 }
 
+bool BleMedium::IsL2capSupported() const {
+  return IsValid() && impl_->IsL2capSupported();
+}
+
 bool BleMedium::IsExtendedAdvertisementsAvailable() {
   return IsValid() && impl_->IsExtendedAdvertisementsAvailable();
 }

@@ -241,6 +241,12 @@ class Ble final : public PcpMedium {
     return medium_.IsValid();
   }
 
+  // Returns true if the platform supports BLE L2CAP sockets.
+  bool IsL2capAvailable() const ABSL_LOCKS_EXCLUDED(mutex_) {
+    absl::MutexLock lock(mutex_);
+    return medium_.IsL2capSupported();
+  }
+
   // Returns true if the BLE device support extended advertisement.
   bool IsExtendedAdvertisementsAvailable() ABSL_LOCKS_EXCLUDED(mutex_) {
     absl::MutexLock lock(mutex_);

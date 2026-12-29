@@ -274,6 +274,8 @@ class BleMedium : public api::ble::BleMedium {
   bool WaitForPendingL2capConnection(absl::string_view service_id)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  bool IsL2capSupported() const override;
+
   bool IsExtendedAdvertisementsAvailable() override;
 
   BluetoothAdapter& GetAdapter() { return adapter_; }
