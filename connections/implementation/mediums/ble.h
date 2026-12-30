@@ -44,6 +44,7 @@
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/power_level.h"
 #include "connections/status.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/borrowable.h"
@@ -218,10 +219,23 @@ class Ble final : public PcpMedium {
 
   ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
       ClientProxy& client, const PcpAdvertisingParams& params,
-      IncomingConnectionCallback on_incoming) override
+      absl_nonnull IncomingConnectionCallback on_incoming) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   void StopPcpAdvertising(ClientProxy& client) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  bool IsListeningAllowed(
+      const v3::ConnectionListeningOptions& options) const override {
+    return options.enable_ble_listening;
+  }
+
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpListening(ClientProxy& client, const PcpListeningParams& params,
+                    absl_nonnull IncomingConnectionCallback on_incoming)
+      override ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpListening(ClientProxy& client) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,

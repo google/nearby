@@ -57,6 +57,7 @@
 #include "connections/power_level.h"
 #include "connections/status.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/interop/device.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/borrowable.h"
 #include "internal/platform/byte_array.h"
@@ -89,6 +90,71 @@ constexpr int kDummyServiceIdLength = 128;
 // Tell the thread annotation static analysis that `m` is already exclusively
 // locked. Used because the analysis is not interprocedural.
 void AssumeHeld(absl::Mutex& m) ABSL_ASSERT_EXCLUSIVE_LOCK(m) {}
+
+Ble::AcceptedConnectionCallback2 MakeBleAcceptedCallback2(
+    ClientProxy& client, NearbyDevice::Type device_type,
+    absl_nonnull std::shared_ptr<const IncomingConnectionCallback>
+        shared_on_incoming) {
+  return Ble::AcceptedConnectionCallback2{
+      [client_ptr = &client, device_type,
+       shared_on_incoming = std::move(shared_on_incoming)](
+          std::unique_ptr<mediums::BleSocket> socket,
+          const std::string& service_id) {
+        ByteArray remote_peripheral_info =
+            socket->GetRemotePeripheral().GetId();
+        std::unique_ptr<EndpointChannel> channel;
+        if (socket->GetMedium() ==
+            location::nearby::proto::connections::Medium::BLE) {
+          channel = std::make_unique<BleEndpointChannel>(
+              service_id, std::string(remote_peripheral_info),
+              std::move(socket));
+        } else {
+          channel = std::make_unique<BleL2capEndpointChannel>(
+              service_id, std::string(remote_peripheral_info),
+              std::move(socket));
+        }
+        (*shared_on_incoming)(client_ptr, std::move(remote_peripheral_info),
+                              std::move(channel),
+                              location::nearby::proto::connections::Medium::BLE,
+                              device_type);
+      }};
+}
+
+Ble::AcceptedConnectionCallback MakeBleAcceptedCallback(
+    ClientProxy& client, NearbyDevice::Type device_type,
+    absl_nonnull std::shared_ptr<const IncomingConnectionCallback>
+        shared_on_incoming) {
+  return Ble::AcceptedConnectionCallback{
+      [client_ptr = &client, device_type,
+       shared_on_incoming = std::move(shared_on_incoming)](
+          BleSocket socket, const std::string& service_id) {
+        ByteArray remote_peripheral_info = socket.GetRemotePeripheral().GetId();
+        auto channel = std::make_unique<BleEndpointChannel>(
+            service_id, std::string(remote_peripheral_info), socket);
+        (*shared_on_incoming)(client_ptr, std::move(remote_peripheral_info),
+                              std::move(channel),
+                              location::nearby::proto::connections::Medium::BLE,
+                              device_type);
+      }};
+}
+
+Ble::AcceptedL2capConnectionCallback MakeBleL2capAcceptedCallback(
+    ClientProxy& client, NearbyDevice::Type device_type,
+    absl_nonnull std::shared_ptr<const IncomingConnectionCallback>
+        shared_on_incoming) {
+  return Ble::AcceptedL2capConnectionCallback{
+      [client_ptr = &client, device_type,
+       shared_on_incoming = std::move(shared_on_incoming)](
+          BleL2capSocket socket, const std::string& service_id) {
+        ByteArray remote_peripheral_info = socket.GetRemotePeripheral().GetId();
+        auto channel = std::make_unique<BleL2capEndpointChannel>(
+            service_id, std::string(remote_peripheral_info), socket);
+        (*shared_on_incoming)(client_ptr, std::move(remote_peripheral_info),
+                              std::move(channel),
+                              location::nearby::proto::connections::Medium::BLE,
+                              device_type);
+      }};
+}
 
 }  // namespace
 
@@ -1841,45 +1907,16 @@ TxPowerLevel Ble::PowerLevelToTxPowerLevel(PowerLevel power_level) {
 
 ErrorOr<location::nearby::proto::connections::Medium> Ble::StartPcpAdvertising(
     ClientProxy& client, const PcpAdvertisingParams& params,
-    IncomingConnectionCallback on_incoming) {
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
   bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
       config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
   LOG(INFO) << "Ble::StartPcpAdvertising: service_id=" << params.service_id
             << " : start";
 
   auto shared_on_incoming =
-      on_incoming ? std::make_shared<const IncomingConnectionCallback>(
-                        std::move(on_incoming))
-                  : nullptr;
-
-  auto make_ble_callback2 = [&client, device_type = params.device_type,
-                             shared_on_incoming]() {
-    return AcceptedConnectionCallback2{
-        [client_ptr = &client, device_type, shared_on_incoming](
-            std::unique_ptr<mediums::BleSocket> socket,
-            const std::string& service_id) {
-          if (!shared_on_incoming) {
-            socket->Close();
-            return;
-          }
-          ByteArray remote_peripheral_info =
-              socket->GetRemotePeripheral().GetId();
-          std::unique_ptr<EndpointChannel> channel;
-          if (socket->GetMedium() ==
-              location::nearby::proto::connections::Medium::BLE) {
-            channel = std::make_unique<BleEndpointChannel>(
-                service_id, std::string(remote_peripheral_info),
-                std::move(socket));
-          } else {
-            channel = std::make_unique<BleL2capEndpointChannel>(
-                service_id, std::string(remote_peripheral_info),
-                std::move(socket));
-          }
-          (*shared_on_incoming)(
-              client_ptr, std::move(remote_peripheral_info), std::move(channel),
-              location::nearby::proto::connections::Medium::BLE, device_type);
-        }};
-  };
+      std::make_shared<const IncomingConnectionCallback>(
+          std::move(on_incoming));
 
   // If L2CAP is enabled, this will be overwritten by the actual result.
   ErrorOr<int> ble_l2cap_result{
@@ -1901,57 +1938,29 @@ ErrorOr<location::nearby::proto::connections::Medium> Ble::StartPcpAdvertising(
             config_package_nearby::nearby_connections_feature::
                 kEnableBleL2cap)) {
       if (refactor_ble_l2cap) {
-        ble_l2cap_result = StartAcceptingL2capConnections(params.service_id,
-                                                          make_ble_callback2());
+        ble_l2cap_result = StartAcceptingL2capConnections(
+            params.service_id,
+            MakeBleAcceptedCallback2(client, params.device_type,
+                                     shared_on_incoming));
       } else {
         ble_l2cap_result = StartAcceptingL2capConnections(
             params.service_id,
-            AcceptedL2capConnectionCallback{
-                [client_ptr = &client, device_type = params.device_type,
-                 shared_on_incoming](BleL2capSocket socket,
-                                     const std::string& service_id) {
-                  if (!shared_on_incoming) {
-                    socket.Close();
-                    return;
-                  }
-                  ByteArray remote_peripheral_info =
-                      socket.GetRemotePeripheral().GetId();
-                  auto channel = std::make_unique<BleL2capEndpointChannel>(
-                      service_id, std::string(remote_peripheral_info), socket);
-                  (*shared_on_incoming)(
-                      client_ptr, std::move(remote_peripheral_info),
-                      std::move(channel),
-                      location::nearby::proto::connections::Medium::BLE,
-                      device_type);
-                }});
+            MakeBleL2capAcceptedCallback(client, params.device_type,
+                                         shared_on_incoming));
       }
     }
 
     ErrorOr<bool> ble_result = false;
     if (refactor_ble_l2cap) {
-      ble_result =
-          StartAcceptingConnections(params.service_id, make_ble_callback2());
+      ble_result = StartAcceptingConnections(
+          params.service_id,
+          MakeBleAcceptedCallback2(client, params.device_type,
+                                   shared_on_incoming));
     } else {
       ble_result = StartAcceptingConnections(
           params.service_id,
-          AcceptedConnectionCallback{
-              [client_ptr = &client, device_type = params.device_type,
-               shared_on_incoming](BleSocket socket,
-                                   const std::string& service_id) {
-                if (!shared_on_incoming) {
-                  socket.Close();
-                  return;
-                }
-                ByteArray remote_peripheral_info =
-                    socket.GetRemotePeripheral().GetId();
-                auto channel = std::make_unique<BleEndpointChannel>(
-                    service_id, std::string(remote_peripheral_info), socket);
-                (*shared_on_incoming)(
-                    client_ptr, std::move(remote_peripheral_info),
-                    std::move(channel),
-                    location::nearby::proto::connections::Medium::BLE,
-                    device_type);
-              }});
+          MakeBleAcceptedCallback(client, params.device_type,
+                                  shared_on_incoming));
     }
     if (ble_result.has_error() && ble_l2cap_result.has_error()) {
       LOG(WARNING)
@@ -1995,10 +2004,6 @@ ErrorOr<location::nearby::proto::connections::Medium> Ble::StartPcpAdvertising(
               [client_ptr = &client, device_type = params.device_type,
                shared_on_incoming](const std::string& service_id,
                                    std::unique_ptr<EndpointChannel> channel) {
-                if (!shared_on_incoming) {
-                  channel->Close();
-                  return;
-                }
                 ByteArray remote_device_info{channel->GetName()};
                 (*shared_on_incoming)(
                     client_ptr, std::move(remote_device_info),
@@ -2116,6 +2121,100 @@ void Ble::StopPcpAdvertising(ClientProxy& client) {
   if (NearbyFlags::GetInstance().GetBoolFlag(
           config_package_nearby::nearby_connections_feature::kEnableBleL2cap)) {
     StopAcceptingL2capConnections(client.GetAdvertisingServiceId());
+  }
+}
+
+std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+Ble::StartPcpListening(ClientProxy& client, const PcpListeningParams& params,
+                       absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
+  bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
+  auto shared_on_incoming =
+      std::make_shared<const IncomingConnectionCallback>(
+          std::move(on_incoming));
+  NearbyDevice::Type device_type = params.options.listening_endpoint_type;
+
+  bool attempted = false;
+  bool any_accept_started = false;
+  OperationResultCode last_error = OperationResultCode::DETAIL_UNKNOWN;
+  if (NearbyFlags::GetInstance().GetBoolFlag(
+          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
+      !IsAcceptingL2capConnections(params.service_id)) {
+    attempted = true;
+    ErrorOr<int> l2cap_result =
+        refactor_ble_l2cap
+            ? StartAcceptingL2capConnections(
+                  params.service_id,
+                  MakeBleAcceptedCallback2(client, device_type,
+                                           shared_on_incoming))
+            : StartAcceptingL2capConnections(
+                  params.service_id,
+                  MakeBleL2capAcceptedCallback(client, device_type,
+                                               shared_on_incoming));
+    if (l2cap_result.has_error()) {
+      LOG(WARNING) << "Failed to start listening for incoming L2CAP "
+                      "connections on ble";
+      last_error = l2cap_result.error().operation_result_code().value_or(
+          OperationResultCode::DETAIL_UNKNOWN);
+    } else {
+      any_accept_started = true;
+    }
+  }
+
+  if (!IsAcceptingConnections(params.service_id)) {
+    attempted = true;
+    ErrorOr<bool> ble_result =
+        refactor_ble_l2cap
+            ? StartAcceptingConnections(
+                  params.service_id,
+                  MakeBleAcceptedCallback2(client, device_type,
+                                           shared_on_incoming))
+            : StartAcceptingConnections(
+                  params.service_id,
+                  MakeBleAcceptedCallback(client, device_type,
+                                          shared_on_incoming));
+    if (ble_result.has_error()) {
+      LOG(WARNING) << "Failed to start listening for incoming connections on "
+                   << (refactor_ble_l2cap ? "ble_v2" : "ble");
+      last_error = ble_result.error().operation_result_code().value_or(
+          OperationResultCode::DETAIL_UNKNOWN);
+    } else {
+      any_accept_started = true;
+    }
+  }
+
+  if (!attempted) {
+    return std::nullopt;
+  }
+  if (!any_accept_started) {
+    // If one BLE transport (GATT or L2CAP) is already accepting connections,
+    // treat a failed attempt on the other transport as a no-op skip rather than
+    // reporting a fatal BLE listening error.
+    if (IsAcceptingConnections(params.service_id) ||
+        IsAcceptingL2capConnections(params.service_id)) {
+      return std::nullopt;
+    }
+    return ErrorOr<location::nearby::proto::connections::Medium>{
+        Error(last_error)};
+  }
+  return ErrorOr<location::nearby::proto::connections::Medium>{
+      location::nearby::proto::connections::Medium::BLE};
+}
+
+void Ble::StopPcpListening(ClientProxy& client) {
+  const std::string service_id =
+      client.GetListeningForIncomingConnectionsServiceId();
+  if (IsAcceptingConnections(service_id)) {
+    if (!StopAcceptingConnections(service_id)) {
+      LOG(WARNING) << "Unable to stop ble medium from accepting connections.";
+    }
+  }
+  if (IsAcceptingL2capConnections(service_id)) {
+    if (!StopAcceptingL2capConnections(service_id)) {
+      LOG(WARNING)
+          << "Unable to stop ble medium from accepting L2CAP connections.";
+    }
   }
 }
 

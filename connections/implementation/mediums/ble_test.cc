@@ -47,6 +47,7 @@
 #include "connections/power_level.h"
 #include "connections/status.h"
 #include "connections/strategy.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/interop/device.h"
 #include "internal/platform/ble.h"
@@ -2964,6 +2965,219 @@ TEST_F(BleTest, StartPcpAdvertisingFailsWithInvalidAdvertisement) {
       result,
       HasErrorResultCode(
           OperationResultCode::NEARBY_BLE_ADVERTISE_TO_BYTES_FAILURE));
+  EXPECT_FALSE(ble.IsAcceptingConnections(service_id));
+}
+
+TEST_F(BleTest, IsListeningAllowedMatchesOptions) {
+  BluetoothRadio radio;
+  Ble ble(radio);
+  v3::ConnectionListeningOptions options;
+  options.enable_ble_listening = true;
+  EXPECT_TRUE(ble.IsListeningAllowed(options));
+  options.enable_ble_listening = false;
+  EXPECT_FALSE(ble.IsListeningAllowed(options));
+}
+
+TEST_P(BlePcpAdvertisingTest, StartAndStopPcpListening) {
+  const BlePcpAdvertisingTestParams test_params = GetParam();
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableBleL2cap,
+      test_params.enable_ble_l2cap);
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap,
+      test_params.refactor_ble_l2cap);
+  env_.Start();
+  if (test_params.enable_ble_l2cap) {
+    env_.SetBleL2capAvailable(true);
+  }
+  ClientProxy server_client;
+  ClientProxy connecting_client;
+  absl::Notification incoming_latch;
+  ClientProxy* accepted_client = nullptr;
+  std::unique_ptr<EndpointChannel> accepted_channel;
+  location::nearby::proto::connections::Medium accepted_medium =
+      location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM;
+  NearbyDevice::Type accepted_device_type = NearbyDevice::Type::kUnknownDevice;
+  absl::Notification discovered_latch;
+  std::optional<BlePeripheral> discovered_peripheral;
+
+  BluetoothRadio radio_server;
+  BluetoothRadio radio_client;
+  Ble ble_server(radio_server);
+  Ble ble_client(radio_client);
+  absl::Cleanup cleanup = [&accepted_channel, this] {
+    if (accepted_channel != nullptr) {
+      accepted_channel->Close();
+    }
+    env_.Stop();
+  };
+  ASSERT_TRUE(radio_server.Enable());
+  ASSERT_TRUE(radio_client.Enable());
+  std::string service_id(kServiceIDA);
+  v3::ConnectionListeningOptions options;
+  options.enable_ble_listening = true;
+  options.listening_endpoint_type = NearbyDevice::Type::kPresenceDevice;
+  server_client.StartedListeningForIncomingConnections(
+      service_id, Strategy::kP2pCluster, {}, options);
+
+  PcpListeningParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .options = options,
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+      start_result = ble_server.StartPcpListening(
+          server_client, params,
+          [&accepted_client, &accepted_channel, &accepted_medium,
+           &accepted_device_type, &incoming_latch](
+              ClientProxy* client, ByteArray,
+              std::unique_ptr<EndpointChannel> channel,
+              location::nearby::proto::connections::Medium medium,
+              NearbyDevice::Type device_type) {
+            accepted_client = client;
+            accepted_channel = std::move(channel);
+            accepted_medium = medium;
+            accepted_device_type = device_type;
+            if (!incoming_latch.HasBeenNotified()) {
+              incoming_latch.Notify();
+            }
+          });
+  ASSERT_TRUE(start_result.has_value());
+  ASSERT_TRUE(start_result->has_value());
+  EXPECT_EQ(start_result->value(),
+            location::nearby::proto::connections::Medium::BLE);
+  EXPECT_TRUE(ble_server.IsAcceptingConnections(service_id));
+  EXPECT_EQ(ble_server.IsAcceptingL2capConnections(service_id),
+            test_params.enable_ble_l2cap);
+
+  // Duplicate start while already accepting returns nullopt.
+  EXPECT_EQ(ble_server.StartPcpListening(
+                server_client, params,
+                [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+                   location::nearby::proto::connections::Medium,
+                   NearbyDevice::Type) {}),
+            std::nullopt);
+
+  // Advertise so ble_client can discover the server peripheral and connect.
+  ByteArray advertisement_bytes =
+      ByteArray::FromStringView(kAdvertisementString);
+  ASSERT_TRUE(ble_server
+                  .StartAdvertising(service_id, PowerLevel::kHighPower,
+                                    Ble::AdvertisingType::kRegular,
+                                    advertisement_bytes)
+                  .has_value());
+  ASSERT_TRUE(
+      ble_client
+          .StartScanning(
+              service_id, Pcp::kP2pCluster, PowerLevel::kHighPower,
+              /*include_dct_advertisement=*/false,
+              {
+                  .peripheral_discovered_cb =
+                      [&discovered_peripheral, &discovered_latch](
+                          BlePeripheral peripheral, const std::string&,
+                          const ByteArray&, bool) {
+                        discovered_peripheral = peripheral;
+                        if (!discovered_latch.HasBeenNotified()) {
+                          discovered_latch.Notify();
+                        }
+                      },
+              })
+          .has_value());
+  ASSERT_TRUE(discovered_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_TRUE(discovered_peripheral.has_value());
+
+  connecting_client.AddCancellationFlag("ABCD");
+  DiscoveredEndpoint endpoint(
+      "ABCD", ByteArray("endpoint_info"), service_id,
+      location::nearby::proto::connections::Medium::BLE,
+      WebRtcState::kConnectable,
+      BleEndpointInfo{.ble_peripheral = *discovered_peripheral});
+  ConnectResult connect_result =
+      ble_client.ConnectToEndpoint(connecting_client, endpoint);
+  EXPECT_EQ(connect_result.status, Status{Status::kSuccess});
+  ASSERT_NE(connect_result.endpoint_channel, nullptr);
+
+  ASSERT_TRUE(incoming_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(accepted_client, &server_client);
+  ASSERT_NE(accepted_channel, nullptr);
+  EXPECT_EQ(accepted_medium,
+            location::nearby::proto::connections::Medium::BLE);
+  EXPECT_EQ(accepted_device_type, NearbyDevice::Type::kPresenceDevice);
+  EXPECT_EQ(
+      accepted_channel->GetMedium(),
+      test_params.enable_ble_l2cap
+          ? location::nearby::proto::connections::Medium::BLE_L2CAP
+          : location::nearby::proto::connections::Medium::BLE);
+
+  connect_result.endpoint_channel->Close();
+  accepted_channel->Close();
+  EXPECT_TRUE(ble_client.StopScanning(service_id));
+  EXPECT_TRUE(ble_server.StopAdvertising(service_id));
+  ble_server.StopPcpListening(server_client);
+  EXPECT_FALSE(ble_server.IsAcceptingConnections(service_id));
+  EXPECT_FALSE(ble_server.IsAcceptingL2capConnections(service_id));
+}
+
+TEST_F(BleTest, StartPcpListeningReturnsErrorWithEmptyServiceId) {
+  env_.Start();
+  BluetoothRadio radio;
+  ASSERT_TRUE(radio.Enable());
+  Ble ble(radio);
+  ClientProxy client;
+  PcpListeningParams params{
+      .service_id = "",
+      .local_endpoint_id = "ABCD",
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>> result =
+      ble.StartPcpListening(
+          client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->has_error());
+  EXPECT_EQ(result->error().operation_result_code(),
+            OperationResultCode::CLIENT_BLE_DUPLICATE_DISCOVERING);
+  EXPECT_FALSE(ble.IsAcceptingConnections(""));
+  EXPECT_FALSE(ble.IsAcceptingL2capConnections(""));
+}
+
+TEST_F(BleTest, StartPcpListeningDuplicateReturnsNulloptWhenL2capUnavailable) {
+  NearbyFlags::GetInstance().OverrideBoolFlagValue(
+      config_package_nearby::nearby_connections_feature::kEnableBleL2cap, true);
+  env_.Start();
+  env_.SetBleL2capAvailable(false);
+  ClientProxy server_client;
+  BluetoothRadio radio;
+  ASSERT_TRUE(radio.Enable());
+  Ble ble(radio);
+  absl::Cleanup cleanup = [this] { env_.Stop(); };
+  std::string service_id(kServiceIDA);
+  server_client.StartedListeningForIncomingConnections(
+      service_id, Strategy::kP2pCluster, {}, {});
+
+  PcpListeningParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+  };
+  auto noop_cb = [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+                    location::nearby::proto::connections::Medium,
+                    NearbyDevice::Type) {};
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+      first_result = ble.StartPcpListening(server_client, params, noop_cb);
+  ASSERT_TRUE(first_result.has_value());
+  ASSERT_TRUE(first_result->has_value());
+  EXPECT_EQ(first_result->value(),
+            location::nearby::proto::connections::Medium::BLE);
+  EXPECT_TRUE(ble.IsAcceptingConnections(service_id));
+  EXPECT_FALSE(ble.IsAcceptingL2capConnections(service_id));
+
+  // Second call retries L2CAP (which still fails) while GATT is already
+  // accepting, and must return std::nullopt rather than an Error.
+  EXPECT_EQ(ble.StartPcpListening(server_client, params, noop_cb),
+            std::nullopt);
+
+  ble.StopPcpListening(server_client);
   EXPECT_FALSE(ble.IsAcceptingConnections(service_id));
 }
 
