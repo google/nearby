@@ -15,9 +15,13 @@
 #ifndef THIRD_PARTY_NEARBY_CONNECTIONS_IMPLEMENTATION_PCP_MEDIUM_H_
 #define THIRD_PARTY_NEARBY_CONNECTIONS_IMPLEMENTATION_PCP_MEDIUM_H_
 
+#include <optional>
+
+#include "absl/base/nullability.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/status.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/platform/expected.h"
 #include "proto/connections_enums.pb.h"
 
@@ -49,7 +53,7 @@ class PcpMedium {
   // or Error(OperationResultCode) on failure.
   virtual ErrorOr<location::nearby::proto::connections::Medium>
   StartPcpAdvertising(ClientProxy& client, const PcpAdvertisingParams& params,
-                      IncomingConnectionCallback on_incoming) {
+                      absl_nonnull IncomingConnectionCallback on_incoming) {
     return {Error(location::nearby::proto::connections::OperationResultCode::
                       DETAIL_UNKNOWN)};
   }
@@ -59,6 +63,30 @@ class PcpMedium {
   // `client.StartedAdvertising(...)` was called for the active advertising
   // service ID before invoking this method.
   virtual void StopPcpAdvertising(ClientProxy& client) {}
+
+  // Returns whether listening for incoming connections is enabled for this
+  // medium in `options`.
+  virtual bool IsListeningAllowed(
+      const v3::ConnectionListeningOptions& options) const {
+    return false;
+  }
+
+  // Starts listening for incoming connections on this medium for `client`.
+  // `client` must remain alive until StopPcpListening() completes (or
+  // listening fails). Returns std::nullopt if this medium is already accepting
+  // connections or does not participate in listening, GetMedium() on success,
+  // or Error(OperationResultCode) on failure.
+  virtual std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpListening(ClientProxy& client, const PcpListeningParams& params,
+                    absl_nonnull IncomingConnectionCallback on_incoming) {
+    return std::nullopt;
+  }
+
+  // Stops listening for incoming connections for the service ID returned by
+  // `client.GetListeningForIncomingConnectionsServiceId()`. Callers must ensure
+  // `client.StartedListeningForIncomingConnections(...)` was called for the
+  // active listening service ID before invoking this method.
+  virtual void StopPcpListening(ClientProxy& client) {}
 
   // Establishes an outgoing connection to `endpoint` on behalf of `client`.
   //

@@ -74,6 +74,7 @@ cc_library(
         "//internal/platform:cancellation_flag",
         "//internal/platform/implementation:comm",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/base:nullability",
     ],
 )
 

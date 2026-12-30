@@ -35,6 +35,7 @@ cc_library(
         ":endpoint_channel",
         ":types",
         "//connections:core_types",
+        "//connections/v3:v3_types",
         "//internal/interop:device",
         "//internal/platform:base",
         "//internal/platform:comm",
@@ -52,8 +53,10 @@ cc_library(
         ":client_proxy",
         ":pcp_medium_types",
         "//connections:core_types",
+        "//connections/v3:v3_types",
         "//internal/platform:base",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/base:nullability",
     ],
 )
 

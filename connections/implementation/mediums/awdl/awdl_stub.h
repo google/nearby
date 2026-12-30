@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
@@ -92,7 +93,7 @@ class AwdlStub : public AwdlInterface {
 
   ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
       ClientProxy& client, const PcpAdvertisingParams& params,
-      IncomingConnectionCallback on_incoming) override {
+      absl_nonnull IncomingConnectionCallback on_incoming) override {
     return {Error(location::nearby::proto::connections::OperationResultCode::
                       MEDIUM_UNAVAILABLE_AWDL_NOT_AVAILABLE)};
   }

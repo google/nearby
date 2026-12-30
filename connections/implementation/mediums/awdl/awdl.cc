@@ -21,6 +21,7 @@
 #include <utility>
 #include <variant>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -440,7 +441,8 @@ bool Awdl::IsPcpEnabled() const {
 
 ErrorOr<location::nearby::proto::connections::Medium> Awdl::StartPcpAdvertising(
     ClientProxy& client, const PcpAdvertisingParams& params,
-    IncomingConnectionCallback on_incoming) {
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
   LOG(INFO) << "Awdl::StartPcpAdvertising: service=" << params.service_id
             << ": start";
   if (!IsAcceptingConnections(params.service_id)) {
@@ -450,10 +452,6 @@ ErrorOr<location::nearby::proto::connections::Medium> Awdl::StartPcpAdvertising(
          on_incoming = std::move(on_incoming)](
             const std::string& service_id,
             std::unique_ptr<EndpointChannel> channel) {
-          if (!on_incoming) {
-            channel->Close();
-            return;
-          }
           ByteArray remote_service_name_byte{channel->GetName()};
           on_incoming(client_ptr, std::move(remote_service_name_byte),
                       std::move(channel),

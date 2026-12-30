@@ -31,6 +31,7 @@
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/webrtc_state.h"
 #include "connections/status.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/interop/device.h"
 #include "internal/platform/ble.h"
 #include "internal/platform/bluetooth_adapter.h"
@@ -144,6 +145,14 @@ struct PcpAdvertisingParams {
   AdvertisingOptions advertising_options{};
   WebRtcState web_rtc_state = WebRtcState::kUnconnectable;
   NearbyDevice::Type device_type = NearbyDevice::Type::kConnectionsDevice;
+};
+
+// Parameters for starting PCP-level listening for incoming connections on a
+// medium.
+struct PcpListeningParams {
+  std::string service_id;
+  std::string local_endpoint_id;
+  v3::ConnectionListeningOptions options{};
 };
 
 }  // namespace nearby::connections

@@ -21,6 +21,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -108,7 +109,7 @@ class Awdl : public AwdlInterface {
 
   ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
       ClientProxy& client, const PcpAdvertisingParams& params,
-      IncomingConnectionCallback on_incoming) override
+      absl_nonnull IncomingConnectionCallback on_incoming) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   void StopPcpAdvertising(ClientProxy& client) override
