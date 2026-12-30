@@ -44,15 +44,6 @@ constexpr auto kEnableMediumWebRtc =
 // Enable/disable WifiLan medium in Nearby Share
 constexpr auto kEnableMediumWifiLan =
     flags::Flag<bool>(kConfigPackage, "45418906", true);
-// Enable/disable retry/resume transfer for partial files.
-constexpr auto kEnableRetryResumeTransfer =
-    flags::Flag<bool>(kConfigPackage, "45411589", false);
-// Enable/disable sending desktop events
-constexpr auto kEnableSendingDesktopEvents =
-    flags::Flag<bool>(kConfigPackage, "45459748", false);
-// Enable/disable auto-update on settings page
-constexpr auto kShowAutoUpdateSetting =
-    flags::Flag<bool>(kConfigPackage, "45409033", false);
 // The default time in milliseconds a cached entry can be in LOST state.
 constexpr auto kDiscoveryCacheLostExpiryMs =
     flags::Flag<int64_t>(kConfigPackage, "45658774", 15000);
@@ -84,9 +75,6 @@ constexpr auto kEnableBetaLabel =
 // Enable the info banner to display duplicate Quick Share apps.
 constexpr auto kEnableConflictBanner =
     flags::Flag<bool>(kConfigPackage, "45661130", true);
-// When true, enables use of Flutter hooks.
-constexpr auto kEnableFlutterHooks =
-    flags::Flag<bool>(kConfigPackage, "45720206", false);
 // When true, enables notifications implemented in native code.
 constexpr auto kEnableNativeNotifications =
     flags::Flag<bool>(kConfigPackage, "45743135", false);
@@ -97,15 +85,11 @@ inline absl::btree_map<int, const flags::Flag<bool>&> GetBoolFlags() {
       {45409184, kEnableCertificatesDump},
       {45418905, kEnableMediumWebRtc},
       {45418906, kEnableMediumWifiLan},
-      {45411589, kEnableRetryResumeTransfer},
-      {45459748, kEnableSendingDesktopEvents},
-      {45409033, kShowAutoUpdateSetting},
       {45673628, kEnableWifiHotspotForHpRealtekDevices},
       {45683539, kUseAlternateServiceUuidForDiscovery},
       {45776229, kEnableBackup},
       {45662570, kEnableBetaLabel},
       {45661130, kEnableConflictBanner},
-      {45720206, kEnableFlutterHooks},
       {45743135, kEnableNativeNotifications},
   };
 }
