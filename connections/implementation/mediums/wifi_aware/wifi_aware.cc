@@ -15,10 +15,12 @@
 #include "connections/implementation/mediums/wifi_aware/wifi_aware.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -34,6 +36,7 @@
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
 #include "internal/flags/nearby_flags.h"
+#include "internal/interop/device.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -45,6 +48,24 @@
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
+namespace {
+
+WifiAwareInterface::AcceptedConnectionCallback MakeAcceptedConnectionCallback(
+    ClientProxy& client, NearbyDevice::Type device_type,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  return [client_ptr = &client, device_type,
+          on_incoming = std::move(on_incoming)](
+             const std::string& service_id,
+             std::unique_ptr<EndpointChannel> channel) {
+    ByteArray remote_service_name_byte{channel->GetName()};
+    on_incoming(client_ptr, std::move(remote_service_name_byte),
+                std::move(channel),
+                location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
+                device_type);
+  };
+}
+
+}  // namespace
 
 std::string WifiAware::GenerateServiceName(absl::string_view service_id) {
   return Utils::GenerateWifiAwareServiceName(service_id);
@@ -336,9 +357,10 @@ bool WifiAware::IsPcpEnabled() const {
 }
 
 ErrorOr<location::nearby::proto::connections::Medium>
-WifiAware::StartPcpAdvertising(ClientProxy& client,
-                               const PcpAdvertisingParams& params,
-                               IncomingConnectionCallback on_incoming) {
+WifiAware::StartPcpAdvertising(
+    ClientProxy& client, const PcpAdvertisingParams& params,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
   LOG(INFO) << "WifiAware::StartPcpAdvertising: service=" << params.service_id
             << ": start";
   const ByteArray service_id_hash = Utils::Sha256Hash(
@@ -381,22 +403,8 @@ WifiAware::StartPcpAdvertising(ClientProxy& client,
   ErrorOr<bool> wifi_aware_result = StartAdvertising(
       params.service_id, /*channel_name=*/params.local_endpoint_id,
       wifi_aware_service_info,
-      [client_ptr = &client, device_type = params.device_type,
-       on_incoming = std::move(on_incoming)](
-          const std::string& service_id,
-          std::unique_ptr<EndpointChannel> channel) {
-        if (!on_incoming) {
-          if (channel != nullptr) {
-            channel->Close();
-          }
-          return;
-        }
-        ByteArray remote_service_name_byte{channel->GetName()};
-        on_incoming(client_ptr, std::move(remote_service_name_byte),
-                    std::move(channel),
-                    location::nearby::proto::connections::Medium::WIFI_AWARE_R4,
-                    device_type);
-      });
+      MakeAcceptedConnectionCallback(client, params.device_type,
+                                     std::move(on_incoming)));
   if (wifi_aware_result.has_error()) {
     LOG(WARNING) << "In WifiAware::StartPcpAdvertising("
                  << absl::BytesToHexString(
@@ -424,6 +432,44 @@ void WifiAware::StopPcpAdvertising(ClientProxy& client) {
   }
   StopAdvertising(client.GetAdvertisingServiceId());
   StopAcceptingConnections(client.GetAdvertisingServiceId());
+}
+
+std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+WifiAware::StartPcpListening(
+    ClientProxy& client, const PcpListeningParams& params,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
+  if (IsAcceptingConnections(params.service_id)) {
+    return std::nullopt;
+  }
+  ErrorOr<bool> wifi_aware_result = StartAcceptingConnections(
+      params.service_id, /*channel_name=*/params.local_endpoint_id,
+      MakeAcceptedConnectionCallback(client,
+                                     params.options.listening_endpoint_type,
+                                     std::move(on_incoming)));
+  if (wifi_aware_result.has_error()) {
+    location::nearby::proto::connections::OperationResultCode result_code =
+        wifi_aware_result.error().operation_result_code().value_or(
+            location::nearby::proto::connections::OperationResultCode::
+                DETAIL_UNKNOWN);
+    LOG(WARNING) << "Failed to start listening for incoming connections on "
+                    "wifi_aware for service_id="
+                 << params.service_id << ", result_code=" << result_code;
+    return ErrorOr<location::nearby::proto::connections::Medium>{
+        Error(result_code)};
+  }
+  return ErrorOr<location::nearby::proto::connections::Medium>{
+      location::nearby::proto::connections::Medium::WIFI_AWARE_R4};
+}
+
+void WifiAware::StopPcpListening(ClientProxy& client) {
+  const std::string service_id =
+      client.GetListeningForIncomingConnectionsServiceId();
+  if (IsAcceptingConnections(service_id)) {
+    if (!StopAcceptingConnections(service_id)) {
+      LOG(WARNING) << "Unable to stop wifi aware from accepting connections.";
+    }
+  }
 }
 
 ConnectResult WifiAware::ConnectToEndpoint(ClientProxy& client,

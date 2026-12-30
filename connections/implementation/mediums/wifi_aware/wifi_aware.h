@@ -16,8 +16,10 @@
 #define CORE_INTERNAL_MEDIUMS_WIFI_AWARE_WIFI_AWARE_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -29,6 +31,7 @@
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -132,10 +135,23 @@ class WifiAware : public WifiAwareInterface {
 
   ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
       ClientProxy& client, const PcpAdvertisingParams& params,
-      IncomingConnectionCallback on_incoming) override
+      absl_nonnull IncomingConnectionCallback on_incoming) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   void StopPcpAdvertising(ClientProxy& client) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  bool IsListeningAllowed(
+      const v3::ConnectionListeningOptions& options) const override {
+    return options.enable_wifi_aware_listening;
+  }
+
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpListening(ClientProxy& client, const PcpListeningParams& params,
+                    absl_nonnull IncomingConnectionCallback on_incoming)
+      override ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpListening(ClientProxy& client) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,

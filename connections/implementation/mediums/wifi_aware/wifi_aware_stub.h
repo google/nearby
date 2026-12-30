@@ -16,8 +16,10 @@
 #define CORE_INTERNAL_MEDIUMS_WIFI_AWARE_WIFI_AWARE_STUB_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
@@ -25,6 +27,7 @@
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/status.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/expected.h"
@@ -102,12 +105,28 @@ class WifiAwareStub : public WifiAwareInterface {
 
   ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
       ClientProxy& client, const PcpAdvertisingParams& params,
-      IncomingConnectionCallback on_incoming) override {
+      absl_nonnull IncomingConnectionCallback on_incoming) override {
     return {Error(location::nearby::proto::connections::OperationResultCode::
                       MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE)};
   }
 
   void StopPcpAdvertising(ClientProxy& client) override {}
+
+  bool IsListeningAllowed(
+      const v3::ConnectionListeningOptions& options) const override {
+    return false;
+  }
+
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpListening(ClientProxy& client, const PcpListeningParams& params,
+                    absl_nonnull IncomingConnectionCallback on_incoming)
+      override {
+    return ErrorOr<location::nearby::proto::connections::Medium>{
+        Error(location::nearby::proto::connections::OperationResultCode::
+                  MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE)};
+  }
+
+  void StopPcpListening(ClientProxy& client) override {}
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,
                                   DiscoveredEndpoint& endpoint) override {

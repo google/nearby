@@ -27,7 +27,21 @@ cc_library(
     deps = select({
         "@platforms//os:windows": [":wifi_aware_stub"],
         "//conditions:default": [":wifi_aware_internal"],
-    }),
+    }) + [
+        # Direct deps of wifi_aware_interface.h are required by build_cleaner
+        # and layering_check because it is listed in textual_hdrs.
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/strings:string_view",
+        "//connections:core_types",
+        "//connections/implementation:bwu_handler",
+        "//connections/implementation:endpoint_channel",
+        "//connections/implementation:pcp_medium",
+        "//internal/platform:base",
+        "//internal/platform:cancellation_flag",
+        "//internal/platform:comm",
+        "//internal/platform/implementation:comm",
+        "//proto:connections_enums_cc_proto",
+    ],
 )
 
 cc_library(
@@ -61,10 +75,12 @@ cc_library(
         "//connections/implementation:client_proxy",
         "//connections/implementation:endpoint_channel",
         "//connections/implementation:pcp_medium_types",
+        "//connections/v3:v3_types",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform/implementation:comm",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/strings:string_view",
     ],
 )
@@ -93,7 +109,9 @@ cc_library(
         "//connections/implementation:wifi_lan_service_info",
         "//connections/implementation/flags:connections_flags",
         "//connections/implementation/mediums:utils",
+        "//connections/v3:v3_types",
         "//internal/flags:nearby_flags",
+        "//internal/interop:device",
         "//internal/platform:base",
         "//internal/platform:cancellation_flag",
         "//internal/platform:comm",
@@ -102,6 +120,7 @@ cc_library(
         "//internal/platform/implementation:comm",
         "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/functional:any_invocable",
@@ -128,12 +147,14 @@ cc_test(
         "//connections/implementation/analytics",
         "//connections/implementation/flags:connections_flags",
         "//connections/implementation/mediums:utils",
+        "//connections/v3:v3_types",
         "//internal/flags:nearby_flags",
         "//internal/interop:device",
         "//internal/platform:base",
         "//internal/platform/implementation/g3",  # build_cleaner: keep
         "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/time",
         "@com_github_protobuf_matchers//protobuf-matchers",

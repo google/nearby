@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "protobuf-matchers/protocol-buffer-matchers.h"
 #include "gtest/gtest.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "connections/implementation/analytics/analytics_recorder.h"
@@ -38,6 +40,7 @@
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
 #include "connections/strategy.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/flags/nearby_flags.h"
 #include "internal/interop/device.h"
 #include "internal/platform/byte_array.h"
@@ -52,6 +55,7 @@ namespace {
 
 using ::testing::ElementsAre;
 using ::testing::EndsWith;
+using ::testing::IsEmpty;
 using ::testing::MatchesRegex;
 using ::testing::Not;
 
@@ -278,8 +282,30 @@ class StubbedWifiAware : public WifiAware {
   }
 
   bool StopAcceptingConnections(const std::string& service_id) override {
+    accepting_service_ids_.erase(service_id);
     stopped_accepting_service_ids_.push_back(service_id);
     return true;
+  }
+
+  ErrorOr<bool> StartAcceptingConnections(
+      const std::string& service_id, absl::string_view channel_name,
+      AcceptedConnectionCallback callback) override {
+    if (start_accepting_error_.has_value()) {
+      return {*start_accepting_error_};
+    }
+    accepting_service_ids_.insert(service_id);
+    started_service_id_ = service_id;
+    started_channel_name_ = std::string(channel_name);
+    accepted_callback_ = std::move(callback);
+    return {true};
+  }
+
+  void set_start_accepting_error(std::optional<Error> error) {
+    start_accepting_error_ = error;
+  }
+
+  bool IsAcceptingConnections(const std::string& service_id) override {
+    return accepting_service_ids_.contains(service_id);
   }
 
   const std::string& started_service_id() const { return started_service_id_; }
@@ -304,6 +330,8 @@ class StubbedWifiAware : public WifiAware {
   AcceptedConnectionCallback accepted_callback_;
   std::vector<std::string> stopped_advertising_service_ids_;
   std::vector<std::string> stopped_accepting_service_ids_;
+  absl::flat_hash_set<std::string> accepting_service_ids_;
+  std::optional<Error> start_accepting_error_;
 };
 
 TEST(WifiAwareTest, StartPcpAdvertisingSuccessForwardsIncomingConnection) {
@@ -397,6 +425,163 @@ TEST(WifiAwareTest, StopPcpAdvertisingRespectsEnableWifiAwareFlag) {
               ElementsAre(kServiceId));
   EXPECT_THAT(wifi_aware.stopped_accepting_service_ids(),
               ElementsAre(kServiceId));
+}
+
+TEST(WifiAwareTest, IsListeningAllowedMatchesOptions) {
+  StubbedWifiAware wifi_aware;
+  v3::ConnectionListeningOptions options;
+  options.enable_wifi_aware_listening = true;
+  EXPECT_TRUE(wifi_aware.IsListeningAllowed(options));
+  options.enable_wifi_aware_listening = false;
+  EXPECT_FALSE(wifi_aware.IsListeningAllowed(options));
+}
+
+TEST(WifiAwareTest, StartAndStopPcpListeningForwardsIncomingConnection) {
+  StubbedWifiAware wifi_aware;
+  ClientProxy client;
+  v3::ConnectionListeningOptions options;
+  options.enable_wifi_aware_listening = true;
+  options.listening_endpoint_type = NearbyDevice::Type::kPresenceDevice;
+  client.StartedListeningForIncomingConnections(
+      kServiceId, Strategy::kP2pCluster, {}, options);
+
+  PcpListeningParams params{
+      .service_id = kServiceId,
+      .local_endpoint_id = "ABCD",
+      .options = options,
+  };
+
+  ClientProxy* received_client = nullptr;
+  ByteArray received_endpoint_info;
+  std::unique_ptr<EndpointChannel> received_channel;
+  location::nearby::proto::connections::Medium received_medium =
+      location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM;
+  NearbyDevice::Type received_device_type = NearbyDevice::Type::kUnknownDevice;
+
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>> result =
+      wifi_aware.StartPcpListening(
+          client, params,
+          [&](ClientProxy* cb_client, ByteArray remote_endpoint_info,
+              std::unique_ptr<EndpointChannel> channel,
+              location::nearby::proto::connections::Medium medium,
+              NearbyDevice::Type device_type) {
+            received_client = cb_client;
+            received_endpoint_info = std::move(remote_endpoint_info);
+            received_channel = std::move(channel);
+            received_medium = medium;
+            received_device_type = device_type;
+          });
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->has_value());
+  EXPECT_EQ(result->value(),
+            location::nearby::proto::connections::Medium::WIFI_AWARE_R4);
+  EXPECT_EQ(wifi_aware.started_service_id(), kServiceId);
+  EXPECT_EQ(wifi_aware.started_channel_name(), "ABCD");
+  ASSERT_TRUE(wifi_aware.accepted_callback());
+
+  // Duplicate start while already accepting returns nullopt.
+  EXPECT_EQ(wifi_aware.StartPcpListening(
+                client, params,
+                [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+                   location::nearby::proto::connections::Medium,
+                   NearbyDevice::Type) {}),
+            std::nullopt);
+
+  wifi_aware.accepted_callback()(kServiceId,
+                                 std::make_unique<StubEndpointChannel>("ABCD"));
+  EXPECT_EQ(received_client, &client);
+  EXPECT_EQ(received_endpoint_info, ByteArray("ABCD"));
+  EXPECT_NE(received_channel, nullptr);
+  EXPECT_EQ(received_medium,
+            location::nearby::proto::connections::Medium::WIFI_AWARE_R4);
+  EXPECT_EQ(received_device_type, NearbyDevice::Type::kPresenceDevice);
+
+  wifi_aware.StopPcpListening(client);
+  EXPECT_THAT(wifi_aware.stopped_accepting_service_ids(),
+              ElementsAre(kServiceId));
+}
+
+TEST(WifiAwareTest, StartPcpListeningPropagatesError) {
+  StubbedWifiAware wifi_aware;
+  ClientProxy client;
+  PcpListeningParams params{
+      .service_id = kServiceId,
+      .local_endpoint_id = "ABCD",
+  };
+
+  wifi_aware.set_start_accepting_error(
+      Error(location::nearby::proto::connections::OperationResultCode::
+                MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE));
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>> result =
+      wifi_aware.StartPcpListening(
+          client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->has_error());
+  EXPECT_EQ(result->error().operation_result_code(),
+            location::nearby::proto::connections::OperationResultCode::
+                MEDIUM_UNAVAILABLE_WIFI_AWARE_NOT_AVAILABLE);
+  EXPECT_FALSE(wifi_aware.IsAcceptingConnections(kServiceId));
+
+  wifi_aware.set_start_accepting_error(Error());
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+      fallback_result = wifi_aware.StartPcpListening(
+          client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(fallback_result.has_value());
+  ASSERT_TRUE(fallback_result->has_error());
+  EXPECT_EQ(fallback_result->error().operation_result_code(),
+            location::nearby::proto::connections::OperationResultCode::
+                DETAIL_UNKNOWN);
+  EXPECT_FALSE(wifi_aware.IsAcceptingConnections(kServiceId));
+}
+
+TEST(WifiAwareTest, StartAndStopPcpListeningCheckSpecificServiceId) {
+  StubbedWifiAware wifi_aware;
+  ASSERT_TRUE(
+      wifi_aware.StartAcceptingConnections("other_service", "OTHER", {})
+          .has_value());
+
+  ClientProxy client;
+  v3::ConnectionListeningOptions options;
+  options.enable_wifi_aware_listening = true;
+  client.StartedListeningForIncomingConnections(
+      kServiceId, Strategy::kP2pCluster, {}, options);
+
+  // StopPcpListening is a no-op when only a different service ID is accepting.
+  wifi_aware.StopPcpListening(client);
+  EXPECT_THAT(wifi_aware.stopped_accepting_service_ids(), IsEmpty());
+  EXPECT_TRUE(wifi_aware.IsAcceptingConnections("other_service"));
+
+  // StartPcpListening succeeds for kServiceId even while another service ID is
+  // already accepting.
+  PcpListeningParams params{
+      .service_id = kServiceId,
+      .local_endpoint_id = "ABCD",
+      .options = options,
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>> result =
+      wifi_aware.StartPcpListening(
+          client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->has_value());
+  EXPECT_EQ(result->value(),
+            location::nearby::proto::connections::Medium::WIFI_AWARE_R4);
+  EXPECT_TRUE(wifi_aware.IsAcceptingConnections(kServiceId));
+  EXPECT_TRUE(wifi_aware.IsAcceptingConnections("other_service"));
+
+  wifi_aware.StopPcpListening(client);
+  EXPECT_THAT(wifi_aware.stopped_accepting_service_ids(),
+              ElementsAre(kServiceId));
+  EXPECT_FALSE(wifi_aware.IsAcceptingConnections(kServiceId));
+  EXPECT_TRUE(wifi_aware.IsAcceptingConnections("other_service"));
 }
 
 }  // namespace
