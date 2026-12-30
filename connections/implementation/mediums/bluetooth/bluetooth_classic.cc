@@ -16,10 +16,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/escaping.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bluetooth_device_name.h"
@@ -469,9 +471,10 @@ void BluetoothClassic::SetLegacyBleAdvertisingCallbacks(
 }
 
 ErrorOr<location::nearby::proto::connections::Medium>
-BluetoothClassic::StartPcpAdvertising(ClientProxy& client,
-                                      const PcpAdvertisingParams& params,
-                                      IncomingConnectionCallback on_incoming) {
+BluetoothClassic::StartPcpAdvertising(
+    ClientProxy& client, const PcpAdvertisingParams& params,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
   LOG(INFO) << "BluetoothClassic::StartPcpAdvertising: service="
             << params.service_id << ": start";
   if (!IsAcceptingConnections(params.service_id)) {
@@ -488,9 +491,6 @@ BluetoothClassic::StartPcpAdvertising(ClientProxy& client,
            on_incoming = std::move(on_incoming)](
               const std::string& service_id,
               std::unique_ptr<EndpointChannel> channel) mutable {
-            if (!on_incoming) {
-              return;
-            }
             ByteArray remote_device_info{channel->GetName()};
             on_incoming(client_ptr, std::move(remote_device_info),
                         std::move(channel),
@@ -627,6 +627,50 @@ void BluetoothClassic::StopPcpAdvertising(ClientProxy& client) {
               << current_advertiser_id;
   }
   StopAcceptingConnections(client.GetAdvertisingServiceId());
+}
+
+std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+BluetoothClassic::StartPcpListening(
+    ClientProxy& client, const PcpListeningParams& params,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
+  if (IsAcceptingConnections(params.service_id)) {
+    return std::nullopt;
+  }
+  ErrorOr<bool> bluetooth_result = StartAcceptingConnections(
+      params.service_id,
+      [client_ptr = &client,
+       device_type = params.options.listening_endpoint_type,
+       on_incoming = std::move(on_incoming)](
+          const std::string& service_id,
+          std::unique_ptr<EndpointChannel> channel) {
+        ByteArray remote_device_info{channel->GetName()};
+        on_incoming(client_ptr, std::move(remote_device_info),
+                    std::move(channel),
+                    location::nearby::proto::connections::Medium::BLUETOOTH,
+                    device_type);
+      },
+      /*for_upgrade=*/false);
+  if (bluetooth_result.has_error()) {
+    LOG(WARNING)
+        << "Failed to start listening for incoming connections on Bluetooth";
+    return ErrorOr<location::nearby::proto::connections::Medium>{
+        Error(bluetooth_result.error().operation_result_code().value_or(
+            OperationResultCode::DETAIL_UNKNOWN))};
+  }
+  return ErrorOr<location::nearby::proto::connections::Medium>{
+      location::nearby::proto::connections::Medium::BLUETOOTH};
+}
+
+void BluetoothClassic::StopPcpListening(ClientProxy& client) {
+  const std::string service_id =
+      client.GetListeningForIncomingConnectionsServiceId();
+  if (IsAcceptingConnections(service_id)) {
+    if (!StopAcceptingConnections(service_id)) {
+      LOG(WARNING)
+          << "Unable to stop bluetooth medium from accepting connections.";
+    }
+  }
 }
 
 ConnectResult BluetoothClassic::ConnectToEndpoint(

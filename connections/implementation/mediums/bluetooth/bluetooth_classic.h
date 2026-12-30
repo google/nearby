@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
@@ -30,6 +32,7 @@
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/bluetooth_classic.h"
 #include "internal/platform/cancellation_flag.h"
@@ -122,10 +125,23 @@ class BluetoothClassic : public BluetoothClassicInterface {
 
   ErrorOr<location::nearby::proto::connections::Medium> StartPcpAdvertising(
       ClientProxy& client, const PcpAdvertisingParams& params,
-      IncomingConnectionCallback on_incoming) override
+      absl_nonnull IncomingConnectionCallback on_incoming) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   void StopPcpAdvertising(ClientProxy& client) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  bool IsListeningAllowed(
+      const v3::ConnectionListeningOptions& options) const override {
+    return options.enable_bluetooth_listening;
+  }
+
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpListening(ClientProxy& client, const PcpListeningParams& params,
+                    absl_nonnull IncomingConnectionCallback on_incoming)
+      override ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpListening(ClientProxy& client) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,
