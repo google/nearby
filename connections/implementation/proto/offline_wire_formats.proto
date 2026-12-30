@@ -516,6 +516,7 @@ message AutoReconnectFrame {
     UNKNOWN_EVENT_TYPE = 0;
     CLIENT_INTRODUCTION = 1;
     CLIENT_INTRODUCTION_ACK = 2;
+    SESSION_BINDING_CAPABILITY = 3;
   }
   optional string endpoint_id = 1;
   optional EventType event_type = 2;
