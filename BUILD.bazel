@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 
 package(default_visibility = ["//visibility:public"])
@@ -26,4 +27,15 @@ bool_flag(
 config_setting(
     name = "webrtc_enabled",
     flag_values = {":enable_webrtc": "True"},
+)
+
+selects.config_setting_group(
+    name = "apple",
+    match_any = [
+        "@platforms//os:ios",
+        "@platforms//os:macos",
+        "@platforms//os:tvos",
+        "@platforms//os:visionos",
+        "@platforms//os:watchos",
+    ],
 )

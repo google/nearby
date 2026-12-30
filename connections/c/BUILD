@@ -68,7 +68,7 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
     ] + select({
-        "@platforms//os:ios": [
+        "//:apple": [
             "//internal/platform/implementation/apple",
             "//internal/platform/implementation/apple:nearby_logger",
             "//internal/platform/implementation/apple/Mediums",

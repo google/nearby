@@ -25,7 +25,7 @@ cc_library(
         "//connections/implementation/mediums:__pkg__",
     ],
     deps = select({
-        "@platforms//os:ios": [":bluetooth_classic_stub"],
+        "//:apple": [":bluetooth_classic_stub"],
         "//conditions:default": [":bluetooth_internal"],
     }) + [
         "//connections/implementation:bwu_handler",
@@ -144,7 +144,7 @@ cc_test(
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/synchronization",
     ] + select({
-        "@platforms//os:ios": [":bluetooth_classic_stub"],
+        "//:apple": [":bluetooth_classic_stub"],
         "//conditions:default": [":bluetooth_internal"],
     }) + [
         "//connections/implementation:bwu_handler",
