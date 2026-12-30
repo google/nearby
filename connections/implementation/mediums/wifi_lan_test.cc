@@ -15,6 +15,7 @@
 #include "connections/implementation/mediums/wifi_lan.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
 #include "connections/strategy.h"
+#include "connections/v3/connection_listening_options.h"
 #include "internal/interop/device.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
@@ -720,6 +722,143 @@ TEST_F(WifiLanTest, StartPcpAdvertisingFailsWithInvalidServiceInfo) {
   EXPECT_EQ(result.error().operation_result_code().value(),
             location::nearby::proto::connections::OperationResultCode::
                 NEARBY_WIFI_LAN_ADVERTISE_TO_BYTES_FAILURE);
+}
+
+TEST_F(WifiLanTest, IsListeningAllowedMatchesOptions) {
+  WifiLan wifi_lan;
+  v3::ConnectionListeningOptions options;
+  options.enable_wlan_listening = true;
+  EXPECT_TRUE(wifi_lan.IsListeningAllowed(options));
+  options.enable_wlan_listening = false;
+  EXPECT_FALSE(wifi_lan.IsListeningAllowed(options));
+}
+
+TEST_F(WifiLanTest, StartAndStopPcpListening) {
+  env_.Start();
+  ClientProxy server_client;
+  absl::Notification incoming_latch;
+  ClientProxy* accepted_client = nullptr;
+  ByteArray accepted_endpoint_info;
+  std::unique_ptr<EndpointChannel> accepted_channel;
+  location::nearby::proto::connections::Medium accepted_medium =
+      location::nearby::proto::connections::Medium::UNKNOWN_MEDIUM;
+  NearbyDevice::Type accepted_device_type = NearbyDevice::Type::kUnknownDevice;
+
+  WifiLan wifi_lan_server;
+  WifiLan wifi_lan_client;
+  std::string service_id(kServiceID);
+  v3::ConnectionListeningOptions options;
+  options.enable_wlan_listening = true;
+  options.listening_endpoint_type = NearbyDevice::Type::kPresenceDevice;
+  server_client.StartedListeningForIncomingConnections(
+      service_id, Strategy::kP2pCluster, {}, options);
+
+  PcpListeningParams params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .options = options,
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+      start_result = wifi_lan_server.StartPcpListening(
+          server_client, params,
+          [&accepted_client, &accepted_endpoint_info, &accepted_channel,
+           &accepted_medium, &accepted_device_type, &incoming_latch](
+              ClientProxy* client, ByteArray remote_endpoint_info,
+              std::unique_ptr<EndpointChannel> channel,
+              location::nearby::proto::connections::Medium medium,
+              NearbyDevice::Type device_type) {
+            accepted_client = client;
+            accepted_endpoint_info = std::move(remote_endpoint_info);
+            accepted_channel = std::move(channel);
+            accepted_medium = medium;
+            accepted_device_type = device_type;
+            if (!incoming_latch.HasBeenNotified()) {
+              incoming_latch.Notify();
+            }
+          });
+  ASSERT_TRUE(start_result.has_value());
+  ASSERT_TRUE(start_result->has_value());
+  EXPECT_EQ(start_result->value(),
+            location::nearby::proto::connections::Medium::WIFI_LAN);
+  EXPECT_TRUE(wifi_lan_server.IsAcceptingConnections(service_id));
+
+  // Starting listening a second time while already accepting returns nullopt.
+  EXPECT_EQ(wifi_lan_server.StartPcpListening(
+                server_client, params,
+                [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+                   location::nearby::proto::connections::Medium,
+                   NearbyDevice::Type) {}),
+            std::nullopt);
+
+  // Register the listening server socket with the g3 fake MediumEnvironment so
+  // wifi_lan_client.Connect() can resolve the server medium by IP/port.
+  NsdServiceInfo nsd_service_info;
+  nsd_service_info.SetServiceName(std::string(kServiceInfoName));
+  ASSERT_TRUE(
+      wifi_lan_server.StartAdvertising(service_id, nsd_service_info, {})
+          .has_value());
+
+  api::UpgradeAddressInfo address_info =
+      wifi_lan_server.GetUpgradeAddressCandidates(service_id);
+  ASSERT_FALSE(address_info.address_candidates.empty());
+  CancellationFlag cancellation_flag;
+  ErrorOr<WifiLanSocket> client_socket = wifi_lan_client.Connect(
+      service_id, address_info.address_candidates[0], &cancellation_flag);
+  ASSERT_TRUE(client_socket.has_value());
+
+  ASSERT_TRUE(incoming_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(accepted_client, &server_client);
+  EXPECT_EQ(accepted_endpoint_info, ByteArray("ABCD"));
+  ASSERT_NE(accepted_channel, nullptr);
+  EXPECT_EQ(accepted_medium,
+            location::nearby::proto::connections::Medium::WIFI_LAN);
+  EXPECT_EQ(accepted_device_type, NearbyDevice::Type::kPresenceDevice);
+
+  client_socket.value().Close();
+  accepted_channel->Close();
+  EXPECT_TRUE(wifi_lan_server.StopAdvertising(service_id));
+  wifi_lan_server.StopPcpListening(server_client);
+  EXPECT_FALSE(wifi_lan_server.IsAcceptingConnections(service_id));
+  env_.Stop();
+}
+
+TEST_F(WifiLanTest, StartPcpListeningReturnsErrorWithEmptyServiceId) {
+  env_.Start();
+  WifiLan wifi_lan;
+  ClientProxy client;
+  PcpListeningParams params{
+      .service_id = "",
+      .local_endpoint_id = "ABCD",
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>> result =
+      wifi_lan.StartPcpListening(
+          client, params,
+          [](ClientProxy*, ByteArray, std::unique_ptr<EndpointChannel>,
+             location::nearby::proto::connections::Medium,
+             NearbyDevice::Type) {});
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->has_error());
+  EXPECT_EQ(result->error().operation_result_code(),
+            location::nearby::proto::connections::OperationResultCode::
+                NEARBY_LOCAL_CLIENT_STATE_WRONG);
+  EXPECT_FALSE(wifi_lan.IsAcceptingConnections(""));
+  env_.Stop();
+}
+
+TEST_F(WifiLanTest, StopPcpListeningIsNoOpWhenNotAccepting) {
+  env_.Start();
+  WifiLan wifi_lan;
+  ClientProxy client;
+  const std::string service_id(kServiceID);
+  v3::ConnectionListeningOptions options;
+  options.enable_wlan_listening = true;
+  client.StartedListeningForIncomingConnections(
+      service_id, Strategy::kP2pCluster, {}, options);
+
+  ASSERT_FALSE(wifi_lan.IsAcceptingConnections(service_id));
+  wifi_lan.StopPcpListening(client);
+  EXPECT_FALSE(wifi_lan.IsAcceptingConnections(service_id));
+  env_.Stop();
 }
 
 }  // namespace

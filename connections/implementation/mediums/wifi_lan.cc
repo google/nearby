@@ -16,11 +16,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/escaping.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
@@ -31,6 +33,7 @@
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
+#include "internal/interop/device.h"
 #include "internal/platform/byte_array.h"
 #include "internal/platform/cancellation_flag.h"
 #include "internal/platform/exception.h"
@@ -46,6 +49,24 @@ namespace nearby::connections {
 
 namespace {
 using location::nearby::proto::connections::OperationResultCode;
+
+WifiLan::AcceptedConnectionCallback MakeAcceptedConnectionCallback(
+    ClientProxy& client, std::string local_endpoint_id,
+    NearbyDevice::Type device_type,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  return [client_ptr = &client,
+          local_endpoint_id = std::move(local_endpoint_id), device_type,
+          on_incoming = std::move(on_incoming)](const std::string& service_id,
+                                                WifiLanSocket socket) {
+    auto channel = std::make_unique<WifiLanEndpointChannel>(
+        service_id, /*channel_name=*/local_endpoint_id, socket);
+    ByteArray remote_service_name_byte{local_endpoint_id};
+    on_incoming(client_ptr, std::move(remote_service_name_byte),
+                std::move(channel),
+                location::nearby::proto::connections::Medium::WIFI_LAN,
+                device_type);
+  };
+}
 }  // namespace
 
 WifiLan::~WifiLan() {
@@ -370,9 +391,10 @@ bool WifiLan::IsAcceptingConnectionsLocked(const std::string& service_id) {
 }
 
 ErrorOr<location::nearby::proto::connections::Medium>
-WifiLan::StartPcpAdvertising(ClientProxy& client,
-                             const PcpAdvertisingParams& params,
-                             IncomingConnectionCallback on_incoming) {
+WifiLan::StartPcpAdvertising(
+    ClientProxy& client, const PcpAdvertisingParams& params,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
   LOG(INFO) << "WifiLan::StartPcpAdvertising: service=" << params.service_id
             << ": start";
   const ByteArray service_id_hash = Utils::Sha256Hash(
@@ -412,22 +434,9 @@ WifiLan::StartPcpAdvertising(ClientProxy& client,
 
   ErrorOr<bool> wifi_lan_result = StartAdvertising(
       params.service_id, nsd_service_info,
-      [client_ptr = &client, local_endpoint_id = params.local_endpoint_id,
-       device_type = params.device_type,
-       on_incoming = std::move(on_incoming)](const std::string& service_id,
-                                             WifiLanSocket socket) {
-        if (!on_incoming) {
-          socket.Close();
-          return;
-        }
-        auto channel = std::make_unique<WifiLanEndpointChannel>(
-            service_id, /*channel_name=*/local_endpoint_id, socket);
-        ByteArray remote_service_name_byte{local_endpoint_id};
-        on_incoming(client_ptr, std::move(remote_service_name_byte),
-                    std::move(channel),
-                    location::nearby::proto::connections::Medium::WIFI_LAN,
-                    device_type);
-      });
+      MakeAcceptedConnectionCallback(client, params.local_endpoint_id,
+                                     params.device_type,
+                                     std::move(on_incoming)));
   if (wifi_lan_result.has_error()) {
     LOG(WARNING) << "In WifiLan::StartPcpAdvertising("
                  << absl::BytesToHexString(
@@ -448,6 +457,44 @@ WifiLan::StartPcpAdvertising(ClientProxy& client,
 void WifiLan::StopPcpAdvertising(ClientProxy& client) {
   StopAdvertising(client.GetAdvertisingServiceId());
   StopAcceptingConnections(client.GetAdvertisingServiceId());
+}
+
+std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+WifiLan::StartPcpListening(
+    ClientProxy& client, const PcpListeningParams& params,
+    absl_nonnull IncomingConnectionCallback on_incoming) {
+  CHECK(on_incoming != nullptr);
+  if (IsAcceptingConnections(params.service_id)) {
+    return std::nullopt;
+  }
+  ErrorOr<bool> wifi_lan_result = StartAcceptingConnections(
+      params.service_id,
+      MakeAcceptedConnectionCallback(client, params.local_endpoint_id,
+                                     params.options.listening_endpoint_type,
+                                     std::move(on_incoming)));
+  if (wifi_lan_result.has_error()) {
+    OperationResultCode result_code =
+        wifi_lan_result.error().operation_result_code().value_or(
+            OperationResultCode::DETAIL_UNKNOWN);
+    LOG(WARNING)
+        << "Failed to start listening for incoming connections on wifi_lan for "
+           "service_id="
+        << params.service_id << ", result_code=" << result_code;
+    return ErrorOr<location::nearby::proto::connections::Medium>{
+        Error(result_code)};
+  }
+  return ErrorOr<location::nearby::proto::connections::Medium>{
+      location::nearby::proto::connections::Medium::WIFI_LAN};
+}
+
+void WifiLan::StopPcpListening(ClientProxy& client) {
+  const std::string service_id =
+      client.GetListeningForIncomingConnectionsServiceId();
+  if (IsAcceptingConnections(service_id)) {
+    if (!StopAcceptingConnections(service_id)) {
+      LOG(WARNING) << "Unable to stop wifi lan from accepting connections.";
+    }
+  }
 }
 
 ConnectResult WifiLan::ConnectToEndpoint(ClientProxy& client,
