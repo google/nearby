@@ -961,6 +961,7 @@ cc_test(
         ":attachments",
         ":connection_types",
         ":nearby_connection_impl",
+        ":paired_key_verification_runner",
         ":share_session",
         ":share_session_usage",
         ":test_support",

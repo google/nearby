@@ -79,6 +79,7 @@ class ShareSession {
   bool IsConnected() const { return connection_ != nullptr; }
 
   void UpdateTransferMetadata(const TransferMetadata& transfer_metadata);
+  bool got_final_status() const { return got_final_status_; }
 
   const std::string& token() const { return token_; }
 

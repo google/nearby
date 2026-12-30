@@ -5836,6 +5836,217 @@ TEST_F(NearbySharingServiceImplTest,
 }
 
 TEST_F(NearbySharingServiceImplTest,
+       IncomingConnectionTimesOutWithoutIntroduction) {
+  fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
+                                                              GetToken());
+  SetLanConnected(true);
+  SetUpKeyVerification(/*is_incoming=*/true, PairedKeyResultFrame::SUCCESS);
+
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification notification;
+  EXPECT_CALL(callback, OnTransferUpdate(testing::_, testing::_, testing::_))
+      .WillOnce([&](const ShareTarget& incoming_share_target,
+                    const AttachmentContainer& container,
+                    const TransferMetadata& metadata) {
+        EXPECT_TRUE(metadata.is_final_status());
+        EXPECT_EQ(metadata.status(), TransferMetadata::Status::kTimedOut);
+        notification.Notify();
+      });
+
+  EXPECT_CALL(*mock_app_info_, SetActiveFlag());
+  StartIncomingConnection();
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+  FastForward(kReadFramesTimeout);
+  EXPECT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       IncomingConnectionUnknownFrameBeforeIntroductionPreservesTimeout) {
+  fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
+                                                              GetToken());
+  SetLanConnected(true);
+  SetUpKeyVerification(/*is_incoming=*/true, PairedKeyResultFrame::SUCCESS);
+  // Queue an unexpected RESPONSE frame before any INTRODUCTION frame arrives.
+  SendConnectionResponse(ConnectionResponseFrame::ACCEPT);
+
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification notification;
+  EXPECT_CALL(callback, OnTransferUpdate(testing::_, testing::_, testing::_))
+      .WillOnce([&](const ShareTarget& incoming_share_target,
+                    const AttachmentContainer& container,
+                    const TransferMetadata& metadata) {
+        EXPECT_TRUE(metadata.is_final_status());
+        EXPECT_EQ(metadata.status(), TransferMetadata::Status::kTimedOut);
+        notification.Notify();
+      });
+
+  EXPECT_CALL(*mock_app_info_, SetActiveFlag());
+  StartIncomingConnection();
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+  FastForward(kReadFramesTimeout);
+  EXPECT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       IncomingConnectionRepeatedUnknownFramesBeforeIntroductionStillTimesOut) {
+  fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
+                                                              GetToken());
+  SetLanConnected(true);
+  SetUpKeyVerification(/*is_incoming=*/true, PairedKeyResultFrame::SUCCESS);
+
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification notification;
+  EXPECT_CALL(callback, OnTransferUpdate(testing::_, testing::_, testing::_))
+      .WillOnce([&](const ShareTarget& incoming_share_target,
+                    const AttachmentContainer& container,
+                    const TransferMetadata& metadata) {
+        EXPECT_TRUE(metadata.is_final_status());
+        EXPECT_EQ(metadata.status(), TransferMetadata::Status::kTimedOut);
+        notification.Notify();
+      });
+
+  EXPECT_CALL(*mock_app_info_, SetActiveFlag());
+  StartIncomingConnection();
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+
+  FastForward(kReadFramesTimeout / 2);
+  SendConnectionResponse(ConnectionResponseFrame::ACCEPT);
+  FlushTesting();
+  EXPECT_FALSE(notification.HasBeenNotified());
+
+  FastForward(kReadFramesTimeout / 2 - absl::Seconds(1));
+  SendConnectionResponse(ConnectionResponseFrame::ACCEPT);
+  FlushTesting();
+  EXPECT_FALSE(notification.HasBeenNotified());
+
+  FastForward(absl::Seconds(1));
+  EXPECT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       IncomingConnectionIntroductionCancelsIntroductionTimeout) {
+  fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
+                                                              GetToken());
+  SetLanConnected(true);
+  SetUpKeyVerification(/*is_incoming=*/true, PairedKeyResultFrame::SUCCESS);
+
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification notification;
+  EXPECT_CALL(callback, OnTransferUpdate(testing::_, testing::_, testing::_))
+      .WillOnce([&](const ShareTarget& incoming_share_target,
+                    const AttachmentContainer& container,
+                    const TransferMetadata& metadata) {
+        EXPECT_FALSE(metadata.is_final_status());
+        EXPECT_EQ(metadata.status(),
+                  TransferMetadata::Status::kAwaitingLocalConfirmation);
+        notification.Notify();
+      });
+
+  EXPECT_CALL(*mock_app_info_, SetActiveFlag());
+  StartIncomingConnection();
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+
+  FastForward(kReadFramesTimeout / 2);
+  SetUpIntroductionFrameDecoder();
+  ASSERT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  // Advance past the original introduction timeout (but before
+  // kReadResponseFrameTimeout) to verify the timer was cancelled.
+  FastForward(kReadFramesTimeout);
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       IncomingConnectionCancelBeforeIntroductionCancelsTimeout) {
+  fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
+                                                              GetToken());
+  SetLanConnected(true);
+  SetUpKeyVerification(/*is_incoming=*/true, PairedKeyResultFrame::SUCCESS);
+
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification notification;
+  EXPECT_CALL(callback, OnTransferUpdate(testing::_, testing::_, testing::_))
+      .WillOnce([&](const ShareTarget& incoming_share_target,
+                    const AttachmentContainer& container,
+                    const TransferMetadata& metadata) {
+        EXPECT_TRUE(metadata.is_final_status());
+        EXPECT_EQ(metadata.status(), TransferMetadata::Status::kCancelled);
+        notification.Notify();
+      });
+
+  EXPECT_CALL(*mock_app_info_, SetActiveFlag());
+  StartIncomingConnection();
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true);
+
+  FastForward(kReadFramesTimeout - absl::Seconds(1));
+  SendCancel();
+  ASSERT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  FastForward(absl::Seconds(1));
+}
+
+TEST_F(NearbySharingServiceImplTest,
+       IncomingConnectionLateIntroductionAfterTimeoutIsIgnored) {
+  fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
+                                                              GetToken());
+  SetLanConnected(true);
+  SetUpKeyVerification(/*is_incoming=*/true, PairedKeyResultFrame::SUCCESS);
+
+  NiceMock<MockTransferUpdateCallback> callback;
+  SetUpForegroundReceiveSurface(callback);
+  ScopedReceiveSurface r(service_.get(), &callback);
+
+  absl::Notification notification;
+  EXPECT_CALL(callback, OnTransferUpdate(testing::_, testing::_, testing::_))
+      .WillOnce([&](const ShareTarget& incoming_share_target,
+                    const AttachmentContainer& container,
+                    const TransferMetadata& metadata) {
+        EXPECT_TRUE(metadata.is_final_status());
+        EXPECT_EQ(metadata.status(), TransferMetadata::Status::kTimedOut);
+        notification.Notify();
+      });
+
+  EXPECT_CALL(*mock_app_info_, SetActiveFlag());
+  StartIncomingConnection();
+  ProcessLatestPublicCertificateDecryption(/*expected_num_calls=*/1,
+                                           /*success=*/true,
+                                           /*for_self_share=*/true);
+  FastForward(kReadFramesTimeout);
+  ASSERT_TRUE(notification.WaitForNotificationWithTimeout(kWaitTimeout));
+
+  // A late introduction arriving before the disconnect callback completes must
+  // not be accepted or wedge the service in a transferring state.
+  bool sent_payload = false;
+  fake_nearby_connections_manager_->set_send_payload_callback(
+      [&](std::unique_ptr<Payload> payload,
+          std::weak_ptr<NearbyConnectionsManager::PayloadStatusListener>) {
+        sent_payload = true;
+      });
+  SetUpIntroductionFrameDecoder();
+  EXPECT_FALSE(sent_payload);
+  EXPECT_FALSE(service_->IsTransferring());
+}
+
+TEST_F(NearbySharingServiceImplTest,
        IncomingConnectionCancelDuringKeyVerificationAbortsAsCancelled) {
   fake_nearby_connections_manager_->SetRawAuthenticationToken(kEndpointId,
                                                               GetToken());

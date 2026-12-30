@@ -30,10 +30,12 @@
 #include "internal/platform/implementation/device_info.h"
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_timer.h"
+#include "proto/sharing_enums.pb.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/nearby_connection.h"
 #include "sharing/nearby_connections_manager.h"
 #include "sharing/nearby_connections_types.h"
+#include "sharing/paired_key_verification_runner.h"
 #include "sharing/proto/wire_format.pb.h"
 #include "sharing/share_session.h"
 #include "sharing/share_target.h"
@@ -56,6 +58,19 @@ class IncomingShareSession : public ShareSession {
   ~IncomingShareSession() override;
 
   bool IsIncoming() const override { return true; }
+
+  // Processes the paired key verification result and, on success, starts an
+  // expiration timer (`kReadFramesTimeout`) waiting for the introduction frame.
+  // `introduction_timeout_callback` is invoked on the service thread if no
+  // introduction arrives before the timer expires.
+  // Returns true if verification was successful.
+  bool ProcessKeyVerificationResult(
+      PairedKeyVerificationRunner::PairedKeyVerificationResult result,
+      location::nearby::proto::sharing::OSType share_target_os_type,
+      absl::AnyInvocable<void()> introduction_timeout_callback);
+
+  // Cancels the pending introduction expiration timer, if any.
+  void CancelIntroductionTimeout();
 
   // `destination_directory` is the root destination directory for all files
   // received in this session.
@@ -111,6 +126,7 @@ class IncomingShareSession : public ShareSession {
 
  protected:
   void InvokeTransferUpdateCallback(const TransferMetadata& metadata) override;
+  void OnConnectionDisconnected() override;
 
  private:
   enum class SessionPhase {
@@ -135,6 +151,9 @@ class IncomingShareSession : public ShareSession {
 
   bool bandwidth_upgrade_requested_ = false;
   bool ready_for_accept_ = false;
+  // This timer is used to disconnect the sharing connection if no introduction
+  // frame is received within the timeout after paired key verification.
+  std::unique_ptr<ThreadTimer> introduction_timeout_;
   // This alarm is used to disconnect the sharing connection if both sides do
   // not press accept within the timeout.
   std::unique_ptr<ThreadTimer> mutual_acceptance_timeout_;

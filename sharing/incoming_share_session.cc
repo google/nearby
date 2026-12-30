@@ -36,6 +36,7 @@
 #include "internal/platform/single_thread_executor.h"
 #include "internal/platform/thread_checker.h"
 #include "internal/platform/thread_timer.h"
+#include "proto/sharing_enums.pb.h"
 #include "sharing/analytics/analytics_recorder.h"
 #include "sharing/attachment_container.h"
 #include "sharing/constants.h"
@@ -44,6 +45,7 @@
 #include "sharing/nearby_connection.h"
 #include "sharing/nearby_connections_manager.h"
 #include "sharing/nearby_connections_types.h"
+#include "sharing/paired_key_verification_runner.h"
 #include "sharing/payload_tracker.h"
 #include "sharing/proto/wire_format.pb.h"
 #include "sharing/share_session.h"
@@ -57,6 +59,7 @@
 namespace nearby::sharing {
 namespace {
 
+using ::location::nearby::proto::sharing::OSType;
 using ::location::nearby::proto::sharing::ResponseToIntroduction;
 using ::nearby::sharing::service::proto::AppMetadata;
 using ::nearby::sharing::service::proto::ConnectionResponseFrame;
@@ -90,12 +93,38 @@ void IncomingShareSession::InvokeTransferUpdateCallback(
   transfer_update_callback_(*this, metadata);
 }
 
+void IncomingShareSession::OnConnectionDisconnected() {
+  // TODO(b/594337141): Add NEARBY_DCHECK_ON_EXECUTOR(service_thread()) once
+  // ShareSession::OnDisconnect runs on service_thread_.
+  introduction_timeout_.reset();
+}
+
+bool IncomingShareSession::ProcessKeyVerificationResult(
+    PairedKeyVerificationRunner::PairedKeyVerificationResult result,
+    OSType share_target_os_type,
+    absl::AnyInvocable<void()> introduction_timeout_callback) {
+  if (!ShareSession::ProcessKeyVerificationResult(result,
+                                                  share_target_os_type)) {
+    return false;
+  }
+  introduction_timeout_ = std::make_unique<ThreadTimer>(
+      service_thread(), "incoming_introduction_timeout", kReadFramesTimeout,
+      std::move(introduction_timeout_callback));
+  return true;
+}
+
+void IncomingShareSession::CancelIntroductionTimeout() {
+  NEARBY_DCHECK_ON_EXECUTOR(service_thread());
+  introduction_timeout_.reset();
+}
+
 std::optional<TransferMetadata::Status>
 IncomingShareSession::ProcessIntroduction(
     const IntroductionFrame& introduction_frame, FilePath destination_directory,
     const SyncManager& sync_manager,
     const nearby::api::DeviceInfo& device_info) {
   NEARBY_DCHECK_ON_EXECUTOR(service_thread());
+  introduction_timeout_.reset();
   if (session_phase_ != SessionPhase::kUninitialized) {
     LOG(WARNING) << __func__
                  << ": Rejecting duplicate introduction frame, session is "

@@ -48,12 +48,14 @@
 #include "proto/sharing_enums.pb.h"
 #include "sharing/attachment_compare.h"  // IWYU pragma: keep
 #include "sharing/certificates/test_util.h"
+#include "sharing/constants.h"
 #include "sharing/fake_nearby_connections_manager.h"
 #include "sharing/file_attachment.h"
 #include "sharing/internal/public/logging.h"
 #include "sharing/internal/test/fake_preference_manager.h"
 #include "sharing/nearby_connection_impl.h"
 #include "sharing/nearby_connections_types.h"
+#include "sharing/paired_key_verification_runner.h"
 #include "sharing/proto/wire_format.pb.h"
 #include "sharing/share_session_usage.h"
 #include "sharing/share_target.h"
@@ -69,6 +71,7 @@ namespace {
 using ::absl::Seconds;
 using ::location::nearby::proto::sharing::EventCategory;
 using ::location::nearby::proto::sharing::EventType;
+using ::location::nearby::proto::sharing::OSType;
 using ::location::nearby::proto::sharing::ResponseToIntroduction;
 using ::location::nearby::proto::sharing::SharingUseCase;
 using ::nearby::analytics::HasAction;
@@ -200,6 +203,19 @@ class IncomingShareSessionTest : public ::testing::Test {
   void RunOnServiceThread(Fn&& fn) {
     task_runner_.Execute(std::forward<Fn>(fn));
     task_runner_.Sync();
+  }
+
+  bool ProcessKeyVerificationResult(
+      PairedKeyVerificationRunner::PairedKeyVerificationResult result,
+      OSType share_target_os_type,
+      absl::AnyInvocable<void()> introduction_timeout_callback) {
+    bool success = false;
+    RunOnServiceThread([&]() {
+      success = session_.ProcessKeyVerificationResult(
+          result, share_target_os_type,
+          std::move(introduction_timeout_callback));
+    });
+    return success;
   }
 
   std::optional<TransferMetadata::Status> ProcessIntroduction(
@@ -1760,6 +1776,112 @@ TEST_F(IncomingShareSessionTest,
   EXPECT_THAT(
       session_.attachment_container().GetFileAttachments()[0].file_path(),
       Eq(file_path));
+}
+
+TEST_F(IncomingShareSessionTest,
+       ProcessKeyVerificationResultStartsIntroductionTimeout) {
+  session_.OnConnected(&connection_);
+  bool timeout_called = false;
+
+  EXPECT_THAT(
+      ProcessKeyVerificationResult(
+          PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+          OSType::ANDROID, [&timeout_called]() { timeout_called = true; }),
+      IsTrue());
+
+  clock_.FastForward(kReadFramesTimeout - absl::Seconds(1));
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsFalse());
+
+  clock_.FastForward(absl::Seconds(1));
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsTrue());
+}
+
+TEST_F(IncomingShareSessionTest,
+       ProcessKeyVerificationResultFailureDoesNotStartIntroductionTimeout) {
+  session_.OnConnected(&connection_);
+  bool timeout_called = false;
+
+  EXPECT_THAT(
+      ProcessKeyVerificationResult(
+          PairedKeyVerificationRunner::PairedKeyVerificationResult::kFail,
+          OSType::ANDROID, [&timeout_called]() { timeout_called = true; }),
+      IsFalse());
+
+  clock_.FastForward(kReadFramesTimeout);
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsFalse());
+}
+
+TEST_F(IncomingShareSessionTest,
+       ProcessIntroductionCancelsIntroductionTimeout) {
+  session_.OnConnected(&connection_);
+  bool timeout_called = false;
+
+  ASSERT_THAT(
+      ProcessKeyVerificationResult(
+          PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+          OSType::ANDROID, [&timeout_called]() { timeout_called = true; }),
+      IsTrue());
+  EXPECT_THAT(ProcessIntroduction(introduction_frame_, FilePath(),
+                                  sync_manager_, device_info_),
+              Eq(std::nullopt));
+
+  clock_.FastForward(kReadFramesTimeout);
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsFalse());
+}
+
+TEST_F(IncomingShareSessionTest,
+       ProcessIntroductionFailureCancelsIntroductionTimeout) {
+  session_.OnConnected(&connection_);
+  bool timeout_called = false;
+
+  ASSERT_THAT(
+      ProcessKeyVerificationResult(
+          PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+          OSType::ANDROID, [&timeout_called]() { timeout_called = true; }),
+      IsTrue());
+  EXPECT_THAT(ProcessIntroduction(IntroductionFrame(), FilePath(),
+                                  sync_manager_, device_info_),
+              Eq(TransferMetadata::Status::kUnsupportedAttachmentType));
+
+  clock_.FastForward(kReadFramesTimeout);
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsFalse());
+}
+
+TEST_F(IncomingShareSessionTest, OnDisconnectCancelsIntroductionTimeout) {
+  session_.OnConnected(&connection_);
+  bool timeout_called = false;
+
+  ASSERT_THAT(
+      ProcessKeyVerificationResult(
+          PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+          OSType::ANDROID, [&timeout_called]() { timeout_called = true; }),
+      IsTrue());
+  RunOnServiceThread([&]() { session_.OnDisconnect(); });
+
+  clock_.FastForward(kReadFramesTimeout);
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsFalse());
+}
+
+TEST_F(IncomingShareSessionTest, CancelIntroductionTimeoutCancelsTimer) {
+  session_.OnConnected(&connection_);
+  bool timeout_called = false;
+
+  ASSERT_THAT(
+      ProcessKeyVerificationResult(
+          PairedKeyVerificationRunner::PairedKeyVerificationResult::kSuccess,
+          OSType::ANDROID, [&timeout_called]() { timeout_called = true; }),
+      IsTrue());
+  RunOnServiceThread([&]() { session_.CancelIntroductionTimeout(); });
+
+  clock_.FastForward(kReadFramesTimeout);
+  task_runner_.SyncWithTimeout(Seconds(1));
+  EXPECT_THAT(timeout_called, IsFalse());
 }
 
 }  // namespace

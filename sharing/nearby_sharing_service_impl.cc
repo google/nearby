@@ -986,6 +986,11 @@ void NearbySharingServiceImpl::DoCancel(
     status_codes_callback(StatusCodes::kOk);
     return;
   }
+  if (IncomingShareSession* incoming_session =
+          GetIncomingShareSession(share_target_id);
+      incoming_session != nullptr) {
+    incoming_session->CancelIntroductionTimeout();
+  }
 
   // Inform the user that the transfer has been cancelled before disconnecting
   // because subsequent disconnections might be interpreted as failure.
@@ -2732,9 +2737,11 @@ void NearbySharingServiceImpl::OnIncomingSessionFrameRead(
     std::optional<nearby::sharing::service::proto::V1Frame> frame) {
   NEARBY_DCHECK_ON_EXECUTOR(*service_thread_);
   IncomingShareSession* session = GetIncomingShareSession(share_target_id);
-  if (session == nullptr || !session->IsConnected()) {
+  if (session == nullptr || !session->IsConnected() ||
+      session->got_final_status()) {
     LOG(WARNING) << __func__
-                 << ": Session not connected, stop reading frames from target: "
+                 << ": Session not connected or already finalized, stop "
+                    "reading frames from target: "
                  << share_target_id;
     return;
   }
@@ -2754,6 +2761,10 @@ void NearbySharingServiceImpl::OnIncomingSessionFrameRead(
           << " from " << share_target_id;
   switch (frame->type()) {
     case service::proto::V1Frame::CANCEL:
+      // Cancel the introduction timeout synchronously and return without
+      // re-arming ReadFrame so an expiring timer or later frame cannot race
+      // ahead of the queued DoCancel call.
+      session->CancelIntroductionTimeout();
       RunOnNearbySharingServiceThread("cancel_transfer", [this,
                                                           share_target_id]() {
         LOG(INFO) << __func__ << ": Read the cancel frame, closing connection";
@@ -2761,7 +2772,7 @@ void NearbySharingServiceImpl::OnIncomingSessionFrameRead(
             share_target_id, [](StatusCodes status_codes) {},
             /*is_initiator_of_cancellation=*/false);
       });
-      break;
+      return;
     case service::proto::V1Frame::INTRODUCTION:
       OnReceivedIntroduction(*session, frame->introduction());
       // OnReceivedIntroduction will schedule the next ReadFrame.
@@ -2786,7 +2797,17 @@ void NearbySharingServiceImpl::OnIncomingConnectionKeyVerificationDone(
     VLOG(1) << __func__ << ": Invalid connection or endpoint id";
     return;
   }
-  if (!session->ProcessKeyVerificationResult(result, share_target_os_type)) {
+  if (!session->ProcessKeyVerificationResult(
+          result, share_target_os_type, [this, share_target_id]() {
+            LOG(WARNING) << "Timed out waiting for introduction from target: "
+                         << share_target_id;
+            IncomingShareSession* session =
+                GetIncomingShareSession(share_target_id);
+            if (session != nullptr && session->IsConnected() &&
+                !session->got_final_status()) {
+              session->Abort(TransferMetadata::Status::kTimedOut);
+            }
+          })) {
     session->Abort(result == PairedKeyVerificationRunner::
                                  PairedKeyVerificationResult::kCancelled
                        ? TransferMetadata::Status::kCancelled
@@ -2795,7 +2816,7 @@ void NearbySharingServiceImpl::OnIncomingConnectionKeyVerificationDone(
   }
   LOG(INFO) << "Waiting for introduction from " << share_target_id;
   session->frames_reader()->ReadFrame(
-      CreateIncomingFrameReadCallback(share_target_id), kReadFramesTimeout);
+      CreateIncomingFrameReadCallback(share_target_id), absl::ZeroDuration());
 }
 
 void NearbySharingServiceImpl::OnOutgoingConnectionKeyVerificationDone(
