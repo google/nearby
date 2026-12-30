@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
@@ -54,6 +55,7 @@
 #include "internal/flags/nearby_flags.h"
 #include "internal/platform/bluetooth_adapter.h"
 #include "internal/platform/byte_array.h"
+#include "internal/platform/connection_info.h"
 #include "internal/platform/implementation/bluetooth_classic.h"
 #include "internal/platform/logging.h"
 #include "internal/platform/mac_address.h"
@@ -1292,7 +1294,11 @@ TEST_P(P2pClusterPcpHandlerTestWithParam,
       mediums_a.GetBluetoothClassic().IsAcceptingConnections(service_id_));
   EXPECT_TRUE(mediums_a.GetWifiLan().IsAcceptingConnections(service_id_));
   EXPECT_TRUE(mediums_a.GetBle().IsAcceptingConnections(service_id_));
-  EXPECT_EQ(result.second.size(), 3);
+  ASSERT_EQ(result.second.size(), 3);
+  EXPECT_TRUE(std::holds_alternative<WifiLanConnectionInfo>(result.second[0]));
+  EXPECT_TRUE(
+      std::holds_alternative<BluetoothConnectionInfo>(result.second[1]));
+  EXPECT_TRUE(std::holds_alternative<BleConnectionInfo>(result.second[2]));
   ASSERT_TRUE(client_a_.IsListeningForIncomingConnections());
   EXPECT_EQ(client_a_.GetListeningForIncomingConnectionsServiceId(),
             service_id_);

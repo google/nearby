@@ -38,7 +38,6 @@
 #include "connections/implementation/injected_bluetooth_device_store.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/ble.h"
-#include "connections/implementation/mediums/ble/ble_socket.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/bluetooth_radio.h"
 #include "connections/implementation/mediums/mediums.h"
@@ -61,7 +60,6 @@
 #include "internal/platform/mac_address.h"
 #include "internal/platform/nsd_service_info.h"
 #include "internal/platform/wifi_aware_service_info.h"
-#include "internal/platform/wifi_lan.h"
 
 namespace nearby::connections {
 
@@ -212,9 +210,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   void BluetoothDeviceLostHandler(ClientProxy* client,
                                   const std::string& service_id,
                                   BluetoothDevice& device);
-  void BluetoothConnectionAcceptedHandler(
-      ClientProxy* client, NearbyDevice::Type device_type,
-      const std::string& service_id, std::unique_ptr<EndpointChannel> channel);
   ErrorOr<location::nearby::proto::connections::Medium> StartBluetoothDiscovery(
       ClientProxy* client, const std::string& service_id);
   void StartBluetoothDiscoveryWithPause(
@@ -242,20 +237,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
                              const ByteArray& advertisement_bytes,
                              bool fast_advertisement);
   void BleLegacyDeviceDiscoveredHandler();
-  void BleConnectionAcceptedHandler(ClientProxy* client,
-                                    NearbyDevice::Type device_type,
-                                    BleSocket socket,
-                                    const std::string& service_id);
-  void BleL2capConnectionAcceptedHandler(ClientProxy* client,
-                                         NearbyDevice::Type device_type,
-                                         BleL2capSocket socket,
-                                         const std::string& service_id);
-  // The refactor version of BleConnectionAcceptedHandler() and
-  // BleL2capConnectionAcceptedHandler above.
-  void BleConnectionAcceptedHandler2(ClientProxy* client,
-                                     NearbyDevice::Type device_type,
-                                     std::unique_ptr<mediums::BleSocket> socket,
-                                     const std::string& service_id);
   ErrorOr<location::nearby::proto::connections::Medium> StartBleScanning(
       ClientProxy* client, const std::string& service_id,
       const DiscoveryOptions& discovery_options);
@@ -275,9 +256,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   void WifiAwareServiceLostHandler(ClientProxy* client,
                                    WifiAwareServiceInfo service_info,
                                    absl::string_view service_id);
-  void WifiAwareConnectionAcceptedHandler(
-      ClientProxy* client, NearbyDevice::Type device_type,
-      absl::string_view service_id, std::unique_ptr<EndpointChannel> channel);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiAwareDiscovery(
       ClientProxy* client, absl::string_view service_id);
 
@@ -291,11 +269,6 @@ class P2pClusterPcpHandler : public BasePcpHandler {
   void WifiLanServiceLostHandler(ClientProxy* client,
                                  NsdServiceInfo service_info,
                                  const std::string& service_id);
-  void WifiLanConnectionAcceptedHandler(ClientProxy* client,
-                                        const std::string& local_endpoint_id,
-                                        NearbyDevice::Type device_type,
-                                        const std::string& service_id,
-                                        WifiLanSocket socket);
   ErrorOr<location::nearby::proto::connections::Medium> StartWifiLanDiscovery(
       ClientProxy* client, const std::string& service_id);
 

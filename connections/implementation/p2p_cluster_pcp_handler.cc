@@ -44,14 +44,10 @@
 #include "connections/implementation/injected_bluetooth_device_store.h"
 #include "connections/implementation/mediums/awdl/awdl_interface.h"
 #include "connections/implementation/mediums/ble.h"
-#include "connections/implementation/mediums/ble/ble_socket.h"
-#include "connections/implementation/mediums/ble_endpoint_channel.h"
-#include "connections/implementation/mediums/ble_l2cap_endpoint_channel.h"
 #include "connections/implementation/mediums/bluetooth/bluetooth_classic_interface.h"
 #include "connections/implementation/mediums/mediums.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/mediums/wifi_aware/wifi_aware_interface.h"
-#include "connections/implementation/mediums/wifi_lan_endpoint_channel.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_handler.h"
 #include "connections/implementation/pcp_medium.h"
@@ -75,7 +71,6 @@
 #include "internal/platform/thread_checker.h"
 #include "internal/platform/wifi_aware.h"
 #include "internal/platform/wifi_aware_service_info.h"
-#include "internal/platform/wifi_lan.h"
 #include "proto/connections_enums.pb.h"
 
 namespace nearby::connections {
@@ -1182,140 +1177,35 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
     absl::string_view local_endpoint_id,
     v3::ConnectionListeningOptions options) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
-  bool refactor_ble_l2cap = NearbyFlags::GetInstance().GetBoolFlag(
-      config_package_nearby::nearby_connections_feature::kRefactorBleL2cap);
   std::vector<Medium> started_mediums;
   std::vector<OperationResultWithMedium> operation_result_with_mediums;
   int update_index =
       client_proxy->GetAnalyticsRecorder().GetNextAdvertisingUpdateIndex();
-  if (options.enable_bluetooth_listening &&
-      !bluetooth_medium_.IsAcceptingConnections(std::string(service_id))) {
-    ErrorOr<bool> bluetooth_result =
-        bluetooth_medium_.StartAcceptingConnections(
-            std::string(service_id),
-            absl::bind_front(
-                &P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler, this,
-                client_proxy, options.listening_endpoint_type));
-    if (bluetooth_result.has_error()) {
-      LOG(WARNING)
-          << "Failed to start listening for incoming connections on Bluetooth";
-    } else {
-      started_mediums.push_back(BLUETOOTH);
+  PcpListeningParams params{
+      .service_id = std::string(service_id),
+      .local_endpoint_id = std::string(local_endpoint_id),
+      .options = options,
+  };
+  for (PcpMedium* pcp_medium : pcp_mediums_) {
+    if (!pcp_medium->IsListeningAllowed(options) ||
+        !pcp_medium->IsPcpEnabled()) {
+      continue;
+    }
+    std::optional<ErrorOr<Medium>> result = pcp_medium->StartPcpListening(
+        *client_proxy, params,
+        absl::bind_front(&P2pClusterPcpHandler::OnMediumIncomingConnection,
+                         this));
+    if (!result.has_value()) {
+      continue;
+    }
+    if (result->has_value()) {
+      started_mediums.push_back(result->value());
     }
     operation_result_with_mediums.push_back(
         GetOperationResultWithMediumByResultCode(
-            client_proxy, Medium::BLUETOOTH, update_index,
-            bluetooth_result.has_error()
-                ? bluetooth_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
-  }
-
-  // ble
-  // TODO(mingshiouwu): Add unit test for ble_l2cap flow
-  bool accepting_ble_connections_success = false;
-  if (options.enable_ble_listening &&
-      NearbyFlags::GetInstance().GetBoolFlag(
-          config_package_nearby::nearby_connections_feature::kEnableBleL2cap) &&
-      !ble_medium_.IsAcceptingL2capConnections(std::string(service_id))) {
-    if (refactor_ble_l2cap) {
-      if (!ble_medium_.StartAcceptingL2capConnections(
-              std::string(service_id),
-              absl::bind_front(
-                  &P2pClusterPcpHandler::BleConnectionAcceptedHandler2, this,
-                  client_proxy, options.listening_endpoint_type))) {
-        LOG(WARNING) << "Failed to start listening for incoming L2CAP "
-                        "connections on ble";
-      } else {
-        accepting_ble_connections_success = true;
-      }
-    } else {
-      if (!ble_medium_.StartAcceptingL2capConnections(
-              std::string(service_id),
-              absl::bind_front(
-                  &P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler,
-                  this, client_proxy, options.listening_endpoint_type))) {
-        LOG(WARNING) << "Failed to start listening for incoming L2CAP "
-                        "connections on ble";
-      } else {
-        accepting_ble_connections_success = true;
-      }
-    }
-  }
-
-  if (options.enable_ble_listening &&
-      !ble_medium_.IsAcceptingConnections(std::string(service_id))) {
-    if (refactor_ble_l2cap) {
-      if (!ble_medium_.StartAcceptingConnections(
-              std::string(service_id),
-              absl::bind_front(
-                  &P2pClusterPcpHandler::BleConnectionAcceptedHandler2, this,
-                  client_proxy, options.listening_endpoint_type))) {
-        LOG(WARNING)
-            << "Failed to start listening for incoming connections on ble_v2";
-      } else {
-        accepting_ble_connections_success = true;
-      }
-    } else {
-      if (!ble_medium_.StartAcceptingConnections(
-              std::string(service_id),
-              absl::bind_front(
-                  &P2pClusterPcpHandler::BleConnectionAcceptedHandler, this,
-                  client_proxy, options.listening_endpoint_type))) {
-        LOG(WARNING)
-            << "Failed to start listening for incoming connections on ble";
-      } else {
-        accepting_ble_connections_success = true;
-      }
-    }
-  }
-  if (accepting_ble_connections_success) {
-    started_mediums.push_back(BLE);
-  }
-
-  // wifi lan
-  if (options.enable_wlan_listening &&
-      !wifi_lan_medium_.IsAcceptingConnections(std::string(service_id))) {
-    ErrorOr<bool> wifi_lan_result = wifi_lan_medium_.StartAcceptingConnections(
-        std::string(service_id),
-        absl::bind_front(
-            &P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler, this,
-            client_proxy, std::string(local_endpoint_id),
-            options.listening_endpoint_type));
-    if (wifi_lan_result.has_error()) {
-      LOG(WARNING)
-          << "Failed to start listening for incoming connections on wifi_lan";
-    } else {
-      started_mediums.push_back(WIFI_LAN);
-    }
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client_proxy, Medium::BLUETOOTH, update_index,
-            wifi_lan_result.has_error()
-                ? wifi_lan_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
-  }
-
-  // wifi aware
-  if (options.enable_wifi_aware_listening &&
-      wifi_aware_medium_.IsPcpEnabled() &&
-      !wifi_aware_medium_.IsAcceptingConnections(std::string(service_id))) {
-    ErrorOr<bool> wifi_aware_result =
-        wifi_aware_medium_.StartAcceptingConnections(
-            std::string(service_id), /*channel_name=*/local_endpoint_id,
-            absl::bind_front(
-                &P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler, this,
-                client_proxy, options.listening_endpoint_type));
-    if (wifi_aware_result.has_error()) {
-      LOG(WARNING) << "Failed to start listening for incoming connections on "
-                      "wifi_aware";
-    } else {
-      started_mediums.push_back(WIFI_AWARE_R4);
-    }
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client_proxy, WIFI_AWARE_R4, update_index,
-            wifi_aware_result.has_error()
-                ? wifi_aware_result.error().operation_result_code().value_or(
+            client_proxy, pcp_medium->GetMedium(), update_index,
+            result->has_error()
+                ? result->error().operation_result_code().value_or(
                       OperationResultCode::DETAIL_UNKNOWN)
                 : OperationResultCode::DETAIL_SUCCESS));
   }
@@ -1340,35 +1230,8 @@ P2pClusterPcpHandler::StartListeningForIncomingConnectionsImpl(
 void P2pClusterPcpHandler::StopListeningForIncomingConnectionsImpl(
     ClientProxy* client) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
-  if (wifi_lan_medium_.IsAcceptingConnections(
-          client->GetListeningForIncomingConnectionsServiceId())) {
-    if (!wifi_lan_medium_.StopAcceptingConnections(
-            client->GetListeningForIncomingConnectionsServiceId())) {
-      LOG(WARNING) << "Unable to stop wifi lan from accepting connections.";
-    }
-  }
-  if (wifi_aware_medium_.IsAcceptingConnections(
-          client->GetListeningForIncomingConnectionsServiceId())) {
-    if (!wifi_aware_medium_.StopAcceptingConnections(
-            client->GetListeningForIncomingConnectionsServiceId())) {
-      LOG(WARNING) << "Unable to stop wifi aware from accepting connections.";
-    }
-  }
-  if (bluetooth_medium_.IsAcceptingConnections(
-          client->GetListeningForIncomingConnectionsServiceId())) {
-    if (!bluetooth_medium_.StopAcceptingConnections(
-            client->GetListeningForIncomingConnectionsServiceId())) {
-      LOG(WARNING)
-          << "Unable to stop bluetooth medium from accepting connections.";
-    }
-  }
-
-  if (ble_medium_.IsAcceptingConnections(
-          client->GetListeningForIncomingConnectionsServiceId())) {
-    if (!ble_medium_.StopAcceptingConnections(
-            client->GetListeningForIncomingConnectionsServiceId())) {
-      LOG(WARNING) << "Unable to stop ble medium from accepting connections.";
-    }
+  for (PcpMedium* pcp_medium : pcp_mediums_) {
+    pcp_medium->StopPcpListening(*client);
   }
 }
 
@@ -1646,19 +1509,6 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
                                   std::move(operation_result_with_mediums)};
 }
 
-void P2pClusterPcpHandler::BluetoothConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type,
-    const std::string& service_id, std::unique_ptr<EndpointChannel> channel) {
-  RunOnPcpHandlerThread(
-      "p2p-bt-on-incoming-connection",
-      [this, client, service_id, channel = std::move(channel), device_type]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            ByteArray remote_device_info{channel->GetName()};
-            OnIncomingConnection(client, remote_device_info, std::move(channel),
-                                 BLUETOOTH, device_type);
-          });
-}
-
 ErrorOr<Medium> P2pClusterPcpHandler::StartBluetoothDiscovery(
     ClientProxy* client, const std::string& service_id) {
   // TODO(b/380411884): Remove this check since we shouldn't enable radio by NC.
@@ -1755,63 +1605,6 @@ void P2pClusterPcpHandler::StartBluetoothDiscoveryWithPause(
   }
 }
 
-void P2pClusterPcpHandler::BleConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type, BleSocket socket,
-    const std::string& service_id) {
-  RunOnPcpHandlerThread(
-      "p2p-ble-on-incoming-connection",
-      [this, client, service_id, device_type,
-       socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
-        ByteArray remote_peripheral_info = socket.GetRemotePeripheral().GetId();
-        auto channel = std::make_unique<BleEndpointChannel>(
-            service_id, std::string(remote_peripheral_info), socket);
-
-        OnIncomingConnection(client, remote_peripheral_info, std::move(channel),
-                             BLE, device_type);
-      });
-}
-
-void P2pClusterPcpHandler::BleL2capConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type, BleL2capSocket socket,
-    const std::string& service_id) {
-  RunOnPcpHandlerThread(
-      "p2p-ble-l2cap-on-incoming-connection",
-      [this, client, service_id, device_type,
-       socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
-        ByteArray remote_peripheral_info = socket.GetRemotePeripheral().GetId();
-        auto channel = std::make_unique<BleL2capEndpointChannel>(
-            service_id, std::string(remote_peripheral_info), socket);
-
-        OnIncomingConnection(client, remote_peripheral_info, std::move(channel),
-                             BLE, device_type);
-      });
-}
-
-void P2pClusterPcpHandler::BleConnectionAcceptedHandler2(
-    ClientProxy* client, NearbyDevice::Type device_type,
-    std::unique_ptr<mediums::BleSocket> socket, const std::string& service_id) {
-  RunOnPcpHandlerThread(
-      "p2p-ble-on-incoming-connection",
-      [this, client, service_id, device_type, socket = std::move(socket)]()
-          RUN_ON_PCP_HANDLER_THREAD() mutable {
-            ByteArray remote_peripheral_info =
-                socket->GetRemotePeripheral().GetId();
-            if (socket->GetMedium() == Medium::BLE) {
-              auto channel = std::make_unique<BleEndpointChannel>(
-                  service_id, std::string(remote_peripheral_info),
-                  std::move(socket));
-              OnIncomingConnection(client, remote_peripheral_info,
-                                   std::move(channel), BLE, device_type);
-            } else {
-              auto channel = std::make_unique<BleL2capEndpointChannel>(
-                  service_id, std::string(remote_peripheral_info),
-                  std::move(socket));
-              OnIncomingConnection(client, remote_peripheral_info,
-                                   std::move(channel), BLE, device_type);
-            }
-          });
-}
-
 ErrorOr<Medium> P2pClusterPcpHandler::StartBleScanning(
     ClientProxy* client, const std::string& service_id,
     const DiscoveryOptions& discovery_options) {
@@ -1864,23 +1657,6 @@ void P2pClusterPcpHandler::OnMediumIncomingConnection(
         NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
         OnIncomingConnection(client, remote_endpoint_info, std::move(channel),
                              medium, device_type);
-      });
-}
-
-void P2pClusterPcpHandler::WifiLanConnectionAcceptedHandler(
-    ClientProxy* client, const std::string& local_endpoint_id,
-    NearbyDevice::Type device_type, const std::string& service_id,
-    WifiLanSocket socket) {
-  RunOnPcpHandlerThread(
-      "p2p-wifi-on-incoming-connection",
-      [this, client, local_endpoint_id, service_id, device_type,
-       socket = std::move(socket)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
-        auto channel = std::make_unique<WifiLanEndpointChannel>(
-            service_id, /*channel_name=*/local_endpoint_id, socket);
-        ByteArray remote_service_name_byte{local_endpoint_id};
-
-        OnIncomingConnection(client, remote_service_name_byte,
-                             std::move(channel), WIFI_LAN, device_type);
       });
 }
 
@@ -2012,20 +1788,6 @@ void P2pClusterPcpHandler::WifiAwareServiceLostHandler(
                         wifi_aware_service_info.GetEndpointId(),
                         wifi_aware_service_info.GetEndpointInfo(), service_id,
                         WIFI_AWARE_R4, WebRtcState::kUndefined});
-      });
-}
-
-void P2pClusterPcpHandler::WifiAwareConnectionAcceptedHandler(
-    ClientProxy* client, NearbyDevice::Type device_type,
-    absl::string_view service_id, std::unique_ptr<EndpointChannel> channel) {
-  RunOnPcpHandlerThread(
-      "p2p-wifi-aware-on-incoming-connection",
-      [this, client, service_id = std::string(service_id), device_type,
-       channel = std::move(channel)]() RUN_ON_PCP_HANDLER_THREAD() mutable {
-        ByteArray remote_service_name_byte{channel->GetName()};
-
-        OnIncomingConnection(client, remote_service_name_byte,
-                             std::move(channel), WIFI_AWARE_R4, device_type);
       });
 }
 
