@@ -52,6 +52,7 @@ using BluetoothCredentials = UpgradePathInfo::BluetoothCredentials;
 using WebRtcCredentials = UpgradePathInfo::WebRtcCredentials;
 using Medium = ::nearby::connections::Medium;
 using ::location::nearby::connections::BandwidthUpgradeNegotiationFrame;
+using ::location::nearby::connections::BandwidthUpgradeRetryFrame;
 using ::location::nearby::connections::ConnectionRequestFrame;
 using ::location::nearby::connections::ConnectionResponseFrame;
 using ::location::nearby::connections::PayloadTransferFrame;
@@ -523,6 +524,40 @@ Exception EnsureValidBandwidthUpgradeNegotiationFrame(
   return {Exception::kSuccess};
 }
 
+Exception EnsureValidBandwidthUpgradeRetryFrame(
+    const BandwidthUpgradeRetryFrame& frame) {
+  // An empty `supported_medium` list (`supported_medium_size() == 0`) is valid:
+  // `is_request = true` frames omit mediums when querying the peer, and
+  // empty-list updates are accepted and treated as a no-op by the receiver.
+  //
+  // Reject duplicates instead of enforcing an arbitrary length cap, and reject
+  // `UNKNOWN_MEDIUM` (0) as well as deprecated/reserved `MDNS` (1; omitted from
+  // `BandwidthUpgradeRetryFrame::Medium`, so `Medium_IsValid(1)` is false). For
+  // wire frames, the proto2 closed enum routes unknown values to unknown
+  // fields; the `Medium_IsValid` check below also guards in-memory frames
+  // against out-of-range shifts into `seen_mediums`.
+  static_assert(BandwidthUpgradeRetryFrame::Medium_MIN >= 0 &&
+                    BandwidthUpgradeRetryFrame::Medium_MAX < 64,
+                "Update seen_mediums bitmask width for new Medium values.");
+  uint64_t seen_mediums = 0;
+  for (int medium : frame.supported_medium()) {
+    if (!BandwidthUpgradeRetryFrame::Medium_IsValid(medium) ||
+        medium == BandwidthUpgradeRetryFrame::UNKNOWN_MEDIUM) {
+      LOG(ERROR) << "Invalid supported medium in bandwidth upgrade retry: "
+                 << medium;
+      return {Exception::kInvalidProtocolBuffer};
+    }
+    const uint64_t bit = uint64_t{1} << medium;
+    if ((seen_mediums & bit) != 0) {
+      LOG(ERROR) << "Duplicate supported medium in bandwidth upgrade retry: "
+                 << medium;
+      return {Exception::kInvalidProtocolBuffer};
+    }
+    seen_mediums |= bit;
+  }
+  return {Exception::kSuccess};
+}
+
 }  // namespace
 
 Exception EnsureValidOfflineFrame(
@@ -562,6 +597,15 @@ Exception EnsureValidOfflineFrame(
             offline_frame.v1().bandwidth_upgrade_negotiation());
       }
       LOG(ERROR) << "Missing bandwidth upgrade negotiation";
+      return {Exception::kInvalidProtocolBuffer};
+
+    case V1Frame::BANDWIDTH_UPGRADE_RETRY:
+      if (offline_frame.has_v1() &&
+          offline_frame.v1().has_bandwidth_upgrade_retry()) {
+        return EnsureValidBandwidthUpgradeRetryFrame(
+            offline_frame.v1().bandwidth_upgrade_retry());
+      }
+      LOG(ERROR) << "Missing bandwidth upgrade retry";
       return {Exception::kInvalidProtocolBuffer};
 
     case V1Frame::KEEP_ALIVE:

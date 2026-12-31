@@ -34,6 +34,7 @@ namespace nearby::connections::parser {
 namespace {
 
 using ::location::nearby::connections::BandwidthUpgradeNegotiationFrame;
+using ::location::nearby::connections::BandwidthUpgradeRetryFrame;
 using ::location::nearby::connections::OfflineFrame;
 using ::location::nearby::connections::OsInfo;
 using ::location::nearby::connections::PayloadTransferFrame;
@@ -1284,6 +1285,145 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<AwdlCredentialsValidationTestCase>& info) {
       return std::string(info.param.test_name);
     });
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsOkWithValidBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  offline_frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+  auto* retry_frame =
+      offline_frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  retry_frame->add_supported_medium(BandwidthUpgradeRetryFrame::WIFI_LAN);
+  retry_frame->add_supported_medium(BandwidthUpgradeRetryFrame::BLUETOOTH);
+
+  EXPECT_TRUE(EnsureValidOfflineFrame(offline_frame).Ok());
+}
+
+OfflineFrame MakeEmptyBandwidthUpgradeRetryFrame() {
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  offline_frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+  offline_frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  return offline_frame;
+}
+
+OfflineFrame MakeBandwidthUpgradeRetryFrameWithAllValidMediums() {
+  OfflineFrame offline_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  auto* retry_frame =
+      offline_frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  // third_party/nearby exports to OSS with LITE_RUNTIME protobuf and cannot
+  // depend on Google-internal proto2::contrib::utils::EnumerateEnumValues.
+  // NOLINTNEXTLINE(google3-readability-proto-enum-for-loop)
+  for (int m = BandwidthUpgradeRetryFrame::Medium_MIN;
+       m <= BandwidthUpgradeRetryFrame::Medium_MAX; ++m) {
+    if (BandwidthUpgradeRetryFrame::Medium_IsValid(m) &&
+        m != BandwidthUpgradeRetryFrame::UNKNOWN_MEDIUM) {
+      retry_frame->add_supported_medium(
+          static_cast<BandwidthUpgradeRetryFrame::Medium>(m));
+    }
+  }
+  return offline_frame;
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsOkWithEmptyUpdateBandwidthUpgradeRetryFrame) {
+  OfflineFrame empty_update = MakeEmptyBandwidthUpgradeRetryFrame();
+
+  EXPECT_TRUE(EnsureValidOfflineFrame(empty_update).Ok());
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsOkWithRequestBandwidthUpgradeRetryFrame) {
+  OfflineFrame request_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  request_frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_retry()
+      ->set_is_request(true);
+
+  EXPECT_TRUE(EnsureValidOfflineFrame(request_frame).Ok());
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithMissingBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame;
+  offline_frame.set_version(OfflineFrame::V1);
+  offline_frame.mutable_v1()->set_type(V1Frame::BANDWIDTH_UPGRADE_RETRY);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsOkWithAllDistinctMediumsInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame =
+      MakeBandwidthUpgradeRetryFrameWithAllValidMediums();
+
+  EXPECT_TRUE(EnsureValidOfflineFrame(offline_frame).Ok());
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithDuplicateMediumInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  auto* retry_frame =
+      offline_frame.mutable_v1()->mutable_bandwidth_upgrade_retry();
+  retry_frame->add_supported_medium(BandwidthUpgradeRetryFrame::WIFI_LAN);
+  retry_frame->add_supported_medium(BandwidthUpgradeRetryFrame::BLUETOOTH);
+  retry_frame->add_supported_medium(BandwidthUpgradeRetryFrame::WIFI_LAN);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithUnknownMediumInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  offline_frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_retry()
+      ->add_supported_medium(BandwidthUpgradeRetryFrame::UNKNOWN_MEDIUM);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithDeprecatedMdnsMediumInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  // Value 1 (deprecated MDNS) is reserved in BandwidthUpgradeRetryFrame::Medium
+  // and must be rejected as invalid. Bypass add_supported_medium()'s debug-only
+  // ValidateEnum assertion.
+  offline_frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_retry()
+      ->mutable_supported_medium()
+      ->Add(1);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithNegativeMediumInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  // Bypass add_supported_medium()'s debug-only ValidateEnum assertion.
+  offline_frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_retry()
+      ->mutable_supported_medium()
+      ->Add(-1);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
+
+TEST(OfflineFramesValidatorTest,
+     ValidatesAsFailWithOutOfRangeMediumInBandwidthUpgradeRetryFrame) {
+  OfflineFrame offline_frame = MakeEmptyBandwidthUpgradeRetryFrame();
+  // Bypass add_supported_medium()'s debug-only ValidateEnum assertion.
+  offline_frame.mutable_v1()
+      ->mutable_bandwidth_upgrade_retry()
+      ->mutable_supported_medium()
+      ->Add(64);
+
+  EXPECT_EQ(EnsureValidOfflineFrame(offline_frame).value,
+            Exception::kInvalidProtocolBuffer);
+}
 
 }  // namespace
 }  // namespace nearby::connections::parser
