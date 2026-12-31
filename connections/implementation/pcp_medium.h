@@ -18,6 +18,7 @@
 #include <optional>
 
 #include "absl/base/nullability.h"
+#include "absl/strings/string_view.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/pcp_medium_types.h"
 #include "connections/status.h"
@@ -87,6 +88,25 @@ class PcpMedium {
   // `client.StartedListeningForIncomingConnections(...)` was called for the
   // active listening service ID before invoking this method.
   virtual void StopPcpListening(ClientProxy& client) {}
+
+  // Returns whether this medium supports discovery when `low_power` is set in
+  // DiscoveryOptions.
+  virtual bool SupportsLowPowerDiscovery() const { return false; }
+
+  // Starts discovery on this medium for `client`. `client` must remain alive
+  // until StopPcpDiscovery() completes (or discovery fails). Returns
+  // std::nullopt if discovery was paused or skipped without recording an
+  // operation result, GetMedium() on success, or Error(OperationResultCode) on
+  // failure.
+  virtual std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpDiscovery(ClientProxy& client, const PcpDiscoveryParams& params,
+                    PcpDiscoveryCallbacks callbacks) {
+    return std::nullopt;
+  }
+
+  // Stops discovery on this medium for `client` and `service_id`.
+  virtual void StopPcpDiscovery(ClientProxy& client,
+                                absl::string_view service_id) {}
 
   // Establishes an outgoing connection to `endpoint` on behalf of `client`.
   //
