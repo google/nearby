@@ -28,6 +28,7 @@
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "connections/implementation/endpoint_channel_manager.h"
+#include "connections/implementation/endpoint_manager.h"
 #include "connections/implementation/flags/nearby_connections_feature_flags.h"
 #include "connections/implementation/offline_frames.h"
 #include "connections/implementation/simulation_user.h"
@@ -130,8 +131,8 @@ class PayloadSimulationUser : public SimulationUser {
     std::string bytes = parser::ForDataPayloadTransfer(header, chunk);
     offline_frame.ParseFromString(bytes);
 
-    pm_.OnIncomingFrame(offline_frame, from_payload_id, &client_,
-                        Medium::WIFI_HOTSPOT);
+    EXPECT_TRUE(pm_.OnIncomingFrame(offline_frame, from_payload_id, &client_,
+                                    Medium::WIFI_HOTSPOT));
   }
 
   void SetCustomSavePath(const std::string& path) {
@@ -156,8 +157,8 @@ class PayloadSimulationUser : public SimulationUser {
     std::string bytes = parser::ForDataPayloadTransfer(header, chunk);
     offline_frame.ParseFromString(bytes);
 
-    pm_.OnIncomingFrame(offline_frame, discovered_.endpoint_id, &client_,
-                        Medium::WIFI_LAN);
+    EXPECT_TRUE(pm_.OnIncomingFrame(offline_frame, discovered_.endpoint_id,
+                                    &client_, Medium::WIFI_LAN));
   }
 
   Status CancelPayload() {
@@ -747,6 +748,44 @@ TEST(PayloadManagerTransferSummaryTest,
           /*total_bytes=*/100, /*start_offset=*/0, absl::ZeroDuration(),
           Medium::WIFI_LAN),
       AllOf(HasSubstr("duration=0 ms"), HasSubstr("throughput=N/A")));
+}
+
+TEST(PayloadManagerFrameFilteringTest, OnIncomingFrameFiltersByFrameType) {
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  ClientProxy client;
+  PayloadManager pm(em);
+
+  ExceptionOr<OfflineFrame> keep_alive =
+      parser::FromBytes(parser::ForKeepAlive(/*ack=*/false, /*seq_num=*/1));
+  ASSERT_TRUE(keep_alive.ok());
+  EXPECT_FALSE(pm.OnIncomingFrame(keep_alive.result(), "endpoint_id", &client,
+                                  Medium::WIFI_LAN));
+
+  PayloadTransferFrame::PayloadHeader header;
+  header.set_id(42);
+  header.set_type(PayloadTransferFrame::PayloadHeader::BYTES);
+  header.set_total_size(4);
+  PayloadTransferFrame::PayloadChunk chunk;
+  chunk.set_body("test");
+  chunk.set_offset(0);
+  chunk.set_flags(1);
+  ExceptionOr<OfflineFrame> payload_frame =
+      parser::FromBytes(parser::ForDataPayloadTransfer(header, chunk));
+  ASSERT_TRUE(payload_frame.ok());
+  // Before connection is accepted, PAYLOAD_TRANSFER frames are blocked and
+  // still consumed (returning true).
+  EXPECT_TRUE(pm.OnIncomingFrame(payload_frame.result(), "endpoint_id", &client,
+                                 Medium::WIFI_LAN));
+
+  // After connection is accepted, PAYLOAD_TRANSFER frames are processed and
+  // still return true.
+  client.OnConnectionInitiated("endpoint_id", {}, {}, {}, "token");
+  client.OnConnectionAccepted("endpoint_id");
+  EXPECT_TRUE(pm.OnIncomingFrame(payload_frame.result(), "endpoint_id", &client,
+                                 Medium::WIFI_LAN));
+
+  pm.DisconnectFromEndpointManager();
 }
 
 INSTANTIATE_TEST_SUITE_P(ParametrisedPayloadManagerTest, PayloadManagerTest,

@@ -85,6 +85,7 @@
 namespace nearby::connections {
 namespace {
 
+using ::location::nearby::connections::OfflineFrame;
 using ::location::nearby::connections::OsInfo;
 using ::location::nearby::proto::connections::Medium;
 using ::location::nearby::proto::connections::OperationResultCode;
@@ -2029,13 +2030,19 @@ TEST_P(BasePcpHandlerTest, OnIncomingFrameChangesState) {
       .Times(AtLeast(0));
   EXPECT_EQ(pcp_handler.AcceptConnection(client_.get(), endpoint_id, {}),
             Status{Status::kSuccess});
+  ExceptionOr<OfflineFrame> keep_alive =
+      parser::FromBytes(parser::ForKeepAlive(/*ack=*/false, /*seq_num=*/1));
+  ASSERT_TRUE(keep_alive.ok());
+  EXPECT_FALSE(pcp_handler.OnIncomingFrame(keep_alive.result(), endpoint_id,
+                                           client_.get(), connect_medium));
+  EXPECT_FALSE(client_->IsConnectedToEndpoint(endpoint_id));
   LOG(INFO) << "Simulating remote accept: id=" << endpoint_id;
   OsInfo os_info;
   auto frame = parser::FromBytes(
       parser::ForConnectionResponse(Status::kSuccess, os_info, "device_name"));
   EXPECT_CALL(mock_connection_listener_.bandwidth_changed_cb, Call).Times(1);
-  pcp_handler.OnIncomingFrame(frame.result(), endpoint_id, client_.get(),
-                              connect_medium);
+  EXPECT_TRUE(pcp_handler.OnIncomingFrame(frame.result(), endpoint_id,
+                                          client_.get(), connect_medium));
   LOG(INFO) << "Closing connection: id=" << endpoint_id;
   channel_b->Close();
   bwu.Shutdown();
@@ -2068,18 +2075,52 @@ TEST_P(BasePcpHandlerTest, OnIncomingFrameDuplicateFrameDoesNotDeadlock) {
       .Times(AtLeast(0));
   EXPECT_EQ(pcp_handler.AcceptConnection(client_.get(), endpoint_id, {}),
             Status{Status::kSuccess});
+  ExceptionOr<OfflineFrame> keep_alive =
+      parser::FromBytes(parser::ForKeepAlive(/*ack=*/false, /*seq_num=*/1));
+  ASSERT_TRUE(keep_alive.ok());
+  EXPECT_FALSE(pcp_handler.OnIncomingFrame(keep_alive.result(), endpoint_id,
+                                           client_.get(), connect_medium));
+  EXPECT_FALSE(client_->IsConnectedToEndpoint(endpoint_id));
   LOG(INFO) << "Simulating remote accept: id=" << endpoint_id;
   OsInfo os_info;
   auto frame = parser::FromBytes(
       parser::ForConnectionResponse(Status::kSuccess, os_info, "device_name"));
   EXPECT_CALL(mock_connection_listener_.bandwidth_changed_cb, Call).Times(1);
-  pcp_handler.OnIncomingFrame(frame.result(), endpoint_id, client_.get(),
-                              connect_medium);
+  EXPECT_TRUE(pcp_handler.OnIncomingFrame(frame.result(), endpoint_id,
+                                          client_.get(), connect_medium));
   LOG(INFO) << "Simulating duplicate remote accept: id=" << endpoint_id;
-  pcp_handler.OnIncomingFrame(frame.result(), endpoint_id, client_.get(),
-                              connect_medium);
+  EXPECT_TRUE(pcp_handler.OnIncomingFrame(frame.result(), endpoint_id,
+                                          client_.get(), connect_medium));
   LOG(INFO) << "Closing connection: id=" << endpoint_id;
   channel_b->Close();
+  bwu.Shutdown();
+  pcp_handler.DisconnectFromEndpointManager();
+  env_.Stop();
+}
+
+TEST_P(BasePcpHandlerTest,
+       OnIncomingFrameReturnsFalseForNonMatchingOrUnknownEndpoint) {
+  env_.Start();
+  Mediums m;
+  EndpointChannelManager ecm;
+  EndpointManager em(&ecm);
+  BwuManager bwu(m, em, ecm, {}, {});
+  MockPcpHandler pcp_handler(&m, &em, &ecm, &bwu);
+
+  ExceptionOr<OfflineFrame> keep_alive =
+      parser::FromBytes(parser::ForKeepAlive(/*ack=*/false, /*seq_num=*/1));
+  ASSERT_TRUE(keep_alive.ok());
+  EXPECT_FALSE(pcp_handler.OnIncomingFrame(keep_alive.result(), "unknown_ep",
+                                           client_.get(), Medium::BLUETOOTH));
+
+  OsInfo os_info;
+  ExceptionOr<OfflineFrame> connection_response = parser::FromBytes(
+      parser::ForConnectionResponse(Status::kSuccess, os_info, "device_name"));
+  ASSERT_TRUE(connection_response.ok());
+  EXPECT_FALSE(pcp_handler.OnIncomingFrame(connection_response.result(),
+                                           "unknown_ep", client_.get(),
+                                           Medium::BLUETOOTH));
+
   bwu.Shutdown();
   pcp_handler.DisconnectFromEndpointManager();
   env_.Stop();

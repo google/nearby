@@ -27,6 +27,7 @@
 #include "connections/implementation/analytics/analytics_recorder.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_manager.h"
+#include "connections/implementation/offline_frames.h"
 #include "connections/implementation/pending_payload.h"
 #include "connections/implementation/proto/offline_wire_formats.pb.h"
 #include "connections/payload.h"
@@ -61,7 +62,7 @@ PayloadManager::PayloadManager(EndpointManager& endpoint_manager)
                                 payload_status_update_executor_, shutdown_),
       outgoing_payload_manager_(endpoint_manager,
                                 payload_status_update_executor_, shutdown_) {
-  endpoint_manager_->RegisterFrameProcessor(V1Frame::PAYLOAD_TRANSFER, this);
+  endpoint_manager_->RegisterFrameProcessor(this);
 }
 
 void PayloadManager::CancelAllPayloads() {
@@ -73,7 +74,7 @@ void PayloadManager::CancelAllPayloads() {
 void PayloadManager::DisconnectFromEndpointManager() {
   if (shutdown_.exchange(true)) return;
   // Unregister ourselves from the FrameProcessors.
-  endpoint_manager_->UnregisterFrameProcessor(V1Frame::PAYLOAD_TRANSFER, this);
+  endpoint_manager_->UnregisterFrameProcessor(this);
 }
 
 PayloadManager::~PayloadManager() {
@@ -126,19 +127,22 @@ Status PayloadManager::CancelPayload(ClientProxy* client,
 }
 
 // @EndpointManagerDataPool
-void PayloadManager::OnIncomingFrame(
-    OfflineFrame& offline_frame, const std::string& from_endpoint_id,
+bool PayloadManager::OnIncomingFrame(
+    const OfflineFrame& offline_frame, const std::string& from_endpoint_id,
     ClientProxy* to_client,
     location::nearby::proto::connections::Medium current_medium) {
-  PayloadTransferFrame& frame =
-      *offline_frame.mutable_v1()->mutable_payload_transfer();
+  if (parser::GetFrameType(offline_frame) != V1Frame::PAYLOAD_TRANSFER) {
+    return false;
+  }
+
+  const PayloadTransferFrame& frame = offline_frame.v1().payload_transfer();
 
   // Block any payload before the connection been accepted by both sides
   // to prevent unauthorized transfer.
   if (!to_client->IsConnectedToEndpoint(from_endpoint_id)) {
     VLOG(1) << "PayloadManager skipped process payloads before PCP connected, "
             << frame.payload_header().id();
-    return;
+    return true;
   }
 
   switch (frame.packet_type()) {
@@ -161,6 +165,7 @@ void PayloadManager::OnIncomingFrame(
                    << this << "; endpoint_id=" << from_endpoint_id;
       break;
   }
+  return true;
 }
 
 void PayloadManager::OnEndpointDisconnect(
@@ -215,7 +220,7 @@ void PayloadManager::OnEndpointDisconnect(
 // @EndpointManagerDataPool
 void PayloadManager::ProcessControlPacket(
     ClientProxy* to_client, const std::string& from_endpoint_id,
-    PayloadTransferFrame& payload_transfer_frame) {
+    const PayloadTransferFrame& payload_transfer_frame) {
   if (incoming_payload_manager_.ProcessControlPacket(
           to_client, from_endpoint_id, payload_transfer_frame)) {
     return;

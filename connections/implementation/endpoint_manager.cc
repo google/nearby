@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
@@ -81,10 +82,8 @@ class EndpointManager::ScopedFrameProcessor {
  public:
   ScopedFrameProcessor() = default;
   ScopedFrameProcessor(EndpointManager* endpoint_manager,
-                       V1Frame::FrameType frame_type, FrameProcessor* processor)
-      : endpoint_manager_(endpoint_manager),
-        frame_type_(frame_type),
-        processor_(processor) {}
+                       FrameProcessor* processor)
+      : endpoint_manager_(endpoint_manager), processor_(processor) {}
 
   ScopedFrameProcessor(const ScopedFrameProcessor&) = delete;
   ScopedFrameProcessor& operator=(const ScopedFrameProcessor&) = delete;
@@ -92,7 +91,7 @@ class EndpointManager::ScopedFrameProcessor {
   ~ScopedFrameProcessor()
       ABSL_LOCKS_EXCLUDED(endpoint_manager_->frame_processors_lock_) {
     if (processor_ != nullptr) {
-      endpoint_manager_->ReleaseFrameProcessor(frame_type_, processor_);
+      endpoint_manager_->ReleaseFrameProcessor(processor_);
     }
   }
 
@@ -104,7 +103,6 @@ class EndpointManager::ScopedFrameProcessor {
 
  private:
   EndpointManager* const endpoint_manager_ = nullptr;
-  const V1Frame::FrameType frame_type_ = V1Frame::UNKNOWN_FRAME_TYPE;
   FrameProcessor* const processor_ = nullptr;
 };
 
@@ -233,6 +231,7 @@ ExceptionOr<bool> EndpointManager::HandleData(
     const std::string& endpoint_id, ClientProxy* client,
     std::shared_ptr<EndpointChannel> endpoint_channel) {
   bool try_decrypting = !endpoint_channel->IsEncrypted();
+  std::vector<FrameProcessor*> processors;
   // Read as much as we can from the healthy EndpointChannel - when it is no
   // longer in good shape (i.e. our read from it throws an Exception), our
   // super class will loop back around and try our luck in case there's been
@@ -281,7 +280,8 @@ ExceptionOr<bool> EndpointManager::HandleData(
     }
     OfflineFrame& frame = wrapped_frame.result();
 
-    // Route the incoming offlineFrame to its registered processor.
+    // Route the incoming offlineFrame to registered processors in registration
+    // order.
     V1Frame::FrameType frame_type = parser::GetFrameType(frame);
     if (client->HasPendingConnectionToEndpoint(endpoint_id) &&
         !IsAllowedPreConfirmationFrameType(frame_type)) {
@@ -291,8 +291,25 @@ ExceptionOr<bool> EndpointManager::HandleData(
       continue;
     }
 
-    ScopedFrameProcessor frame_processor = AcquireFrameProcessor(frame_type);
-    if (!frame_processor) {
+    {
+      absl::MutexLock lock(frame_processors_lock_);
+      processors = frame_processors_;
+    }
+
+    bool frame_processed = false;
+    for (FrameProcessor* processor : processors) {
+      ScopedFrameProcessor frame_processor = AcquireFrameProcessor(processor);
+      if (!frame_processor) {
+        continue;
+      }
+      if (frame_processor->OnIncomingFrame(frame, endpoint_id, client,
+                                           endpoint_channel->GetMedium())) {
+        frame_processed = true;
+        break;
+      }
+    }
+
+    if (!frame_processed) {
       // report messages without handlers, except KEEP_ALIVE, which has
       // no explicit handler.
       if (frame_type == V1Frame::KEEP_ALIVE) {
@@ -324,11 +341,7 @@ ExceptionOr<bool> EndpointManager::HandleData(
         LOG(ERROR) << "Unhandled message: endpoint_id=" << endpoint_id
                    << ", frame type=" << V1Frame::FrameType_Name(frame_type);
       }
-      continue;
     }
-
-    frame_processor->OnIncomingFrame(frame, endpoint_id, client,
-                                     endpoint_channel->GetMedium());
   }
 }
 
@@ -487,70 +500,53 @@ EndpointManager::~EndpointManager() {
 }
 
 void EndpointManager::RegisterFrameProcessor(
-    V1Frame::FrameType frame_type,
     EndpointManager::FrameProcessor* absl_nonnull processor) {
   absl::MutexLock lock(frame_processors_lock_);
-  bool inserted =
-      frame_processors_.insert_or_assign(frame_type, processor).second;
-  if (inserted) {
-    VLOG(1) << "EndpointManager received request to add registration "
-               "of frame processor "
-            << processor << " for frame type "
-            << V1Frame::FrameType_Name(frame_type) << ", self=" << this;
-  } else {
-    LOG(INFO) << "EndpointManager received request to update "
-                 "registration of frame processor "
-              << processor << " for frame type "
-              << V1Frame::FrameType_Name(frame_type) << ", self=" << this;
+  if (absl::c_find(frame_processors_, processor) != frame_processors_.end()) {
+    LOG(INFO) << "EndpointManager frame processor " << processor
+              << " is already registered, self=" << this;
+    return;
   }
+  frame_processors_.push_back(processor);
+  VLOG(1) << "EndpointManager received request to add registration "
+             "of frame processor "
+          << processor << ", self=" << this;
 }
 
 void EndpointManager::UnregisterFrameProcessor(
-    V1Frame::FrameType frame_type,
     const EndpointManager::FrameProcessor* absl_nullable processor) {
   LOG(INFO) << "UnregisterFrameProcessor [enter]: processor =" << processor;
   if (processor == nullptr) return;
   absl::MutexLock lock(frame_processors_lock_);
-  auto it = frame_processors_.find(frame_type);
+  auto it = absl::c_find(frame_processors_, processor);
   if (it != frame_processors_.end()) {
-    if (it->second == processor) {
-      frame_processors_.erase(it);
-      LOG(INFO) << "EndpointManager unregister frame processor " << processor
-                << " for frame type " << V1Frame::FrameType_Name(frame_type)
-                << ", self=" << this;
-    } else {
-      LOG(INFO) << "EndpointManager cannot unregister frame processor "
-                << processor << " because it is not registered for frame type "
-                << V1Frame::FrameType_Name(frame_type)
-                << ", expected=" << it->second;
-    }
+    frame_processors_.erase(it);
+    LOG(INFO) << "EndpointManager unregister frame processor " << processor
+              << ", self=" << this;
   } else {
     LOG(INFO) << "UnregisterFrameProcessor [not found]: processor="
               << processor;
   }
-  auto no_active_calls = [this, frame_type, processor]() {
+  auto no_active_calls = [this, processor]() {
     frame_processors_lock_.AssertReaderHeld();
-    return !active_frame_processors_.contains({frame_type, processor});
+    return !active_frame_processors_.contains(processor);
   };
   frame_processors_lock_.Await(absl::Condition(&no_active_calls));
 }
 
 EndpointManager::ScopedFrameProcessor EndpointManager::AcquireFrameProcessor(
-    V1Frame::FrameType frame_type) {
+    FrameProcessor* processor) {
   absl::MutexLock lock(frame_processors_lock_);
-  auto it = frame_processors_.find(frame_type);
-  if (it == frame_processors_.end()) {
+  if (absl::c_find(frame_processors_, processor) == frame_processors_.end()) {
     return ScopedFrameProcessor();
   }
-  FrameProcessor* processor = it->second;
-  ++active_frame_processors_[{frame_type, processor}];
-  return ScopedFrameProcessor(this, frame_type, processor);
+  ++active_frame_processors_[processor];
+  return ScopedFrameProcessor(this, processor);
 }
 
-void EndpointManager::ReleaseFrameProcessor(V1Frame::FrameType frame_type,
-                                            const FrameProcessor* processor) {
+void EndpointManager::ReleaseFrameProcessor(const FrameProcessor* processor) {
   absl::MutexLock lock(frame_processors_lock_);
-  auto it = active_frame_processors_.find({frame_type, processor});
+  auto it = active_frame_processors_.find(processor);
   if (it != active_frame_processors_.end() && --it->second == 0) {
     active_frame_processors_.erase(it);
   }
@@ -932,29 +928,24 @@ EndpointManager::NotifyFrameProcessorsOnEndpointDisconnect(
     const std::string& endpoint_id, DisconnectionReason reason) {
   LOG(INFO) << "NotifyFrameProcessorsOnEndpointDisconnect: client=" << client
             << "; service_id=" << service_id << "; endpoint_id=" << endpoint_id;
-  std::vector<V1Frame::FrameType> frame_types;
+  std::vector<FrameProcessor*> processors;
   {
     absl::MutexLock lock(frame_processors_lock_);
-    auto total_size = frame_processors_.size();
-    LOG(INFO) << "Total frame processors: " << total_size;
-    frame_types.reserve(total_size);
-    for (const auto& [frame_type, processor] : frame_processors_) {
-      frame_types.push_back(frame_type);
-    }
+    LOG(INFO) << "Total frame processors: " << frame_processors_.size();
+    processors = frame_processors_;
   }
   std::vector<std::shared_ptr<absl::Notification>> barriers;
-  barriers.reserve(frame_types.size());
+  barriers.reserve(processors.size());
 
   int valid = 0;
-  for (V1Frame::FrameType frame_type : frame_types) {
-    ScopedFrameProcessor processor = AcquireFrameProcessor(frame_type);
-    LOG(INFO) << "processor=" << processor.get()
-              << "; frame type=" << V1Frame::FrameType_Name(frame_type);
-    if (processor) {
+  for (FrameProcessor* processor : processors) {
+    ScopedFrameProcessor scoped_processor = AcquireFrameProcessor(processor);
+    LOG(INFO) << "processor=" << scoped_processor.get();
+    if (scoped_processor) {
       valid++;
       auto barrier = std::make_shared<absl::Notification>();
-      processor->OnEndpointDisconnect(client, service_id, endpoint_id, barrier,
-                                      reason);
+      scoped_processor->OnEndpointDisconnect(client, service_id, endpoint_id,
+                                             barrier, reason);
       barriers.push_back(std::move(barrier));
     }
   }

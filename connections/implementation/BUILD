@@ -268,6 +268,7 @@ cc_library(
         "//internal/platform:types",
         "//internal/platform/implementation:types",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -842,6 +843,7 @@ cc_test(
     ],
     deps = [
         ":endpoint_channel",
+        ":endpoint_manager",
         ":internal",
         ":internal_test",
         ":offline_frames",

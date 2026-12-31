@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -69,15 +68,11 @@ class EndpointManager {
     virtual ~FrameProcessor() = default;
 
     // @EndpointManagerReaderThread
-    // Called for every incoming frame of registered type.
-    // NOTE(OfflineFrame& frame):
-    // For large payload in data phase, resources may be saved if data is moved,
-    // rather than copied (if passing data by reference is not an option).
-    // To achieve that, OfflineFrame needs to be either mutabe lvalue reference,
-    // or rvalue reference. Rvalue references are discouraged by go/cstyle,
-    // and that leaves us with mutable lvalue reference.
-    virtual void OnIncomingFrame(
-        location::nearby::connections::OfflineFrame& offline_frame,
+    // Called for every incoming frame. Returns true if the frame was processed
+    // (in which case it will not be forwarded to subsequent processors), or
+    // false if this processor does not handle the frame.
+    virtual bool OnIncomingFrame(
+        const location::nearby::connections::OfflineFrame& offline_frame,
         const std::string& from_endpoint_id, ClientProxy* to_client,
         location::nearby::proto::connections::Medium current_medium) = 0;
 
@@ -99,18 +94,15 @@ class EndpointManager {
   // Invoked from the constructors of the various *Manager components that make
   // up the OfflineServiceController implementation.
   // FrameProcessor* instances are of dynamic duration and survive all sessions.
+  // Processors are invoked in registration order; registering an already
+  // registered processor is a no-op.
   // Blocks until registration is complete.
-  void RegisterFrameProcessor(
-      location::nearby::connections::V1Frame::FrameType frame_type,
-      FrameProcessor* absl_nonnull processor)
+  void RegisterFrameProcessor(FrameProcessor* absl_nonnull processor)
       ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
-  // Unregisters `processor` for `frame_type` and blocks until any in-flight
-  // `OnIncomingFrame` or `OnEndpointDisconnect` callbacks for `(frame_type,
-  // processor)` complete. Must not be called synchronously from within
-  // `processor`'s own callback for the same `frame_type`.
-  void UnregisterFrameProcessor(
-      location::nearby::connections::V1Frame::FrameType frame_type,
-      const FrameProcessor* absl_nullable processor)
+  // Unregisters `processor` and blocks until any in-flight `OnIncomingFrame` or
+  // `OnEndpointDisconnect` callbacks for `processor` complete. Must not be
+  // called synchronously from within `processor`'s own callback.
+  void UnregisterFrameProcessor(const FrameProcessor* absl_nullable processor)
       ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
 
   // Invoked from the different PcpHandler implementations (of which there can
@@ -208,12 +200,9 @@ class EndpointManager {
   // frame_processors_lock_ across callbacks.
   class ScopedFrameProcessor;
 
-  ScopedFrameProcessor AcquireFrameProcessor(
-      location::nearby::connections::V1Frame::FrameType frame_type)
+  ScopedFrameProcessor AcquireFrameProcessor(FrameProcessor* processor)
       ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
-  void ReleaseFrameProcessor(
-      location::nearby::connections::V1Frame::FrameType frame_type,
-      const FrameProcessor* processor)
+  void ReleaseFrameProcessor(const FrameProcessor* processor)
       ABSL_LOCKS_EXCLUDED(frame_processors_lock_);
 
   ExceptionOr<bool> HandleData(
@@ -282,17 +271,13 @@ class EndpointManager {
   EndpointChannelManager* channel_manager_;
 
   absl::Mutex frame_processors_lock_;
-  absl::flat_hash_map<location::nearby::connections::V1Frame::FrameType,
-                      FrameProcessor* absl_nonnull>
-      frame_processors_ ABSL_GUARDED_BY(frame_processors_lock_);
-  // Tracks the number of in-flight callbacks per `(FrameType, FrameProcessor*)`
-  // so `UnregisterFrameProcessor` waits for active callbacks to finish before
+  std::vector<FrameProcessor* absl_nonnull> frame_processors_
+      ABSL_GUARDED_BY(frame_processors_lock_);
+  // Tracks the number of in-flight callbacks per `FrameProcessor*` so
+  // `UnregisterFrameProcessor` waits for active callbacks to finish before
   // returning without holding `frame_processors_lock_` across callbacks.
-  absl::flat_hash_map<
-      std::pair<location::nearby::connections::V1Frame::FrameType,
-                const FrameProcessor*>,
-      int>
-      active_frame_processors_ ABSL_GUARDED_BY(frame_processors_lock_);
+  absl::flat_hash_map<const FrameProcessor*, int> active_frame_processors_
+      ABSL_GUARDED_BY(frame_processors_lock_);
 
   // We keep track of all registered channel endpoints here.
   absl::flat_hash_map<std::string, std::unique_ptr<EndpointState>> endpoints_;

@@ -214,8 +214,7 @@ void BasePcpHandler::DisconnectFromEndpointManager() {
   LOG(INFO) << "BasePcpHandler(" << strategy_.GetName()
             << ") unregister from EPM.";
   // Unregister ourselves from EPM message dispatcher.
-  endpoint_manager_->UnregisterFrameProcessor(V1Frame::CONNECTION_RESPONSE,
-                                              this);
+  endpoint_manager_->UnregisterFrameProcessor(this);
 }
 
 std::pair<Status, std::vector<ConnectionInfoVariant>>
@@ -908,7 +907,7 @@ void BasePcpHandler::RegisterDeviceAfterEncryptionSuccess(
             << endpoint_id;
 
   // Set ourselves up so that we receive all acceptance/rejection messages
-  endpoint_manager_->RegisterFrameProcessor(V1Frame::CONNECTION_RESPONSE, this);
+  endpoint_manager_->RegisterFrameProcessor(this);
 
   ConnectionOptions connection_options =
       pending_connection_info.connection_options;
@@ -1790,23 +1789,38 @@ Status BasePcpHandler::RejectConnection(ClientProxy* client,
                        client->GetClientId(), &response);
 }
 
-void BasePcpHandler::OnIncomingFrame(
-    OfflineFrame& frame, const std::string& endpoint_id, ClientProxy* client,
-    location::nearby::proto::connections::Medium medium) {
+bool BasePcpHandler::OnIncomingFrame(
+    const OfflineFrame& frame, const std::string& endpoint_id,
+    ClientProxy* client, location::nearby::proto::connections::Medium medium) {
+  if (parser::GetFrameType(frame) != V1Frame::CONNECTION_RESPONSE) {
+    return false;
+  }
   absl::Notification notification;
+  bool processed = false;
   bool scheduled = RunOnPcpHandlerThread(
-      "incoming-frame", [this, client, endpoint_id, frame, &notification]() {
+      "incoming-frame",
+      [this, client, endpoint_id, frame, &processed, &notification]() {
         NEARBY_DCHECK_ON_EXECUTOR(serial_executor_);
         absl::Cleanup release_caller = [&notification] {
           notification.Notify();
         };
         LOG(INFO) << "OnConnectionResponse: endpoint_id=" << endpoint_id;
 
-        if (client->HasRemoteEndpointResponded(endpoint_id)) {
+        if (client->HasRemoteEndpointResponded(endpoint_id) ||
+            client->IsConnectedToEndpoint(endpoint_id)) {
           LOG(INFO) << "OnConnectionResponse: already handled; endpoint_id="
+                    << endpoint_id;
+          processed = true;
+          return;
+        }
+
+        if (!pending_connections_.contains(endpoint_id)) {
+          LOG(INFO) << "OnConnectionResponse: no pending connection; "
+                       "endpoint_id="
                     << endpoint_id;
           return;
         }
+        processed = true;
 
         const ConnectionResponseFrame& connection_response =
             frame.v1().connection_response();
@@ -1856,6 +1870,7 @@ void BasePcpHandler::OnIncomingFrame(
   if (scheduled) {
     notification.WaitForNotification();
   }
+  return processed;
 }
 
 void BasePcpHandler::OnEndpointDisconnect(

@@ -73,10 +73,10 @@ class OutgoingPayloadManager {
   // @EndpointManagerDataPool
   // Returns true if `payload_transfer_frame` matched a tracked outgoing
   // payload.
-  bool ProcessControlPacket(ClientProxy* to_client,
-                            const std::string& from_endpoint_id,
-                            location::nearby::connections::PayloadTransferFrame&
-                                payload_transfer_frame);
+  bool ProcessControlPacket(
+      ClientProxy* to_client, const std::string& from_endpoint_id,
+      const location::nearby::connections::PayloadTransferFrame&
+          payload_transfer_frame);
 
  private:
   // Information about an endpoint for a particular payload.

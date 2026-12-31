@@ -752,7 +752,7 @@ void OutgoingPayloadManager::HandleSuccessfulOutgoingChunk(
 // @EndpointManagerDataPool
 bool OutgoingPayloadManager::ProcessControlPacket(
     ClientProxy* to_client, const std::string& from_endpoint_id,
-    PayloadTransferFrame& payload_transfer_frame) {
+    const PayloadTransferFrame& payload_transfer_frame) {
   const PayloadTransferFrame::PayloadHeader& payload_header =
       payload_transfer_frame.payload_header();
   const PayloadTransferFrame::ControlMessage& control_message =

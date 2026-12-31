@@ -94,7 +94,7 @@ class BwuManager : public EndpointManager::FrameProcessor {
   // This is also an entry point for handling messages for both outbound and
   // inbound BWU protocol.
   // @EndpointManagerReaderThread
-  void OnIncomingFrame(location::nearby::connections::OfflineFrame& frame,
+  bool OnIncomingFrame(const location::nearby::connections::OfflineFrame& frame,
                        const std::string& endpoint_id, ClientProxy* client,
                        Medium medium) override;
 

@@ -5192,5 +5192,21 @@ TEST_F(BwuManagerBaseTest, CancelUpgradesForClient_SingleMediumFlagDisabled) {
   bwu_manager->Shutdown();
 }
 
+TEST_F(BwuManagerTest, OnIncomingFrameFiltersByFrameType) {
+  ExceptionOr<OfflineFrame> keep_alive =
+      parser::FromBytes(parser::ForKeepAlive(/*ack=*/false, /*seq_num=*/1));
+  ASSERT_TRUE(keep_alive.ok());
+  EXPECT_FALSE(bwu_manager_->OnIncomingFrame(keep_alive.result(),
+                                             std::string(kEndpointId1),
+                                             &client_, Medium::BLUETOOTH));
+
+  ExceptionOr<OfflineFrame> last_write_frame =
+      parser::FromBytes(parser::ForBwuLastWrite());
+  ASSERT_TRUE(last_write_frame.ok());
+  EXPECT_TRUE(bwu_manager_->OnIncomingFrame(last_write_frame.result(),
+                                            std::string(kEndpointId1), &client_,
+                                            Medium::BLUETOOTH));
+}
+
 }  // namespace
 }  // namespace nearby::connections

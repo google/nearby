@@ -159,8 +159,8 @@ class BasePcpHandler : public PcpHandler,
                           const std::string& endpoint_id) override;
 
   // @EndpointManagerReaderThread
-  void OnIncomingFrame(
-      location::nearby::connections::OfflineFrame& frame,
+  bool OnIncomingFrame(
+      const location::nearby::connections::OfflineFrame& frame,
       const std::string& endpoint_id, ClientProxy* client,
       location::nearby::proto::connections::Medium medium) override;
 

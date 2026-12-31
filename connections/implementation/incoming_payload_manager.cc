@@ -391,12 +391,12 @@ void IncomingPayloadManager::HandleSuccessfulIncomingChunk(
 // Must be called on the EndpointManager data pool.
 void IncomingPayloadManager::ProcessDataPacket(
     ClientProxy* to_client, const std::string& from_endpoint_id,
-    PayloadTransferFrame& payload_transfer_frame,
+    const PayloadTransferFrame& payload_transfer_frame,
     location::nearby::proto::connections::Medium medium) {
-  PayloadTransferFrame::PayloadHeader& payload_header =
-      *payload_transfer_frame.mutable_payload_header();
-  PayloadTransferFrame::PayloadChunk& payload_chunk =
-      *payload_transfer_frame.mutable_payload_chunk();
+  const PayloadTransferFrame::PayloadHeader& payload_header =
+      payload_transfer_frame.payload_header();
+  const PayloadTransferFrame::PayloadChunk& payload_chunk =
+      payload_transfer_frame.payload_chunk();
   VLOG(1) << "PayloadManager got data OfflineFrame for payload_id="
           << payload_header.id() << " from endpoint_id=" << from_endpoint_id
           << " at offset " << payload_chunk.offset();
@@ -535,7 +535,7 @@ void IncomingPayloadManager::ProcessDataPacket(
 // Must be called on the EndpointManager data pool.
 bool IncomingPayloadManager::ProcessControlPacket(
     ClientProxy* to_client, const std::string& from_endpoint_id,
-    PayloadTransferFrame& payload_transfer_frame) {
+    const PayloadTransferFrame& payload_transfer_frame) {
   const PayloadTransferFrame::PayloadHeader& payload_header =
       payload_transfer_frame.payload_header();
   const PayloadTransferFrame::ControlMessage& control_message =

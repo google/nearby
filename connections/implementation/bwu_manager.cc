@@ -146,8 +146,7 @@ BwuManager::BwuManager(
   }
 
   // Register the offline frame processor.
-  endpoint_manager_->RegisterFrameProcessor(
-      V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION, this);
+  endpoint_manager_->RegisterFrameProcessor(this);
 }
 
 BwuManager::~BwuManager() {
@@ -205,8 +204,7 @@ void BwuManager::InitBwuHandlers() {
 void BwuManager::Shutdown() ABSL_NO_THREAD_SAFETY_ANALYSIS {
   LOG(INFO) << "Initiating shutdown of BwuManager.";
 
-  endpoint_manager_->UnregisterFrameProcessor(
-      V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION, this);
+  endpoint_manager_->UnregisterFrameProcessor(this);
 
   // Stop all the ongoing Runnables (as gracefully as possible).
   ShutdownExecutors();
@@ -687,11 +685,11 @@ void BwuManager::ResetInProgressUpgrade(const std::string& endpoint_id,
   DestroyInProgressUpgrade(it->second.in_progress_upgrade, close_reason);
 }
 
-void BwuManager::OnIncomingFrame(OfflineFrame& frame,
+bool BwuManager::OnIncomingFrame(const OfflineFrame& frame,
                                  const std::string& endpoint_id,
                                  ClientProxy* client, Medium medium) {
   V1Frame::FrameType frame_type = parser::GetFrameType(frame);
-  if (frame_type != V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION) return;
+  if (frame_type != V1Frame::BANDWIDTH_UPGRADE_NEGOTIATION) return false;
 
   auto bwu_frame = frame.v1().bandwidth_upgrade_negotiation();
   LOG(INFO) << "OnIncomingFrame: bwu_frame="
@@ -724,6 +722,7 @@ void BwuManager::OnIncomingFrame(OfflineFrame& frame,
       notification.WaitForNotification();
     }
   }
+  return true;
 }
 
 void BwuManager::OnEndpointDisconnect(

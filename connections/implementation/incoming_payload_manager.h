@@ -69,21 +69,20 @@ class IncomingPayloadManager {
           operation_result_code) ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Must be called on the EndpointManager data pool.
-  void ProcessDataPacket(ClientProxy* to_client,
-                         const std::string& from_endpoint_id,
-                         location::nearby::connections::PayloadTransferFrame&
-                             payload_transfer_frame,
-                         location::nearby::proto::connections::Medium medium)
+  void ProcessDataPacket(
+      ClientProxy* to_client, const std::string& from_endpoint_id,
+      const location::nearby::connections::PayloadTransferFrame&
+          payload_transfer_frame,
+      location::nearby::proto::connections::Medium medium)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Must be called on the EndpointManager data pool.
   // Returns true if `payload_transfer_frame` matched a tracked incoming
   // payload.
-  bool ProcessControlPacket(ClientProxy* to_client,
-                            const std::string& from_endpoint_id,
-                            location::nearby::connections::PayloadTransferFrame&
-                                payload_transfer_frame)
-      ABSL_LOCKS_EXCLUDED(mutex_);
+  bool ProcessControlPacket(
+      ClientProxy* to_client, const std::string& from_endpoint_id,
+      const location::nearby::connections::PayloadTransferFrame&
+          payload_transfer_frame) ABSL_LOCKS_EXCLUDED(mutex_);
 
  private:
   class IncomingPendingPayload : public PendingPayload {

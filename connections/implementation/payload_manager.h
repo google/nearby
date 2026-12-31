@@ -50,8 +50,8 @@ class PayloadManager : public EndpointManager::FrameProcessor {
   Status CancelPayload(ClientProxy* client, Payload::Id payload_id);
 
   // @EndpointManagerReaderThread
-  void OnIncomingFrame(
-      location::nearby::connections::OfflineFrame& offline_frame,
+  bool OnIncomingFrame(
+      const location::nearby::connections::OfflineFrame& offline_frame,
       const std::string& from_endpoint_id, ClientProxy* to_client,
       location::nearby::proto::connections::Medium current_medium) override;
 
@@ -84,10 +84,10 @@ class PayloadManager : public EndpointManager::FrameProcessor {
       location::nearby::proto::connections::Medium medium);
 
  private:
-  void ProcessControlPacket(ClientProxy* to_client,
-                            const std::string& from_endpoint_id,
-                            location::nearby::connections::PayloadTransferFrame&
-                                payload_transfer_frame);
+  void ProcessControlPacket(
+      ClientProxy* to_client, const std::string& from_endpoint_id,
+      const location::nearby::connections::PayloadTransferFrame&
+          payload_transfer_frame);
 
   void RunOnStatusUpdateThread(const std::string& name,
                                absl::AnyInvocable<void()> runnable);
