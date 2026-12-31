@@ -18,6 +18,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/strings/string_view.h"
+#include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/webrtc_state.h"
 #include "internal/platform/base64_utils.h"
@@ -280,6 +281,34 @@ TEST(WifiLanServiceInfoTest, ConstructionBadFields) {
   nsd_service_info_3.SetServiceName(Base64Utils::Encode(service_name));
   WifiLanServiceInfo wifi_lan_service_info_3{nsd_service_info_3};
   EXPECT_FALSE(wifi_lan_service_info_3.IsValid());
+}
+
+TEST(WifiLanServiceInfoTest, IsRecognizedWifiServiceEndpointValidAndInvalid) {
+  constexpr absl::string_view kServiceId = "com.google.location.nearby.apps";
+  ByteArray service_id_hash = Utils::Sha256Hash(
+      std::string(kServiceId), WifiLanServiceInfo::kServiceIdHashLength);
+  ByteArray endpoint_info{std::string(kEndPointName)};
+
+  WifiLanServiceInfo valid_info{kVersion,      kPcp, kEndPointID,
+                                service_id_hash, endpoint_info, {},
+                                kWebRtcState};
+  EXPECT_TRUE(IsRecognizedWifiServiceEndpoint(kServiceId, kPcp, valid_info));
+
+  // Invalid WifiLanServiceInfo is rejected.
+  EXPECT_FALSE(
+      IsRecognizedWifiServiceEndpoint(kServiceId, kPcp, WifiLanServiceInfo{}));
+
+  // Mismatched PCP is rejected.
+  EXPECT_FALSE(IsRecognizedWifiServiceEndpoint(kServiceId, Pcp::kP2pStar,
+                                               valid_info));
+
+  // Unspecified expected PCP is rejected.
+  EXPECT_FALSE(IsRecognizedWifiServiceEndpoint(kServiceId, Pcp::kUnknown,
+                                               valid_info));
+
+  // Mismatched service_id_hash is rejected.
+  EXPECT_FALSE(
+      IsRecognizedWifiServiceEndpoint("other.service.id", kPcp, valid_info));
 }
 
 }  // namespace

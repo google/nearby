@@ -26,6 +26,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
@@ -125,6 +126,15 @@ class WifiLan : public PcpMedium {
       override ABSL_LOCKS_EXCLUDED(mutex_);
 
   void StopPcpListening(ClientProxy& client) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+  StartPcpDiscovery(ClientProxy& client, const PcpDiscoveryParams& params,
+                    PcpDiscoveryCallbacks callbacks) override
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  void StopPcpDiscovery(ClientProxy& client,
+                        absl::string_view service_id) override
       ABSL_LOCKS_EXCLUDED(mutex_);
 
   ConnectResult ConnectToEndpoint(ClientProxy& client,

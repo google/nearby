@@ -24,13 +24,16 @@
 
 #include "absl/base/nullability.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "connections/implementation/bwu_handler.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/mediums/wifi_lan_bwu_handler.h"
 #include "connections/implementation/mediums/wifi_lan_endpoint_channel.h"
+#include "connections/implementation/pcp.h"
 #include "connections/implementation/pcp_medium_types.h"
+#include "connections/implementation/webrtc_state.h"
 #include "connections/implementation/wifi_lan_service_info.h"
 #include "connections/status.h"
 #include "internal/interop/device.h"
@@ -495,6 +498,138 @@ void WifiLan::StopPcpListening(ClientProxy& client) {
       LOG(WARNING) << "Unable to stop wifi lan from accepting connections.";
     }
   }
+}
+
+namespace {
+
+void OnPcpServiceDiscovered(ClientProxy* client_ptr, Pcp pcp,
+                            const PcpDiscoveryCallbacks& callbacks,
+                            const std::string& service_id,
+                            NsdServiceInfo service_info) {
+  if (!client_ptr->IsDiscovering()) {
+    LOG(WARNING) << "Skipping discovery of NsdServiceInfo "
+                 << service_info.GetServiceName()
+                 << " because we are no longer discovering.";
+    return;
+  }
+  WifiLanServiceInfo wifi_lan_service_info(service_info);
+  if (!IsRecognizedWifiServiceEndpoint(service_id, pcp,
+                                       wifi_lan_service_info)) {
+    return;
+  }
+  VLOG(1) << "Found NsdServiceInfo " << service_info.GetServiceName()
+          << " (with endpoint_id=" << wifi_lan_service_info.GetEndpointId()
+          << " and endpoint_info="
+          << absl::BytesToHexString(
+                 wifi_lan_service_info.GetEndpointInfo().AsStringView())
+          << ").";
+  callbacks.on_endpoint_found(
+      client_ptr,
+      std::make_shared<DiscoveredEndpoint>(
+          wifi_lan_service_info.GetEndpointId(),
+          wifi_lan_service_info.GetEndpointInfo(), service_id,
+          location::nearby::proto::connections::Medium::WIFI_LAN,
+          wifi_lan_service_info.GetWebRtcState(),
+          WifiLanEndpointInfo{
+              .service_info = std::move(service_info),
+          }));
+}
+
+void OnPcpServiceLost(ClientProxy* client_ptr, Pcp pcp,
+                      const PcpDiscoveryCallbacks& callbacks,
+                      const std::string& service_id,
+                      const NsdServiceInfo& service_info) {
+  if (!client_ptr->IsDiscovering()) {
+    LOG(WARNING) << "Ignoring lost NsdServiceInfo "
+                 << service_info.GetServiceName()
+                 << " because we are no longer discovering.";
+    return;
+  }
+  WifiLanServiceInfo wifi_lan_service_info(service_info);
+  if (!IsRecognizedWifiServiceEndpoint(service_id, pcp,
+                                       wifi_lan_service_info)) {
+    return;
+  }
+  VLOG(1) << "Lost NsdServiceInfo " << service_info.GetServiceName()
+          << " (with endpoint_id=" << wifi_lan_service_info.GetEndpointId()
+          << " and endpoint_info="
+          << absl::BytesToHexString(
+                 wifi_lan_service_info.GetEndpointInfo().AsStringView())
+          << ").";
+  callbacks.on_endpoint_lost(
+      client_ptr,
+      DiscoveredEndpoint{
+          wifi_lan_service_info.GetEndpointId(),
+          wifi_lan_service_info.GetEndpointInfo(),
+          service_id,
+          location::nearby::proto::connections::Medium::WIFI_LAN,
+          WebRtcState::kUndefined,
+      });
+}
+
+}  // namespace
+
+std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+WifiLan::StartPcpDiscovery(ClientProxy& client,
+                           const PcpDiscoveryParams& params,
+                           PcpDiscoveryCallbacks callbacks) {
+  CHECK(callbacks.on_endpoint_found != nullptr);
+  CHECK(callbacks.on_endpoint_lost != nullptr);
+  CHECK(callbacks.post_task != nullptr);
+  auto shared_callbacks =
+      std::make_shared<const PcpDiscoveryCallbacks>(std::move(callbacks));
+  ErrorOr<bool> result = StartDiscovery(
+      params.service_id,
+      {
+          .service_discovered_cb =
+              [client_ptr = &client, pcp = params.pcp, shared_callbacks](
+                  NsdServiceInfo service_info, const std::string& service_id) {
+                shared_callbacks->post_task(
+                    "p2p-wifi-service-discovered",
+                    [client_ptr, pcp, shared_callbacks, service_id,
+                     service_info = std::move(service_info)]() mutable {
+                      OnPcpServiceDiscovered(client_ptr, pcp, *shared_callbacks,
+                                             service_id,
+                                             std::move(service_info));
+                    });
+              },
+          .service_lost_cb =
+              [client_ptr = &client, pcp = params.pcp, shared_callbacks](
+                  NsdServiceInfo service_info, const std::string& service_id) {
+                LOG(INFO) << "WifiLan: [LOST, SCHED] service_info="
+                          << &service_info
+                          << ", service_name=" << service_info.GetServiceName();
+                shared_callbacks->post_task(
+                    "p2p-wifi-service-lost",
+                    [client_ptr, pcp, shared_callbacks, service_id,
+                     service_info = std::move(service_info)]() {
+                      OnPcpServiceLost(client_ptr, pcp, *shared_callbacks,
+                                       service_id, service_info);
+                    });
+              },
+      });
+  if (!result.has_error()) {
+    LOG(INFO) << "In WifiLan::StartPcpDiscovery(), client="
+              << client.GetClientId()
+              << " started scanning for Wifi devices for service_id="
+              << params.service_id;
+    return ErrorOr<location::nearby::proto::connections::Medium>{
+        location::nearby::proto::connections::Medium::WIFI_LAN};
+  }
+  OperationResultCode result_code =
+      result.error().operation_result_code().value_or(
+          OperationResultCode::DETAIL_UNKNOWN);
+  LOG(INFO) << "In WifiLan::StartPcpDiscovery(), client="
+            << client.GetClientId()
+            << " couldn't start scanning on Wifi for service_id="
+            << params.service_id << ", result_code=" << result_code;
+  return ErrorOr<location::nearby::proto::connections::Medium>{
+      Error(result_code)};
+}
+
+void WifiLan::StopPcpDiscovery(ClientProxy& client,
+                               absl::string_view service_id) {
+  StopDiscovery(std::string(service_id));
 }
 
 ConnectResult WifiLan::ConnectToEndpoint(ClientProxy& client,

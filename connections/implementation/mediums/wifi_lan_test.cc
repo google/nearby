@@ -18,10 +18,12 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
@@ -859,6 +861,121 @@ TEST_F(WifiLanTest, StopPcpListeningIsNoOpWhenNotAccepting) {
   wifi_lan.StopPcpListening(client);
   EXPECT_FALSE(wifi_lan.IsAcceptingConnections(service_id));
   env_.Stop();
+}
+
+TEST_F(WifiLanTest, StartAndStopPcpDiscoveryFindsAndLosesEndpoint) {
+  env_.Start();
+  absl::Cleanup stop_env = [this] { env_.Stop(); };
+  ClientProxy server_client;
+  ClientProxy discovery_client;
+  WifiLan wifi_lan_server;
+  WifiLan wifi_lan_client;
+  const std::string service_id(kServiceID);
+  discovery_client.StartedDiscovery(service_id, Strategy::kP2pCluster, {}, {},
+                                    {});
+
+  absl::Notification found_latch;
+  absl::Notification lost_latch;
+  std::shared_ptr<DiscoveredEndpoint> found_endpoint;
+  std::string lost_endpoint_id;
+
+  PcpDiscoveryParams discovery_params{
+      .service_id = service_id,
+      .pcp = Pcp::kP2pCluster,
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>>
+      start_result = wifi_lan_client.StartPcpDiscovery(
+          discovery_client, discovery_params,
+          {
+              .on_endpoint_found =
+                  [&found_endpoint, &found_latch](
+                      ClientProxy*,
+                      std::shared_ptr<DiscoveredEndpoint> endpoint) {
+                    found_endpoint = std::move(endpoint);
+                    if (!found_latch.HasBeenNotified()) {
+                      found_latch.Notify();
+                    }
+                  },
+              .on_endpoint_lost =
+                  [&lost_endpoint_id, &lost_latch](
+                      ClientProxy*, const DiscoveredEndpoint& endpoint) {
+                    lost_endpoint_id = endpoint.endpoint_id;
+                    if (!lost_latch.HasBeenNotified()) {
+                      lost_latch.Notify();
+                    }
+                  },
+              .post_task = [](const std::string&,
+                              absl::AnyInvocable<void()> task) { task(); },
+          });
+  ASSERT_TRUE(start_result.has_value());
+  ASSERT_TRUE(start_result->has_value());
+  EXPECT_EQ(start_result->value(),
+            location::nearby::proto::connections::Medium::WIFI_LAN);
+  EXPECT_TRUE(wifi_lan_client.IsDiscovering(service_id));
+
+  PcpAdvertisingParams adv_params{
+      .service_id = service_id,
+      .local_endpoint_id = "ABCD",
+      .local_endpoint_info = ByteArray("endpoint_info"),
+      .pcp = Pcp::kP2pCluster,
+      .web_rtc_state = WebRtcState::kConnectable,
+  };
+  server_client.StartedAdvertising(service_id, Strategy::kP2pCluster, {}, {},
+                                   {});
+  ASSERT_TRUE(wifi_lan_server
+                  .StartPcpAdvertising(
+                      server_client, adv_params,
+                      [](ClientProxy*, ByteArray,
+                         std::unique_ptr<EndpointChannel>,
+                         location::nearby::proto::connections::Medium,
+                         NearbyDevice::Type) {})
+                  .has_value());
+
+  ASSERT_TRUE(found_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  ASSERT_NE(found_endpoint, nullptr);
+  EXPECT_EQ(found_endpoint->endpoint_id, "ABCD");
+  EXPECT_EQ(found_endpoint->endpoint_info, ByteArray("endpoint_info"));
+  EXPECT_EQ(found_endpoint->service_id, service_id);
+  EXPECT_EQ(found_endpoint->medium,
+            location::nearby::proto::connections::Medium::WIFI_LAN);
+  EXPECT_EQ(found_endpoint->web_rtc_state, WebRtcState::kConnectable);
+  EXPECT_TRUE(
+      std::holds_alternative<WifiLanEndpointInfo>(found_endpoint->medium_info));
+
+  wifi_lan_server.StopPcpAdvertising(server_client);
+  ASSERT_TRUE(lost_latch.WaitForNotificationWithTimeout(kWaitDuration));
+  EXPECT_EQ(lost_endpoint_id, "ABCD");
+
+  wifi_lan_client.StopPcpDiscovery(discovery_client, service_id);
+  EXPECT_FALSE(wifi_lan_client.IsDiscovering(service_id));
+}
+
+TEST_F(WifiLanTest, StartPcpDiscoveryReturnsErrorWithEmptyServiceId) {
+  env_.Start();
+  absl::Cleanup stop_env = [this] { env_.Stop(); };
+  WifiLan wifi_lan;
+  ClientProxy client;
+  PcpDiscoveryParams params{
+      .service_id = "",
+      .pcp = Pcp::kP2pCluster,
+  };
+  std::optional<ErrorOr<location::nearby::proto::connections::Medium>> result =
+      wifi_lan.StartPcpDiscovery(
+          client, params,
+          {
+              .on_endpoint_found =
+                  [](ClientProxy*, std::shared_ptr<DiscoveredEndpoint>) {},
+              .on_endpoint_lost =
+                  [](ClientProxy*, const DiscoveredEndpoint&) {},
+              .post_task = [](const std::string&,
+                              absl::AnyInvocable<void()> task) { task(); },
+          });
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->has_error());
+  EXPECT_EQ(result->error().operation_result_code(),
+            location::nearby::proto::connections::OperationResultCode::
+                NEARBY_LOCAL_CLIENT_STATE_WRONG);
+  EXPECT_FALSE(wifi_lan.IsDiscovering(""));
 }
 
 }  // namespace
