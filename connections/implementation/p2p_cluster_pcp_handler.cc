@@ -25,7 +25,9 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/functional/bind_front.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -1658,6 +1660,76 @@ void P2pClusterPcpHandler::OnMediumIncomingConnection(
         OnIncomingConnection(client, remote_endpoint_info, std::move(channel),
                              medium, device_type);
       });
+}
+
+PcpDiscoveryCallbacks P2pClusterPcpHandler::MakePcpDiscoveryCallbacks() {
+  return PcpDiscoveryCallbacks{
+      .on_endpoint_found =
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumEndpointFound, this),
+      .on_endpoint_lost =
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumEndpointLost, this),
+      .on_instant_lost =
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumInstantLost, this),
+      .retire_endpoints = absl::bind_front(
+          &P2pClusterPcpHandler::OnMediumRetireEndpoints, this),
+      .post_task =
+          absl::bind_front(&P2pClusterPcpHandler::PostDiscoveryTask, this),
+      .is_stopped = [this]() { return stop_.Get(); },
+  };
+}
+
+void P2pClusterPcpHandler::OnMediumEndpointFound(
+    ClientProxy* client, std::shared_ptr<DiscoveredEndpoint> endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  StopEndpointLostByMediumAlarm(client->GetClientId(), endpoint->endpoint_id,
+                                endpoint->medium);
+  OnEndpointFound(client, std::move(endpoint));
+}
+
+void P2pClusterPcpHandler::OnMediumEndpointLost(
+    ClientProxy* client, const DiscoveredEndpoint& endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  OnEndpointLost(client, endpoint);
+}
+
+void P2pClusterPcpHandler::OnMediumInstantLost(
+    ClientProxy* client, const std::string& endpoint_id,
+    const ByteArray& endpoint_info) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  OnInstantLost(client, endpoint_id, endpoint_info);
+}
+
+bool P2pClusterPcpHandler::OnMediumRetireEndpoints(
+    ClientProxy* client, absl::string_view service_id, Medium medium,
+    absl::FunctionRef<bool(const DiscoveredEndpoint&)> should_retire,
+    absl::string_view reason) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  std::vector<DiscoveredEndpoint> stale_endpoints;
+  for (DiscoveredEndpoint* endpoint : GetDiscoveredEndpoints(medium)) {
+    if (should_retire(*endpoint)) {
+      stale_endpoints.push_back(*endpoint);
+    }
+  }
+  for (const DiscoveredEndpoint& stale_endpoint : stale_endpoints) {
+    ClientProxy* owning_client = client;
+    if (stale_endpoint.service_id != service_id) {
+      auto it =
+          discovering_clients_by_service_id_.find(stale_endpoint.service_id);
+      if (it != discovering_clients_by_service_id_.end()) {
+        owning_client = it->second;
+      }
+    }
+    VLOG(1) << "Reporting lost endpoint " << stale_endpoint.endpoint_id
+            << " for service_id=" << stale_endpoint.service_id << " due to "
+            << reason << ".";
+    OnEndpointLost(owning_client, stale_endpoint);
+  }
+  return !stale_endpoints.empty();
+}
+
+void P2pClusterPcpHandler::PostDiscoveryTask(const std::string& name,
+                                             absl::AnyInvocable<void()> task) {
+  RunOnPcpHandlerThread(name, std::move(task));
 }
 
 ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlDiscovery(

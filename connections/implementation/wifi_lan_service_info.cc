@@ -18,8 +18,10 @@
 #include <string>
 #include <utility>
 
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "connections/implementation/mediums/utils.h"
 #include "connections/implementation/pcp.h"
 #include "connections/implementation/webrtc_state.h"
 #include "internal/platform/base64_utils.h"
@@ -209,6 +211,44 @@ WifiLanServiceInfo::operator NsdServiceInfo() const {
   nsd_service_info.SetTxtRecord(std::string(kKeyEndpointInfo),
                                 Base64Utils::Encode(endpoint_info_));
   return nsd_service_info;
+}
+
+bool IsRecognizedWifiServiceEndpoint(
+    absl::string_view service_id, Pcp pcp,
+    const WifiLanServiceInfo& wifi_lan_service_info) {
+  if (pcp == Pcp::kUnknown) {
+    LOG(INFO) << "Expected Pcp is kUnknown, discarding.";
+    return false;
+  }
+
+  if (!wifi_lan_service_info.IsValid()) {
+    LOG(INFO)
+        << "WifiLanServiceInfo doesn't conform to the format, discarding.";
+    return false;
+  }
+
+  if (wifi_lan_service_info.GetPcp() != pcp) {
+    LOG(INFO) << "WifiLanServiceInfo doesn't match on Pcp; expected "
+              << static_cast<int>(pcp) << ", found "
+              << static_cast<int>(wifi_lan_service_info.GetPcp());
+    return false;
+  }
+
+  ByteArray expected_service_id_hash = Utils::Sha256Hash(
+      std::string(service_id), WifiLanServiceInfo::kServiceIdHashLength);
+
+  if (wifi_lan_service_info.GetServiceIdHash() != expected_service_id_hash) {
+    LOG(INFO)
+        << "WifiLanServiceInfo doesn't match on expected service_id_hash; "
+           "expected "
+        << absl::BytesToHexString(expected_service_id_hash.AsStringView())
+        << ", found "
+        << absl::BytesToHexString(
+               wifi_lan_service_info.GetServiceIdHash().AsStringView());
+    return false;
+  }
+
+  return true;
 }
 
 }  // namespace connections

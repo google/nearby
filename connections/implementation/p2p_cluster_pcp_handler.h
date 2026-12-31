@@ -23,6 +23,8 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "connections/advertising_options.h"
 #include "connections/discovery_options.h"
@@ -278,6 +280,25 @@ class P2pClusterPcpHandler : public BasePcpHandler {
       std::unique_ptr<EndpointChannel> channel,
       location::nearby::proto::connections::Medium medium,
       NearbyDevice::Type device_type);
+
+  // Unified discovery callbacks for PcpMedium implementations.
+  PcpDiscoveryCallbacks MakePcpDiscoveryCallbacks();
+  void OnMediumEndpointFound(ClientProxy* client,
+                             std::shared_ptr<DiscoveredEndpoint> endpoint)
+      RUN_ON_PCP_HANDLER_THREAD();
+  void OnMediumEndpointLost(ClientProxy* client,
+                            const DiscoveredEndpoint& endpoint)
+      RUN_ON_PCP_HANDLER_THREAD();
+  void OnMediumInstantLost(ClientProxy* client, const std::string& endpoint_id,
+                           const ByteArray& endpoint_info)
+      RUN_ON_PCP_HANDLER_THREAD();
+  bool OnMediumRetireEndpoints(
+      ClientProxy* client, absl::string_view service_id,
+      location::nearby::proto::connections::Medium medium,
+      absl::FunctionRef<bool(const DiscoveredEndpoint&)> should_retire,
+      absl::string_view reason) RUN_ON_PCP_HANDLER_THREAD();
+  void PostDiscoveryTask(const std::string& name,
+                         absl::AnyInvocable<void()> task);
 
   // Endpoints injection.
   Status InjectBluetoothEndpoint(ClientProxy* client,

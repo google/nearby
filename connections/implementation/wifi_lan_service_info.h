@@ -89,6 +89,12 @@ class WifiLanServiceInfo {
   WebRtcState web_rtc_state_{WebRtcState::kUndefined};
 };
 
+// Returns true if |wifi_lan_service_info| is valid and matches |pcp| and
+// |service_id|'s hash.
+bool IsRecognizedWifiServiceEndpoint(
+    absl::string_view service_id, Pcp pcp,
+    const WifiLanServiceInfo& wifi_lan_service_info);
+
 }  // namespace nearby::connections
 
 #endif  // CORE_INTERNAL_WIFI_LAN_SERVICE_INFO_H_
