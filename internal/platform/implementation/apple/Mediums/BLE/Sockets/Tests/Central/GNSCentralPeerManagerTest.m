@@ -212,6 +212,118 @@ static FakeTimer *gTimer;
   [super tearDown];
 }
 
+- (void)beginDiscoveryWithPairing:(BOOL)pairing completion:(GNSCentralSocketCompletion)completion {
+  [_centralPeerManager socketWithPairingCharacteristic:pairing completion:completion];
+  _peripheral.state = CBPeripheralStateConnected;
+  [_centralPeerManager bleConnected];
+  XCTAssertEqualObjects(_peripheral.discoveredServiceUUID, _serviceUUID);
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral didDiscoverServices:nil];
+}
+
+- (void)reportCharacteristics:(GNSFakeCBService *)service {
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral
+      didDiscoverCharacteristicsForService:(CBService *)service
+                                     error:nil];
+}
+
+- (void)testSocketServiceFoundWithoutRediscovery {
+  [self beginDiscoveryWithPairing:NO completion:^(GNSSocket *socket, NSError *error) {}];
+  [self reportCharacteristics:_service];
+  XCTAssertEqual(_peripheral.notifyingCharacteristic, _fromPeripheralCharacteristic);
+  XCTAssertEqualObjects(_peripheral.discoveredServiceUUID, _serviceUUID);
+}
+
+- (void)testRediscoverSocketAlongsideAdvertisementWithSameUUID {
+  GNSFakeCBService *advertisement = [[GNSFakeCBService alloc] init];
+  advertisement.UUID = _serviceUUID;
+  advertisement.characteristics = @[];
+  _peripheral.services = @[ advertisement ];
+  [self beginDiscoveryWithPairing:NO completion:^(GNSSocket *socket, NSError *error) {}];
+  [self reportCharacteristics:advertisement];
+  XCTAssertNil(_peripheral.discoveredServiceUUID);
+  GNSFakeCBService *unrelated = [[GNSFakeCBService alloc] init];
+  unrelated.UUID = [CBUUID UUIDWithNSUUID:[NSUUID UUID]];
+  unrelated.characteristics = _service.characteristics;
+  _peripheral.services = @[ unrelated, advertisement, _service ];
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral didDiscoverServices:nil];
+  [self reportCharacteristics:unrelated];
+  XCTAssertNil(_peripheral.notifyingCharacteristic);
+  [self reportCharacteristics:advertisement];
+  [self reportCharacteristics:advertisement];  // Late duplicate callback.
+  [self reportCharacteristics:_service];
+  XCTAssertFalse(_centralManager.cancelConnectionCalled);
+  XCTAssertEqual(_peripheral.notifyingCharacteristic, _fromPeripheralCharacteristic);
+}
+
+- (void)startFailedLookupExpectingError:(GNSError)expected {
+  XCTestExpectation *done = [self expectationWithDescription:@"one socket completion"];
+  done.assertForOverFulfill = YES;
+  _service.characteristics = @[ _toPeripheralCharacteristic, _fromPeripheralCharacteristic ];
+  [self beginDiscoveryWithPairing:YES completion:^(GNSSocket *socket, NSError *error) {
+    XCTAssertNil(socket);
+    XCTAssertEqual(error.code, expected);
+    [done fulfill];
+  }];
+  [self reportCharacteristics:_service];
+  XCTAssertNil(_peripheral.discoveredServiceUUID);
+  XCTAssertFalse(_centralManager.cancelConnectionCalled);
+}
+
+- (void)finishFailedLookup {
+  XCTAssertTrue(_centralManager.cancelConnectionCalled);
+  _peripheral.state = CBPeripheralStateDisconnected;
+  [_centralPeerManager bleDisconnectedWithError:nil];
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral didDiscoverServices:nil];
+  [self reportCharacteristics:_service];
+  XCTAssertNil(_peripheral.notifyingCharacteristic);
+  [self waitForExpectationsWithTimeout:kDefaultTimeout handler:nil];
+}
+
+- (void)testRediscoveryStillRequiresPairingCharacteristic {
+  [self startFailedLookupExpectingError:GNSErrorMissingCharacteristics];
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral didDiscoverServices:nil];
+  [self reportCharacteristics:_service];
+  [self finishFailedLookup];
+}
+
+- (void)testRediscoveryPreservesOriginalError {
+  [self startFailedLookupExpectingError:GNSErrorMissingCharacteristics];
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral
+              didDiscoverServices:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+  [self finishFailedLookup];
+}
+
+- (void)testCancelDuringRediscovery {
+  [self startFailedLookupExpectingError:GNSErrorCancelPendingSocketRequested];
+  [_centralPeerManager cancelPendingSocket];
+  [self finishFailedLookup];
+}
+
+- (void)testDisconnectDuringRediscovery {
+  [self startFailedLookupExpectingError:GNSErrorNoConnection];
+  _peripheral.state = CBPeripheralStateDisconnected;
+  [_centralPeerManager bleDisconnectedWithError:nil];
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral didDiscoverServices:nil];
+  XCTAssertNil(_peripheral.notifyingCharacteristic);
+  [self waitForExpectationsWithTimeout:kDefaultTimeout handler:nil];
+}
+
+- (void)testInvalidationDuringRediscovery {
+  [self startFailedLookupExpectingError:GNSErrorMissingCharacteristics];
+  [_centralPeerManager peripheral:(CBPeripheral *)_peripheral
+               didModifyServices:@[ (CBService *)_service ]];
+  [self finishFailedLookup];
+}
+
+- (void)testRediscoveryTimeout {
+  [self startFailedLookupExpectingError:GNSErrorMissingCharacteristics];
+  NSPredicate *cancelled = [NSPredicate predicateWithFormat:@"cancelConnectionCalled == YES"];
+  XCTestExpectation *timeout = [[XCTNSPredicateExpectation alloc] initWithPredicate:cancelled
+                                                                             object:_centralManager];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[ timeout ] timeout:5], XCTWaiterResultCompleted);
+  [self finishFailedLookup];
+}
+
 - (NSDictionary *)peripheralConnectionOptions {
   return @{
     CBConnectPeripheralOptionNotifyOnDisconnectionKey : @YES,

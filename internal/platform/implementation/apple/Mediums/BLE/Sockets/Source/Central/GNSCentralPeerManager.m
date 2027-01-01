@@ -24,6 +24,7 @@
 #import "internal/platform/implementation/apple/Mediums/BLE/Sockets/Source/Shared/GNSUtils.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/Sockets/Source/Shared/GNSWeavePacket.h"
 
+static const NSTimeInterval kServiceRediscoveryTimeout = 3;
 static const NSTimeInterval kMaxConnectionConfirmWaitTimeInSeconds = 2;
 static const NSTimeInterval kPeripheralFailedToConnectTimeout = 10.0;
 static const NSTimeInterval kChracteristicWriteTimeoutInSeconds = 0.5;
@@ -89,7 +90,9 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 @property(nonatomic) GNSCentralPeerManagerState state;
 @property(nonatomic) GNSCentralManager *centralManager;
 @property(nonatomic) dispatch_queue_t queue;
-@property(nonatomic) int indexOfServiceToCheck;
+@property(nonatomic) NSArray<CBService *> *socketCandidates;
+@property(nonatomic) NSUInteger indexOfServiceToCheck;
+@property(nonatomic) NSError *rediscoveryError;
 @property(nonatomic) CBService *socketService;
 @property(nonatomic) CBCharacteristic *outgoingChar;
 @property(nonatomic) CBCharacteristic *incomingChar;
@@ -292,6 +295,8 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 }
 
 - (void)disconnectingWithError:(NSError *)error {
+  _rediscoveryError = nil;
+  _socketCandidates = nil;
   if (error) {
     GNCLoggerInfo(@"Disconnected with error: %@, peripheral: %@", error, _cbPeripheral);
   } else {
@@ -315,6 +320,8 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 }
 
 - (void)bleDisconnected {
+  _rediscoveryError = nil;
+  _socketCandidates = nil;
   GNCLoggerInfo(@"BLE Disconnected %@", _cbPeripheral);
   if (_cbPeripheral.state != CBPeripheralStateDisconnected) {
     GNCLoggerInfo(@"Unexpected peripheral state: %ld", (long)_cbPeripheral.state);
@@ -355,7 +362,15 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 }
 
 - (void)discoverCharacteristics {
-  if (_cbPeripheral.services.count == 0) return;
+  if (_indexOfServiceToCheck >= _socketCandidates.count) {
+    [self disconnectingWithError:_rediscoveryError ?: GNSErrorWithCode(GNSErrorMissingService)];
+    return;
+  }
+  CBService *candidate = _socketCandidates[_indexOfServiceToCheck];
+  if (_rediscoveryError) {
+    [_cbPeripheral discoverCharacteristics:nil forService:candidate];
+    return;
+  }
   GNCLoggerInfo(@"Discover characteristics, peer manager %@", self);
   NSMutableArray<CBUUID *> *characteristics = [NSMutableArray
       arrayWithObjects:[CBUUID UUIDWithString:kGNSWeaveToPeripheralCharUUIDString],
@@ -364,7 +379,7 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
     [characteristics addObject:[CBUUID UUIDWithString:kGNSPairingCharUUIDString]];
   }
   [_cbPeripheral discoverCharacteristics:characteristics
-                              forService:_cbPeripheral.services[_indexOfServiceToCheck]];
+                              forService:candidate];
 }
 
 - (BOOL)findCharacteristicsFromService:(CBService *)service {
@@ -451,7 +466,36 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
   }
 }
 
+// A filtered lookup can return only the advertisement service when two services
+// share a UUID. Enumerate once on this link before reporting missing channels.
+- (void)rediscoverSocketService {
+  _state = GNSCentralPeerManagerStateDiscoveringService;
+  _socketCandidates = nil;
+  NSError *failure = GNSErrorWithCode(GNSErrorMissingCharacteristics);
+  _rediscoveryError = failure;
+  __weak __typeof__(self) weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kServiceRediscoveryTimeout * NSEC_PER_SEC)),
+                 _queue, ^{
+    __typeof__(self) manager = weakSelf;
+    if (manager.rediscoveryError == failure) {
+      [manager disconnectingWithError:failure];
+    }
+  });
+  [_cbPeripheral discoverServices:nil];
+}
+
 #pragma mark - CBPeripheralDelegate
+
+- (void)peripheral:(CBPeripheral *)peripheral didModifyServices:(NSArray<CBService *> *)invalidated {
+  if (peripheral != _cbPeripheral || !_rediscoveryError) return;
+  for (CBService *service in invalidated) {
+    if ([service.UUID isEqual:_centralManager.socketServiceUUID]) {
+      [self disconnectingWithError:_rediscoveryError];
+      return;
+    }
+  }
+}
+
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
   GNCLoggerInfo(@"BLE services discovered. Elapsed time: %f",
@@ -461,14 +505,22 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
                   StateDescription(_state));
     return;
   }
+  if (peripheral != _cbPeripheral) return;
   GNCLoggerInfo(@"Service discovered for %@, error: %@", self, error);
   if (error) {
-    [self disconnectingWithError:error];
+    [self disconnectingWithError:_rediscoveryError ?: error];
     return;
   }
 
   // Multiple services may have the same UUID, so find the socket service by checking for the
   // expected characteristics.
+  NSMutableArray<CBService *> *candidates = [NSMutableArray array];
+  for (CBService *service in peripheral.services) {
+    if ([service.UUID isEqual:_centralManager.socketServiceUUID]) {
+      [candidates addObject:service];
+    }
+  }
+  _socketCandidates = [candidates copy];
   _indexOfServiceToCheck = 0;
   _state = GNSCentralPeerManagerStateDiscoveringCharacteristic;
   [self discoverCharacteristics];
@@ -485,24 +537,26 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
     return;
   }
   GNCLoggerInfo(@"Characteristics discovered for service: %@, error: %@", service, error);
-  CBService *serviceBeingChecked = _cbPeripheral.services[_indexOfServiceToCheck];
-  NSAssert([service.UUID isEqual:serviceBeingChecked.UUID], @"Unknown service %@ %@", service,
-           serviceBeingChecked.UUID);
-  if (error) {
+  if (peripheral != _cbPeripheral || _indexOfServiceToCheck >= _socketCandidates.count ||
+      service != _socketCandidates[_indexOfServiceToCheck]) {
+    return;
+  }
+  if (error && !_rediscoveryError) {
     [self disconnectingWithError:error];
     return;
   }
-  if (![self findCharacteristicsFromService:serviceBeingChecked]) {
-    if (++_indexOfServiceToCheck == _cbPeripheral.services.count) {
-      // Didn't find the characteristics in any of the services.
-      NSError *missingCharacteristicError = GNSErrorWithCode(GNSErrorMissingCharacteristics);
-      [self disconnectingWithError:missingCharacteristicError];
-    } else {
-      // Check the next service in the list.
+  if (error || ![self findCharacteristicsFromService:service]) {
+    if (++_indexOfServiceToCheck < _socketCandidates.count) {
       [self discoverCharacteristics];
+    } else if (!_rediscoveryError) {
+      [self rediscoverSocketService];
+    } else {
+      [self disconnectingWithError:_rediscoveryError];
     }
     return;
   }
+  _rediscoveryError = nil;
+  _socketCandidates = nil;
   [self setCharacteristicNotification];
 }
 
