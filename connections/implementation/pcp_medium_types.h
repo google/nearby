@@ -24,8 +24,13 @@
 #include <utility>
 #include <variant>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "connections/advertising_options.h"
+#include "connections/discovery_options.h"
 #include "connections/implementation/client_proxy.h"
 #include "connections/implementation/endpoint_channel.h"
 #include "connections/implementation/pcp.h"
@@ -153,6 +158,71 @@ struct PcpListeningParams {
   std::string service_id;
   std::string local_endpoint_id;
   v3::ConnectionListeningOptions options{};
+};
+
+// Parameters for starting PCP-level discovery on a medium.
+struct PcpDiscoveryParams {
+  std::string service_id;
+  Pcp pcp = Pcp::kUnknown;
+  DiscoveryOptions discovery_options{};
+  // Non-owning view of mediums already started for this discovery request; the
+  // backing storage must remain valid for the duration of StartPcpDiscovery().
+  absl::Span<const location::nearby::proto::connections::Medium>
+      started_mediums;
+};
+
+// Callbacks passed from a PCP handler into PcpMedium::StartPcpDiscovery().
+// Mediums must schedule endpoint callbacks (`on_endpoint_found`,
+// `on_endpoint_lost`, `on_instant_lost`, and `retire_endpoints`) onto the PCP
+// handler thread using `post_task`; invoking them from any other thread
+// violates PCP handler thread affinity.
+struct PcpDiscoveryCallbacks {
+  // Reports a newly discovered valid remote endpoint. Must be invoked on the
+  // PCP handler thread (scheduled via `post_task`). Required by all mediums.
+  absl_nonnull absl::AnyInvocable<void(
+      ClientProxy* client, std::shared_ptr<DiscoveredEndpoint> endpoint) const>
+      on_endpoint_found;
+
+  // Reports that a previously discovered remote endpoint was lost. Must be
+  // invoked on the PCP handler thread (scheduled via `post_task`). Required by
+  // all mediums.
+  absl_nonnull absl::AnyInvocable<void(
+      ClientProxy* client, const DiscoveredEndpoint& endpoint) const>
+      on_endpoint_lost;
+
+  // Reports an instant-lost event for a remote BLE peripheral. Must be invoked
+  // on the PCP handler thread (scheduled via `post_task`). Required by mediums
+  // that support instant-lost reporting (e.g., BLE); optional for other
+  // mediums.
+  absl_nullable absl::AnyInvocable<void(ClientProxy* client,
+                                        const std::string& endpoint_id,
+                                        const ByteArray& endpoint_info) const>
+      on_instant_lost;
+
+  // Retires previously discovered endpoints on `medium` matching
+  // `should_retire` (for example, on Bluetooth device name change or device
+  // loss), returning true if any endpoint was retired. Must be invoked on the
+  // PCP handler thread (scheduled via `post_task`). Required by mediums that
+  // retire endpoints by predicate (e.g., Bluetooth Classic); optional for other
+  // mediums.
+  absl_nullable absl::AnyInvocable<bool(
+      ClientProxy* client, absl::string_view service_id,
+      location::nearby::proto::connections::Medium medium,
+      absl::FunctionRef<bool(const DiscoveredEndpoint&)> should_retire,
+      absl::string_view reason) const>
+      retire_endpoints;
+
+  // May be called from any thread to schedule `task` (labeled with `name`) onto
+  // the PCP handler thread. Mediums must use this to marshal discovery callback
+  // processing onto the PCP handler thread. Required by all mediums.
+  absl_nonnull absl::AnyInvocable<void(const std::string& name,
+                                       absl::AnyInvocable<void()> task) const>
+      post_task;
+
+  // Optional thread-safe predicate (may be called from any thread, typically
+  // checked inside a `post_task` callback) returning whether the owning PCP
+  // handler has been stopped and queued discovery events should be dropped.
+  absl_nullable absl::AnyInvocable<bool() const> is_stopped;
 };
 
 }  // namespace nearby::connections

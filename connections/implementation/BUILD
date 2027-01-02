@@ -41,7 +41,11 @@ cc_library(
         "//internal/platform:comm",
         "//internal/platform:mac_address",
         "//proto:connections_enums_cc_proto",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 
@@ -57,6 +61,7 @@ cc_library(
         "//internal/platform:base",
         "//proto:connections_enums_cc_proto",
         "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
 
@@ -82,6 +87,7 @@ cc_library(
     visibility = ["//connections:__subpackages__"],
     deps = [
         ":types",
+        "//connections/implementation/mediums:utils",
         "//internal/platform:base",
         "//internal/platform:logging",
         "//internal/platform:util",
@@ -424,6 +430,7 @@ cc_library(
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/functional:bind_front",
+        "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
@@ -613,6 +620,7 @@ cc_test(
         ":bluetooth_device_name",
         ":types",
         ":wifi_lan_service_info",
+        "//connections/implementation/mediums:utils",
         "//internal/platform:base",
         "//internal/platform:mac_address",
         "//internal/platform/implementation/g3",  # build_cleaner: keep

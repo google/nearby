@@ -25,7 +25,9 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/functional/bind_front.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -862,120 +864,8 @@ void P2pClusterPcpHandler::AwdlServiceLostHandler(
 bool P2pClusterPcpHandler::IsRecognizedWifiServiceEndpoint(
     const std::string& service_id,
     const WifiLanServiceInfo& wifi_lan_service_info) const {
-  if (!wifi_lan_service_info.IsValid()) {
-    LOG(INFO)
-        << "WifiLanServiceInfo doesn't conform to the format, discarding.";
-    return false;
-  }
-
-  if (wifi_lan_service_info.GetPcp() != GetPcp()) {
-    LOG(INFO) << "WifiLanServiceInfo doesn't match on Pcp; expected "
-              << PcpToStrategy(GetPcp()).GetName() << ", found "
-              << PcpToStrategy(wifi_lan_service_info.GetPcp()).GetName();
-    return false;
-  }
-
-  ByteArray expected_service_id_hash =
-      GenerateHash(service_id, WifiLanServiceInfo::kServiceIdHashLength);
-
-  if (wifi_lan_service_info.GetServiceIdHash() != expected_service_id_hash) {
-    LOG(INFO)
-        << "WifiLanServiceInfo doesn't match on expected service_id_hash; "
-           "expected "
-        << absl::BytesToHexString(expected_service_id_hash.data()) << ", found "
-        << absl::BytesToHexString(
-               wifi_lan_service_info.GetServiceIdHash().data());
-    return false;
-  }
-
-  return true;
-}
-
-void P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler(
-    ClientProxy* client, NsdServiceInfo service_info,
-    const std::string& service_id) {
-  RunOnPcpHandlerThread(
-      "p2p-wifi-service-discovered",
-      [this, client, service_id, service_info]() RUN_ON_PCP_HANDLER_THREAD() {
-        // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering()) {
-          LOG(WARNING) << "Skipping discovery of NsdServiceInfo "
-                       << service_info.GetServiceName()
-                       << " because we are no longer discovering.";
-          return;
-        }
-
-        // Parse the WifiLanServiceInfo.
-        WifiLanServiceInfo wifi_lan_service_info(service_info);
-        // Make sure the WifiLan service name points to a valid
-        // endpoint we're discovering.
-        if (!IsRecognizedWifiServiceEndpoint(service_id,
-                                             wifi_lan_service_info)) {
-          return;
-        }
-
-        // Report the discovered endpoint to the client.
-        VLOG(1) << "Found NsdServiceInfo " << service_info.GetServiceName()
-                << " (with endpoint_id="
-                << wifi_lan_service_info.GetEndpointId() << "and endpoint_info="
-                << absl::BytesToHexString(
-                       wifi_lan_service_info.GetEndpointInfo().data())
-                << ").";
-        StopEndpointLostByMediumAlarm(client->GetClientId(),
-                                      wifi_lan_service_info.GetEndpointId(),
-                                      WIFI_LAN);
-        OnEndpointFound(client, std::make_shared<DiscoveredEndpoint>(
-                                    wifi_lan_service_info.GetEndpointId(),
-                                    wifi_lan_service_info.GetEndpointInfo(),
-                                    service_id, WIFI_LAN,
-                                    wifi_lan_service_info.GetWebRtcState(),
-                                    WifiLanEndpointInfo{
-                                        .service_info = service_info,
-                                    }));
-      });
-}
-
-void P2pClusterPcpHandler::WifiLanServiceLostHandler(
-    ClientProxy* client, NsdServiceInfo service_info,
-    const std::string& service_id) {
-  LOG(INFO) << "WifiLan: [LOST, SCHED] service_info=" << &service_info
-            << ", service_name=" << service_info.GetServiceName();
-  RunOnPcpHandlerThread(
-      "p2p-wifi-service-lost",
-      [this, client, service_id, service_info]() RUN_ON_PCP_HANDLER_THREAD() {
-        // Make sure we are still discovering before proceeding.
-        if (!client->IsDiscovering()) {
-          LOG(WARNING) << "Ignoring lost NsdServiceInfo "
-                       << service_info.GetServiceName()
-                       << " because we are no longer "
-                          "discovering.";
-          return;
-        }
-
-        // Parse the WifiLanServiceInfo.
-        WifiLanServiceInfo wifi_lan_service_info(service_info);
-
-        // Make sure the WifiLan service name points to a valid
-        // endpoint we're discovering.
-        if (!IsRecognizedWifiServiceEndpoint(service_id, wifi_lan_service_info))
-          return;
-
-        // Report the lost endpoint to the client.
-        VLOG(1) << "Lost NsdServiceInfo " << service_info.GetServiceName()
-                << " (with endpoint_id="
-                << wifi_lan_service_info.GetEndpointId()
-                << " and endpoint_info="
-                << absl::BytesToHexString(
-                       wifi_lan_service_info.GetEndpointInfo().data())
-                << ").";
-        OnEndpointLost(client, DiscoveredEndpoint{
-                                   wifi_lan_service_info.GetEndpointId(),
-                                   wifi_lan_service_info.GetEndpointInfo(),
-                                   service_id,
-                                   WIFI_LAN,
-                                   WebRtcState::kUndefined,
-                               });
-      });
+  return nearby::connections::IsRecognizedWifiServiceEndpoint(
+      service_id, GetPcp(), wifi_lan_service_info);
 }
 
 BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
@@ -1016,22 +906,29 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
 
   // WifiLan
   if (discovery_options.allowed.wifi_lan) {
-    ErrorOr<Medium> wifi_lan_result = StartWifiLanDiscovery(client, service_id);
-    Medium wifi_lan_medium = UNKNOWN_MEDIUM;
+    PcpDiscoveryParams discovery_params{
+        .service_id = service_id,
+        .pcp = GetPcp(),
+        .discovery_options = discovery_options,
+    };
+    std::optional<ErrorOr<Medium>> wifi_lan_result =
+        wifi_lan_medium_.StartPcpDiscovery(*client, discovery_params,
+                                           MakePcpDiscoveryCallbacks());
     if (wifi_lan_result.has_value()) {
-      wifi_lan_medium = wifi_lan_result.value();
+      if (wifi_lan_result->has_value() &&
+          wifi_lan_result->value() != UNKNOWN_MEDIUM) {
+        LOG(INFO) << "P2pClusterPcpHandler::StartDiscoveryImpl: WifiLan added";
+        mediums_started_successfully.push_back(wifi_lan_result->value());
+      }
+      operation_result_with_mediums.push_back(
+          GetOperationResultWithMediumByResultCode(
+              client, WIFI_LAN,
+              /*update_index=*/0,
+              wifi_lan_result->has_error()
+                  ? wifi_lan_result->error().operation_result_code().value_or(
+                        OperationResultCode::DETAIL_UNKNOWN)
+                  : OperationResultCode::DETAIL_SUCCESS));
     }
-    if (wifi_lan_medium != UNKNOWN_MEDIUM) {
-      LOG(INFO) << "P2pClusterPcpHandler::StartDiscoveryImpl: WifiLan added";
-      mediums_started_successfully.push_back(wifi_lan_medium);
-    }
-    operation_result_with_mediums.push_back(
-        GetOperationResultWithMediumByResultCode(
-            client, WIFI_LAN,
-            /*update_index=*/0,
-            wifi_lan_result.has_error()
-                ? wifi_lan_result.error().operation_result_code().value()
-                : OperationResultCode::DETAIL_SUCCESS));
   }
 
   // WifiAware
@@ -1106,7 +1003,7 @@ BasePcpHandler::StartOperationResult P2pClusterPcpHandler::StartDiscoveryImpl(
 
 Status P2pClusterPcpHandler::StopDiscoveryImpl(ClientProxy* client) {
   NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
-  wifi_lan_medium_.StopDiscovery(client->GetDiscoveryServiceId());
+  wifi_lan_medium_.StopPcpDiscovery(*client, client->GetDiscoveryServiceId());
   if (NearbyFlags::GetInstance().GetBoolFlag(
           config_package_nearby::nearby_connections_feature::
               kEnableWifiAware)) {
@@ -1354,7 +1251,7 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
   // wifi lan
   if (NeedsToTurnOffDiscoveryMedium(WIFI_LAN, old_options, discovery_options) ||
       needs_restart) {
-    mediums_->GetWifiLan().StopDiscovery(std::string(service_id));
+    wifi_lan_medium_.StopPcpDiscovery(*client, service_id);
     StartEndpointLostByMediumAlarms(client, WIFI_LAN);
   }
   // wifi aware
@@ -1453,20 +1350,29 @@ P2pClusterPcpHandler::UpdateDiscoveryOptionsImpl(
               client, WIFI_LAN, update_index,
               OperationResultCode::DETAIL_SUCCESS));
     } else {
-      ErrorOr<Medium> wifi_lan_result =
-          StartWifiLanDiscovery(client, std::string(service_id));
+      PcpDiscoveryParams discovery_params{
+          .service_id = std::string(service_id),
+          .pcp = GetPcp(),
+          .discovery_options = discovery_options,
+      };
+      std::optional<ErrorOr<Medium>> wifi_lan_result =
+          wifi_lan_medium_.StartPcpDiscovery(*client, discovery_params,
+                                             MakePcpDiscoveryCallbacks());
       if (wifi_lan_result.has_value()) {
-        restarted_mediums.push_back(WIFI_LAN);
-      } else {
-        LOG(WARNING) << "UpdateDiscoveryOptionsImpl: unable to restart "
-                        "wifi lan scanning";
+        if (wifi_lan_result->has_value()) {
+          restarted_mediums.push_back(WIFI_LAN);
+        } else {
+          LOG(WARNING) << "UpdateDiscoveryOptionsImpl: unable to restart "
+                          "wifi lan scanning";
+        }
+        operation_result_with_mediums.push_back(
+            GetOperationResultWithMediumByResultCode(
+                client, WIFI_LAN, update_index,
+                wifi_lan_result->has_error()
+                    ? wifi_lan_result->error().operation_result_code().value_or(
+                          OperationResultCode::DETAIL_UNKNOWN)
+                    : OperationResultCode::DETAIL_SUCCESS));
       }
-      operation_result_with_mediums.push_back(
-          GetOperationResultWithMediumByResultCode(
-              client, WIFI_LAN, update_index,
-              wifi_lan_result.has_error()
-                  ? wifi_lan_result.error().operation_result_code().value()
-                  : OperationResultCode::DETAIL_SUCCESS));
     }
   }
   // wifi aware
@@ -1660,6 +1566,76 @@ void P2pClusterPcpHandler::OnMediumIncomingConnection(
       });
 }
 
+PcpDiscoveryCallbacks P2pClusterPcpHandler::MakePcpDiscoveryCallbacks() {
+  return PcpDiscoveryCallbacks{
+      .on_endpoint_found =
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumEndpointFound, this),
+      .on_endpoint_lost =
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumEndpointLost, this),
+      .on_instant_lost =
+          absl::bind_front(&P2pClusterPcpHandler::OnMediumInstantLost, this),
+      .retire_endpoints = absl::bind_front(
+          &P2pClusterPcpHandler::OnMediumRetireEndpoints, this),
+      .post_task =
+          absl::bind_front(&P2pClusterPcpHandler::PostDiscoveryTask, this),
+      .is_stopped = [this]() { return stop_.Get(); },
+  };
+}
+
+void P2pClusterPcpHandler::OnMediumEndpointFound(
+    ClientProxy* client, std::shared_ptr<DiscoveredEndpoint> endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  StopEndpointLostByMediumAlarm(client->GetClientId(), endpoint->endpoint_id,
+                                endpoint->medium);
+  OnEndpointFound(client, std::move(endpoint));
+}
+
+void P2pClusterPcpHandler::OnMediumEndpointLost(
+    ClientProxy* client, const DiscoveredEndpoint& endpoint) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  OnEndpointLost(client, endpoint);
+}
+
+void P2pClusterPcpHandler::OnMediumInstantLost(
+    ClientProxy* client, const std::string& endpoint_id,
+    const ByteArray& endpoint_info) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  OnInstantLost(client, endpoint_id, endpoint_info);
+}
+
+bool P2pClusterPcpHandler::OnMediumRetireEndpoints(
+    ClientProxy* client, absl::string_view service_id, Medium medium,
+    absl::FunctionRef<bool(const DiscoveredEndpoint&)> should_retire,
+    absl::string_view reason) {
+  NEARBY_DCHECK_ON_EXECUTOR(*GetPcpHandlerThread());
+  std::vector<DiscoveredEndpoint> stale_endpoints;
+  for (DiscoveredEndpoint* endpoint : GetDiscoveredEndpoints(medium)) {
+    if (should_retire(*endpoint)) {
+      stale_endpoints.push_back(*endpoint);
+    }
+  }
+  for (const DiscoveredEndpoint& stale_endpoint : stale_endpoints) {
+    ClientProxy* owning_client = client;
+    if (stale_endpoint.service_id != service_id) {
+      auto it =
+          discovering_clients_by_service_id_.find(stale_endpoint.service_id);
+      if (it != discovering_clients_by_service_id_.end()) {
+        owning_client = it->second;
+      }
+    }
+    VLOG(1) << "Reporting lost endpoint " << stale_endpoint.endpoint_id
+            << " for service_id=" << stale_endpoint.service_id << " due to "
+            << reason << ".";
+    OnEndpointLost(owning_client, stale_endpoint);
+  }
+  return !stale_endpoints.empty();
+}
+
+void P2pClusterPcpHandler::PostDiscoveryTask(const std::string& name,
+                                             absl::AnyInvocable<void()> task) {
+  RunOnPcpHandlerThread(name, std::move(task));
+}
+
 ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlDiscovery(
     ClientProxy* client, const std::string& service_id) {
   ErrorOr<bool> result = awdl_medium_.StartDiscovery(
@@ -1678,30 +1654,6 @@ ErrorOr<Medium> P2pClusterPcpHandler::StartAwdlDiscovery(
     return {AWDL};
   } else {
     LOG(INFO) << "In StartAwdlDiscovery(), client=" << client->GetClientId()
-              << " couldn't start scanning on Wifi for service_id="
-              << service_id;
-    return {Error(result.error().operation_result_code().value())};
-  }
-}
-
-ErrorOr<Medium> P2pClusterPcpHandler::StartWifiLanDiscovery(
-    ClientProxy* client, const std::string& service_id) {
-  ErrorOr<bool> result = wifi_lan_medium_.StartDiscovery(
-      service_id,
-      {
-          .service_discovered_cb = absl::bind_front(
-              &P2pClusterPcpHandler::WifiLanServiceDiscoveredHandler, this,
-              client),
-          .service_lost_cb = absl::bind_front(
-              &P2pClusterPcpHandler::WifiLanServiceLostHandler, this, client),
-      });
-  if (!result.has_error()) {
-    LOG(INFO) << "In StartWifiLanDiscovery(), client=" << client->GetClientId()
-              << " started scanning for Wifi devices for service_id="
-              << service_id;
-    return {WIFI_LAN};
-  } else {
-    LOG(INFO) << "In StartWifiLanDiscovery(), client=" << client->GetClientId()
               << " couldn't start scanning on Wifi for service_id="
               << service_id;
     return {Error(result.error().operation_result_code().value())};
