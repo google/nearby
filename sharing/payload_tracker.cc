@@ -14,18 +14,13 @@
 
 #include "sharing/payload_tracker.h"
 
-#include <cmath>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/time/time.h"
-#include "internal/platform/clock.h"
 #include "sharing/attachment_container.h"
-#include "sharing/constants.h"
 #include "sharing/file_attachment.h"
 #include "sharing/internal/public/logging.h"
 #include "sharing/nearby_connections_types.h"
@@ -39,12 +34,11 @@ namespace nearby {
 namespace sharing {
 
 PayloadTracker::PayloadTracker(
-    Clock* clock, int64_t share_target_id, const AttachmentContainer& container,
+    int64_t share_target_id, const AttachmentContainer& container,
     const absl::flat_hash_map<int64_t, int64_t>& attachment_payload_map,
     std::unique_ptr<WorkerQueue<std::unique_ptr<PayloadTransferUpdate>>>
         payload_queue)
-    : clock_(clock),
-      share_target_id_(share_target_id),
+    : share_target_id_(share_target_id),
       payload_update_queue_(std::move(payload_queue)) {
   total_transfer_size_ = 0;
   confirmed_transfer_size_ = 0;
@@ -168,7 +162,6 @@ std::optional<TransferMetadataBuilder> PayloadTracker::OnTransferUpdate(
 
   double percent = CalculateProgressPercent(state);
   int current_progress = static_cast<int>(percent);
-  absl::Time current_time = clock_->Now();
   uint64_t current_transferred_size = GetTotalTransferred(state);
 
   if (current_progress == last_update_progress_ &&
@@ -176,58 +169,19 @@ std::optional<TransferMetadataBuilder> PayloadTracker::OnTransferUpdate(
     return std::nullopt;
   }
 
-  // Update transfer speed approximately every `kTransferSpeedUpdateInterval`
-  // second.
-  if (current_speed_ == 0 ||
-      current_time - last_transfer_speed_update_timestamp_ >
-          absl::Seconds(kTransferSpeedUpdateInterval)) {
-    current_speed_ = (current_transferred_size - last_transferred_size_) /
-                     absl::ToDoubleSeconds(
-                         current_time - last_transfer_speed_update_timestamp_);
-
-    // Use current speed for the ETA calculation for the first
-    // `kEstimatedTimeRemainingUpdateInterval` seconds to avoid getting stuck at
-    // showing 24+ hours left.
-    if ((first_window_ == true) &&
-        (current_time - last_eta_update_timestamp_ <
-         absl::Seconds(kEstimatedTimeRemainingUpdateInterval))) {
-      estimated_time_remaining_ =
-          (total_transfer_size_ - current_transferred_size) /
-          (current_speed_ + std::numeric_limits<uint64_t>::min());
-      first_window_ = false;
-    }
-
-    rolling_window_speed_bucket_ += current_speed_;
-    last_transferred_size_ = current_transferred_size;
-    last_transfer_speed_update_timestamp_ = current_time;
-  }
-
-  // Update estimated time remaining approximately every
-  // `kEstimatedTimeRemainingUpdateInterval` seconds.
-  if (current_time - last_eta_update_timestamp_ >
-      absl::Seconds(kEstimatedTimeRemainingUpdateInterval)) {
-    double average_speed =
-        rolling_window_speed_bucket_ / kEstimatedTimeRemainingUpdateInterval;
-    estimated_time_remaining_ =
-        (total_transfer_size_ - current_transferred_size) /
-        (average_speed + std::numeric_limits<uint64_t>::min());
-    last_eta_update_timestamp_ = current_time;
-    rolling_window_speed_bucket_ = 0.0;
-  }
-
   last_update_progress_ = current_progress;
 
-  return std::move(TransferMetadataBuilder()
-      .set_status(TransferMetadata::Status::kInProgress)
-      .set_progress(percent)
-      .set_transferred_bytes(current_transferred_size)
-      .set_transfer_speed(static_cast<uint64_t>(current_speed_))
-      .set_estimated_time_remaining(std::llround(estimated_time_remaining_))
-      .set_total_attachments_count(payload_state_.size())
-      .set_transferred_attachments_count(transferred_attachments_count_)
-      .set_in_progress_attachment_id(state.attachment_id)
-      .set_in_progress_attachment_total_bytes(state.total_size)
-      .set_in_progress_attachment_transferred_bytes(state.amount_transferred));
+  return std::move(
+      TransferMetadataBuilder()
+          .set_status(TransferMetadata::Status::kInProgress)
+          .set_progress(percent)
+          .set_transferred_bytes(current_transferred_size)
+          .set_total_attachments_count(payload_state_.size())
+          .set_transferred_attachments_count(transferred_attachments_count_)
+          .set_in_progress_attachment_id(state.attachment_id)
+          .set_in_progress_attachment_total_bytes(state.total_size)
+          .set_in_progress_attachment_transferred_bytes(
+              state.amount_transferred));
 }
 
 bool PayloadTracker::IsComplete() const {

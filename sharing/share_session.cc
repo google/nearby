@@ -341,7 +341,7 @@ void ShareSession::InitializePayloadTracker(
       std::make_unique<PayloadTracker::PayloadUpdateQueue>(&service_thread());
   payload_updates_queue_ = payload_updates_queue.get();
   payload_tracker_ = std::make_shared<PayloadTracker>(
-      &clock_, share_target_.id, attachment_container_, attachment_payload_map_,
+      share_target_.id, attachment_container_, attachment_payload_map_,
       std::move(payload_updates_queue));
   payload_updates_queue_->Start(std::move(payload_transfer_updates_callback));
 }

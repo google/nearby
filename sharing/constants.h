@@ -58,12 +58,6 @@ constexpr int64_t kAttachmentsSizeThresholdOverHighQualityMedium = 1000000;
 // attachments and join the network when the attachment is opened.
 constexpr bool kSupportReceivingWifiCredentials = true;
 
-// Time between successive instantaneous transfer speed in seconds.
-constexpr double kTransferSpeedUpdateInterval = 1.0;
-
-// Time between successive transfer completion ETA in seconds.
-constexpr double kEstimatedTimeRemainingUpdateInterval = 3.0;
-
 }  // namespace sharing
 }  // namespace nearby
 
